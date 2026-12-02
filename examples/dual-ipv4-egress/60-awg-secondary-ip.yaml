@@ -1,0 +1,25 @@
+# EXAMPLE ONLY: replace documentation addresses, interface, subnet and table.
+# Merge with the existing uplink; do not replace its primary address/default.
+network:
+  version: 2
+  ethernets:
+    eth0:
+      addresses:
+        - 198.51.100.10/24
+      routes:
+        - to: 198.51.100.0/24
+          scope: link
+          table: 178
+        - to: 10.23.45.0/24
+          type: throw
+          table: 178
+        - to: default
+          via: 198.51.100.1
+          table: 178
+      routing-policy:
+        - from: 198.51.100.10/32
+          table: 178
+          priority: 298
+        - from: 10.23.45.0/24
+          table: 178
+          priority: 299

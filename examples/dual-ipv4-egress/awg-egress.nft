@@ -1,0 +1,10 @@
+# EXAMPLE ONLY: use the actual AWG subnet, uplink and configured secondary IP.
+# Only this table is replaced; do not flush the global ruleset.
+add table inet toolza_awg_egress
+flush table inet toolza_awg_egress
+table inet toolza_awg_egress {
+    chain postrouting {
+        type nat hook postrouting priority 99; policy accept;
+        iifname "awg0" oifname "eth0" ip saddr 10.23.45.0/24 counter snat ip to 198.51.100.10
+    }
+}
