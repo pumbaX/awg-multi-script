@@ -345,6 +345,12 @@ async def run():
     chk("«Конфиг и QR» — только файлы, карточка остаётся на месте",
         docs(sent) and not any(n in ("SendMessage", "EditMessageText", "DeleteMessage") for n, _ in sent)
         and SESSION.screen_id() == card_id, [n for n, _ in sent])
+    text, _ = screen(await press("cl:mim:carol"))
+    chk("мимикрия: у QUIC сказано, что в цепочку влезает только I1, у DNS — нет",
+        "<b>QUIC</b> — Chrome, HTTP/3 ⚠️ в цепочку влезает только I1" in text
+        and "⚠️" not in text.split("<b>DNS</b>")[1].split("\n")[0], text)
+    text, _ = screen(await press("cl:ms:carol|dns:3"))
+    chk("мимикрия обновлена — сколько пакетов вышло", "обновлена (I1-I5)" in text, text)
 
 
     await press("cl:note:carol")
@@ -544,8 +550,11 @@ async def run():
         and "srv:w:proto=3.1" not in [d for _, d in buttons], [text, buttons])
     text, buttons = screen(await press("srv:wr"))
     chk("возврат в мастер — тот же шаг с прежними ответами", "Версия протокола" in text, text)
-    for step in ("proto=2.0", "dns=0"):
-        await press(f"srv:w:{step}")
+    text, buttons = screen(await press("srv:w:proto=2.0"))
+    chk("мастер: DNS клиентов — без Яндекса, с DNS4EU и OpenDNS, и «Вручную»",
+        "Яндекс" not in text and "<code>86.54.11.1, 86.54.11.13</code>" in text and "208.67.222.222" in text
+        and "DNS4EU" in [t for t, _ in buttons] and "Вручную…" in [t for t, _ in buttons], [text, buttons])
+    await press("srv:w:dns=0")
     await press("srv:w:mtu=ask")
     text, _ = screen(await say("²"))
     chk("мастер: не-ASCII MTU — повторный вопрос, не исключение", "MTU — число 1280-1500" in text, text)
@@ -665,6 +674,30 @@ async def run():
     chk("exit-ноды → клиенты: у alice нода, у bob общий выход",
         any(t == "alice → n1" for t, _ in buttons) and any(t == "bob → общий" for t, _ in buttons),
         [t for t, _ in buttons][:4])
+    # Выход новых клиентов («выбранные»): по умолчанию напрямую, 🆕 — сразу на общий выход
+    chk("«выбранные»: новые клиенты напрямую, кнопка «🆕 Новые → общий»",
+        "Новые клиенты: <b>напрямую</b>" in text and ("🆕 Новые → общий", "ex:new:shared") in buttons, [text, buttons])
+    text, buttons = screen(await press("ex:new:shared"))
+    with open(os.path.join(awg_dir, "exits_state")) as f:
+        exs = f.read()
+    chk("🆕 → общий выход: new=shared, на экране — обратная кнопка",
+        "new=shared" in exs and "Новые клиенты: <b>через общий выход</b>" in text
+        and ("🆕 Новые напрямую", "ex:new:off") in buttons, [text, buttons, exs])
+    await press("cl:add")
+    await say("erin")
+    await press("cl:ne:+1d")
+    text, _ = screen(await press("cl:nm:none"))
+    with open(os.path.join(awg_dir, "exits_peers.list")) as f:
+        peers = f.read().split()
+    erin = next((c for c in await botapi.data("clients", "list", default=[]) or [] if c.get("name") == "erin"), {})
+    chk("новый клиент erin — сразу на общем выходе: в списке и в карточке",
+        erin.get("ip") in peers and "Маршрут: exit-ноды, общий выход" in text, [erin.get("ip"), peers, text])
+    await press("cl:del:erin")
+    await press("cl:delok:erin")
+    text, buttons = screen(await press("ex:new:off"))
+    with open(os.path.join(awg_dir, "exits_state")) as f:
+        exs = f.read()
+    chk("🆕 → напрямую: new=off", "new=off" in exs and "Новые клиенты: <b>напрямую</b>" in text, [text, exs])
     _, buttons = screen(await press("ex:del"))
     node = next(d for t, d in buttons if t.endswith(" n1"))
     text, buttons = screen(await press(node))
@@ -813,7 +846,10 @@ async def run():
         prog.kind(("update", "install")) == "update" and prog.kind(("update", "install", "force")) == "update"
         and prog.kind(("bot", "update")) == "bot" and prog.kind(("server", "install")) == "")
     chk("шкала: этап по журналу и следующий", prog.reached("bot", "→ Скачиваю код бота\n→ Зависимости Python...") == (30, 75)
-        and prog.reached("update", "") == (0, 10) and prog.reached("update", "√ Установлено: v1") == (92, 100))
+        and prog.reached("update", "") == (0, 5) and prog.reached("update", "√ Установлено: v1") == (38, 45))
+    chk("шкала «Обновить»: после awg2 — бот и панель тем же журналом",
+        prog.reached("update", "√ Установлено: v1\n→ Бот и панель: 3.4.65 → 3.4.66\n→ Зависимости Python") == (62, 85)
+        and prog.reached("update", "→ Бот и панель — уже последние (3.4.65)") == (96, 100))
     pct, steps = 0.0, []
     for _ in range(60):
         pct = prog.creep(pct, 30, 75)
@@ -821,6 +857,43 @@ async def run():
     chk("шкала: к следующему этапу понемногу, не дальше него и не назад",
         steps[0] >= 30 and all(b >= a for a, b in zip(steps, steps[1:])) and max(steps) <= 74 and steps[-1] > 70, steps[-3:])
     chk("шкала текстом", prog.bar(50) == "▓▓▓▓▓▓░░░░░░ 50%" and prog.bar(100).startswith("▓" * 12), prog.bar(50))
+
+    print("Обновление одной кнопкой")
+    from awgbot.sections import system as sysmod
+    UPD = {"version": "v1.2.0", "channel": "stable", "available": "v1.2.1", "code": "bot", "bot": "3.4.65",
+           "bot_available": "3.4.66"}
+    real_call_u, real_js, started_u = botapi.call, sysmod.jobs.start, []
+
+    async def upd_call(*args, **kw):
+        if args[:2] == ("update", "status"):
+            return botapi.Result(True, 0, dict(UPD), "", "")
+        return await real_call_u(*args, **kw)
+
+    async def fake_js(target, title, *args, **kw):
+        started_u.append((title, args, kw))
+    botapi.call, sysmod.jobs.start = upd_call, fake_js
+    try:
+        botapi._cache.clear()
+        text, buttons = screen(await press("upd"))
+        chk("«Обновление»: awg2 и бот с панелью — установленные и новые, одна кнопка «⬆️ Обновить»",
+            "awg2: <b>v1.2.0</b> → <b>v1.2.1</b>" in text and "Бот и панель: <b>3.4.65</b> → <b>3.4.66</b>" in text
+            and ("⬆️ Обновить", "upd:go") in buttons and not any("бота" in t for t, _ in buttons), [text, buttons])
+        await press("upd:go")
+        chk("«⬆️ Обновить» — одна задача update install, без отдельного шага «обновить бота»",
+            started_u and started_u[-1][0] == "Обновление AWG Toolza" and started_u[-1][1] == ("update", "install")
+            and "ok_buttons" not in started_u[-1][2], started_u)
+        UPD.update(available="", bot_available="3.4.66")
+        botapi._cache.clear()
+        text, buttons = screen(await press("upd"))
+        chk("новее только бот — кнопка всё равно есть", ("⬆️ Обновить", "upd:go") in buttons and "→ <b>3.4.66</b>" in text,
+            [text, buttons])
+        UPD.update(bot_available="")
+        botapi._cache.clear()
+        _, buttons = screen(await press("upd"))
+        chk("всё последнее — кнопки «Обновить» нет", ("⬆️ Обновить", "upd:go") not in buttons, buttons)
+    finally:
+        botapi.call, sysmod.jobs.start = real_call_u, real_js
+        botapi._cache.clear()
 
     print("Случайное имя клиента")
     from awgbot.sections import clients as clmod
@@ -1174,16 +1247,58 @@ async def run():
     # WARP (wg, настроен): кнопка «Обновить скаут» и версия сканера в подсказке
     async def warp_call(*args, **kw):
         if args[:2] == ("warp", "status"):
-            return botapi.Result(True, 0, {"backend": "wg", "configured": True, "up": True, "scout": "0.13.2"},
+            return botapi.Result(True, 0, {"backend": "wg", "configured": True, "up": True, "scout": "0.13.2",
+                                           "autopilot": WARP_AP[0], "country": "DE", "country_label": "Германия (DE)",
+                                           "obfs": "Jc 6 · Jmin 10 · Jmax 50 · I1"},
                                  "  Туннель : ● WARP FRA", "")
+        if args[:2] == ("warp", "autopilot"):
+            WARP_AP[0] = args[2] == "on"
+            return botapi.Result(True, 0, None, "Автопилот", "")
         return await real_call(*args, **kw)
+    WARP_AP = [False]
+    from awgbot.sections import tunnels as tunmod
     botapi.call = warp_call
+    real_jobs_start = tunmod.jobs.start
+    started = []
+
+    async def fake_start(target, title, *args, **kw):
+        started.append((title, args))
+    tunmod.jobs.start = fake_start
     try:
         text, buttons = screen(await press("warp"))
+        chk("экран WARP: «🔄 Обновить скаут» рядом с поиском endpoint, в подсказке — версия warpscout",
+            ("🔄 Обновить скаут", "warp:scout") in buttons and "сейчас 0.13.2" in text, [text, buttons])
+        chk("экран WARP: «🎭 Обфускация» и автопилот (выключен), в подсказке — страна поиска",
+            ("🎭 Обфускация", "warp:obfs") in buttons and ("⬜️ Автопилот", "warp:ap:on") in buttons
+            and "в стране Германия (DE)" in text, [text, buttons])
+        text, buttons = screen(await press("warp:ap:on"))
+        chk("автопилот включается кнопкой — экран обновлён", ("✅ Автопилот", "warp:ap:off") in buttons and WARP_AP[0], buttons)
+        await press("warp:obfs")
+        chk("«🎭 Обфускация» — задача «warp obfs auto»", started and started[-1][1] == ("warp", "obfs", "auto"), started)
+        # Поиск endpoint: страна — названием, городом или кодом; прошлая — кнопкой с флагом
+        text, buttons = screen(await press("warp:ep"))
+        chk("страна endpoint: «Любая» и прошлая страна кнопкой (флаг и название)",
+            ("🌍 Любая страна", "warp:epgo") in buttons and ("🇩🇪 Германия", "warp:epc:DE") in buttons
+            and "Frankfurt" in text, [text, buttons])
+        await say("франкф")
+        chk("город по-русски (транслитом) — одна страна, поиск сразу", started[-1] == ("Поиск endpoint WARP (Германия)",
+                                                                                    ("warp", "endpoint", "DE")), started[-1:])
+        await press("warp:ep")
+        text, buttons = screen(await say("ам"))
+        chk("несколько стран — кнопки с флагами и «Искать иначе»",
+            [b for b in buttons if b[1].startswith("warp:epc:")] == [("🇧🇷 Бразилия", "warp:epc:BR"), ("🇯🇴 Иордания", "warp:epc:JO"),
+                                                                    ("🇳🇱 Нидерланды", "warp:epc:NL")]
+            and ("🔎 Искать иначе", "warp:ep") in buttons and "Нашлось: 3" in text, [text, buttons])
+        await press("warp:epc:NL")
+        chk("кнопка страны — поиск в ней", started[-1] == ("Поиск endpoint WARP (Нидерланды)", ("warp", "endpoint", "NL")),
+            started[-1:])
+        await press("warp:ep")
+        text, _ = screen(await say("zz"))
+        chk("не нашлось — переспрашивает", "Не нашлось" in text and "Frankfurt" in text, text)
+        await press("warp")
     finally:
         botapi.call = real_call
-    chk("экран WARP: «🔄 Обновить скаут» рядом с поиском endpoint, в подсказке — версия warpscout",
-        ("🔄 Обновить скаут", "warp:scout") in buttons and "сейчас 0.13.2" in text, [text, buttons])
+        tunmod.jobs.start = real_jobs_start
     al.api.data = real_data
 
     CL = {"newer": True, "sections": [{"version": "v1.2.1", "title": "2026-10-08",
@@ -1256,7 +1371,7 @@ async def run():
     fri = int(time.mktime((2026, 10, 16, 13, 0, 0, 0, 0, -1)))     # пятница, 13:00
 
     def support(mark):
-        return [m for n, m in SESSION.sent[mark:] if n == "SendMessage" and "донаты" in (m.text or "")]
+        return [m for n, m in SESSION.sent[mark:] if n == "SendMessage" and "С пятницей" in (m.text or "")]
     admins.add(333, 111)
     sst = {"support_since": fri - 10 * 86400}
     mark = len(SESSION.sent)
@@ -1266,8 +1381,9 @@ async def run():
     await al.support_tick(BOT, sst, fri)
     sup = support(mark)
     rows = sup[0].reply_markup.inline_keyboard if sup and sup[0].reply_markup else []
-    chk("пятница после полудня — владельцу, не админу: одна кнопка «Поддержать 💚» ссылкой, зелёная",
-        [m.chat_id for m in sup] == [111] and len(rows) == 1 and len(rows[0]) == 1
+    chk("пятница после полудня — владельцу, не админу: «☕️ С пятницей!», одна кнопка «☕️ Поддержать» ссылкой, зелёная",
+        [m.chat_id for m in sup] == [111] and "☕️ <b>С пятницей!</b>" in sup[0].text and "💚" in sup[0].text
+        and len(rows) == 1 and len(rows[0]) == 1 and rows[0][0].text.endswith("Поддержать")
         and rows[0][0].url == "https://t.me/awgToolza/156/157" and rows[0][0].style == "success", [sup, rows])
     mark = len(SESSION.sent)
     await al.support_tick(BOT, sst, fri + 3 * 3600)
@@ -1285,6 +1401,58 @@ async def run():
     await al.support_tick(BOT, sst, fri + 14 * 86400)
     chk("выключено в «Уведомлениях» — напоминаний нет", not al.enabled("support") and not support(mark), al.config())
     al.set_enabled("support", True)
+    admins.remove(333, removed_by=111)
+
+    # Поздравление с Новым годом: 1 января в 00:01 по поясу получателя
+    from awgbot import store as ststore
+    tzo = datetime.timezone
+
+    def ny(mark):
+        return [m for n, m in SESSION.sent[mark:] if n == "SendMessage" and "С Новым" in (m.text or "")]
+
+    def at(hours, *a):
+        return datetime.datetime(*a, tzinfo=tzo(datetime.timedelta(hours=hours))).timestamp()
+    admins.add(333, 111)
+    ststore.save(al.NEWYEAR_STATE, {})
+    ststore.save(al.USER_TZ, {})
+    al.remember_tz(333, "Asia/Vladivostok")          # админ открыл Mini App во Владивостоке (UTC+10)
+    al.remember_tz(0, "Europe/Kaliningrad")          # веб-панель — пояс владельца (UTC+2)
+    al.remember_tz(111, "Mars/Olympus")              # такого пояса нет — не запоминаем
+    al.remember_tz(111, "../../etc/passwd")
+    chk("пояс: из Mini App — свой, у владельца — из веб-панели; несуществующий не запоминается",
+        str(al.user_zone(333)) == "Asia/Vladivostok" and str(al.user_zone(111)) == "Europe/Kaliningrad"
+        and set(ststore.load(al.USER_TZ)) == {"333", "0"}, ststore.load(al.USER_TZ))
+    mark = len(SESSION.sent)
+    w = await al.newyear_tick(BOT, at(10, 2027, 1, 1, 0, 0, 30))
+    chk("Владивосток 00:00:30 — ещё рано; проснуться через 30 с, ровно к 00:01", not ny(mark) and abs(w - 30) < 1, w)
+    await al.newyear_tick(BOT, at(10, 2027, 1, 1, 0, 1))
+    got = ny(mark)
+    chk("00:01 во Владивостоке — поздравление админу (спасибо за поддержку и за Тулзу, без кнопок); у владельца ещё 2026",
+        [m.chat_id for m in got] == [333] and "🎄 <b>С Новым 2027 годом!</b>" in got[0].text and "спасибо за поддержку" in got[0].text
+        and "пользуешься AWG Toolza" in got[0].text and not got[0].reply_markup, got)
+    mark = len(SESSION.sent)
+    w = await al.newyear_tick(BOT, at(2, 2026, 12, 31, 23, 50))
+    chk("владелец в Калининграде: 23:50 — ждём 11 минут", not ny(mark) and abs(w - 660) < 1, w)
+    await al.newyear_tick(BOT, at(2, 2027, 1, 1, 0, 1))
+    await al.newyear_tick(BOT, at(2, 2027, 1, 1, 15, 0))
+    chk("владельцу — в 00:01 по Калининграду и один раз; админа второй раз не поздравляем",
+        [m.chat_id for m in ny(mark)] == [111], [m.chat_id for m in ny(mark)])
+    ststore.save(al.USER_TZ, {})
+    ststore.save(al.NEWYEAR_STATE, {})
+    mark = len(SESSION.sent)
+    await al.newyear_tick(BOT, at(3, 2027, 12, 31, 23, 59))
+    await al.newyear_tick(BOT, at(3, 2028, 1, 1, 0, 1))
+    chk("панель не открывали — по Москве: в 00:01 MSK обоим, год — наступивший",
+        sorted(m.chat_id for m in ny(mark)) == [111, 333] and all("2028" in m.text for m in ny(mark)), ny(mark))
+    ststore.save(al.NEWYEAR_STATE, {})
+    mark = len(SESSION.sent)
+    await al.newyear_tick(BOT, at(3, 2028, 1, 2, 9, 0))
+    chk("бот был выключен всё 1 января — 2-го уже не поздравляем", not ny(mark))
+    await press("ntf:t:newyear")
+    await al.newyear_tick(BOT, at(3, 2029, 1, 1, 0, 5))
+    chk("выключено в «Уведомлениях» — без поздравления", not al.enabled("newyear") and not ny(mark), al.config())
+    al.set_enabled("newyear", True)
+    ststore.save(al.NEWYEAR_STATE, {})
     admins.remove(333, removed_by=111)
 
     print("Автобэкап")
@@ -1472,6 +1640,129 @@ async def run():
             for row in m.reply_markup.inline_keyboard]
     chk("в два столбца, не одним списком", rows.count(2) >= rows.count(1), (rows.count(2), rows.count(1)))
 
+    print("Пакетный вызов awg2")
+    real_proc, seen = botapi._run_proc, []
+
+    async def spy(args, stdin, timeout, env):
+        seen.append(tuple(args))
+        return await real_proc(args, stdin, timeout, env)
+    botapi._run_proc = spy
+    try:
+        rs = await asyncio.gather(botapi.call("status", fresh=True), botapi.call("server", "info", fresh=True),
+                                  botapi.call("clients", "list", fresh=True))
+        chk("одновременные чтения — одним запуском awg2 (batch), ответы — каждому свой",
+            [a[0] for a in seen] == ["batch"] and seen[0].count("--") == 2 and all(r.ok for r in rs)
+            and isinstance(rs[2].data, list) and isinstance(rs[1].data, dict) and "proto" in rs[1].data, [seen, rs])
+        seen.clear()
+        await asyncio.gather(botapi.call("tunnels", "status", fresh=True), botapi.call("warp", "status", fresh=True),
+                             botapi.call("xray", "status", fresh=True))
+        chk("warp status — в том же пакете, что и остальные статусы «Туннелей» (Cloudflare он помнит сам)",
+            [a[0] for a in seen] == ["batch"] and "warp" in seen[0] and seen[0].count("--") == 2, seen)
+        seen.clear()
+        r1 = await botapi.call("clients", "list", fresh=True)
+        chk("одиночное чтение — без пакета", seen == [("clients", "list")] and r1.ok, seen)
+        seen.clear()
+        rs = await asyncio.gather(botapi.call("status", fresh=True), botapi.call("client", "del", "nobody"))
+        chk("запись — не в пакете: идёт отдельно и сразу", ("client", "del", "nobody") in seen
+            and not any(a[0] == "batch" and "del" in a for a in seen), seen)
+
+        async def old_awg2(args, stdin, timeout, env):
+            seen.append(tuple(args))
+            if args[0] == "batch":
+                return botapi.Result(False, 2, error="Неизвестная команда: batch — awg2 api help")
+            return await real_proc(args, stdin, timeout, env)
+        botapi._run_proc = old_awg2
+        seen.clear()
+        rs = await asyncio.gather(botapi.call("status", fresh=True), botapi.call("server", "info", fresh=True))
+        on_after = botapi._batch_on
+        seen.clear()
+        await asyncio.gather(botapi.call("status", fresh=True), botapi.call("server", "info", fresh=True))
+        chk("awg2 без batch (старый) — те же ответы по одному, дальше пакет не пробует",
+            all(r.ok for r in rs) and on_after is False and not any(a[0] == "batch" for a in seen), [rs, seen])
+    finally:
+        botapi._run_proc = real_proc
+        botapi._batch_on = True
+
+    print("Маршрут клиентов: статус туннеля — в одном пакете с «tunnels status»")
+    from awgbot.sections import clients as clmod
+    real_data, ev, TUN = botapi.data, [], {"xray": "up", "exits": "off"}
+    DETAIL = {("xray", "status"): {"tags": ["nl"], "main": "nl", "per_client": True},
+              ("exits", "status"): {"mode": "peers", "nodes": [{"name": "n1"}]}}
+
+    async def fake_data(*args, default=None, **kw):
+        ev.append(("start", args))
+        await asyncio.sleep(0.02)
+        ev.append(("end", args))
+        if args == ("tunnels", "status"):
+            return dict(TUN) if TUN else default
+        return DETAIL.get(args, default)
+
+    def overlapped(a, b):        # b начат до конца a — одним пакетом
+        return ev.index(("start", b)) < ev.index(("end", a))
+    botapi.data = fake_data
+    hint0 = store.setting("route_hint")
+    try:
+        store.set_setting("route_hint", "")
+        r = await clmod.active_route()
+        chk("без подсказки — как раньше: статус Xray после «tunnels status», подсказка запомнена",
+            r == {"kind": "xray", "tags": ["nl"], "main": "nl", "per_client": True}
+            and not overlapped(("tunnels", "status"), ("xray", "status")) and store.setting("route_hint") == "xray", [r, ev])
+        ev.clear()
+        r = await clmod.active_route()
+        chk("с подсказкой — статус Xray вместе с «tunnels status», ответ тот же",
+            r["kind"] == "xray" and r["tags"] == ["nl"] and overlapped(("tunnels", "status"), ("xray", "status"))
+            and len(ev) == 4, [r, ev])
+        ev.clear()
+        TUN.update(xray="off", exits="up")
+        r = await clmod.active_route()
+        chk("туннель сменился — статус exit-нод вторым вызовом, маршрут верный, подсказка новая",
+            r == {"kind": "exits", "mode": "peers", "nodes": ["n1"]} and ev[-1] == ("end", ("exits", "status"))
+            and not overlapped(("tunnels", "status"), ("exits", "status")) and store.setting("route_hint") == "exits",
+            [r, ev])
+        ev.clear()
+        TUN.update(exits="off")
+        r = await clmod.active_route()
+        ev.clear()
+        r2 = await clmod.active_route()
+        chk("туннелей нет — подсказка пустая, дальше только «tunnels status»",
+            r == r2 == {"kind": ""} and store.setting("route_hint") == "" and ev == [("start", ("tunnels", "status")),
+                                                                               ("end", ("tunnels", "status"))], [r, ev])
+        store.set_setting("route_hint", "xray")
+        TUN.clear()
+        r = await clmod.active_route()
+        chk("«tunnels status» не ответил — подсказку не трогаем", r == {"kind": ""} and store.setting("route_hint") == "xray",
+            [r, store.setting("route_hint")])
+    finally:
+        botapi.data = real_data
+        store.set_setting("route_hint", hint0)
+    seen = []
+
+    async def spy_route(args, stdin, timeout, env):
+        seen.append(tuple(args))
+        return await real_proc(args, stdin, timeout, env)
+    botapi._run_proc = spy_route
+    try:
+        botapi._cache.clear()
+        store.set_setting("route_hint", "")
+        kind = (await clmod.active_route())["kind"]          # подсказка — по настоящему туннелю
+        botapi._cache.clear()
+        seen.clear()
+        r = await clmod.active_route()
+        one = (len(seen) == 1 and seen[0][0] == "batch" and "tunnels" in seen[0] and kind in seen[0]
+               if kind in ("xray", "exits") else seen == [("tunnels", "status")])
+        chk("настоящий awg2: маршрут клиентов — одним запуском, статус туннеля по подсказке — в том же пакете",
+            one and r["kind"] == kind and store.setting("route_hint") == kind, [kind, seen])
+        botapi._cache.clear()
+        seen.clear()
+        store.set_setting("route_hint", "xray" if kind != "xray" else "exits")
+        r2 = await clmod.active_route()
+        chk("настоящий awg2: подсказка устарела — ответ тот же, что без неё",
+            r2 == r and store.setting("route_hint") == kind, [r, r2, seen])
+    finally:
+        botapi._run_proc = real_proc
+        botapi._cache.clear()
+        store.set_setting("route_hint", hint0)
+
     print("Задачи")
     screen_before = SESSION.screen_id()
     sent = await press("bk:create")
@@ -1486,6 +1777,45 @@ async def run():
         last.text[:60])
     no_hourglass("после задачи")
     chk("незавершённых задач не осталось", store.jobs() == {}, store.jobs())
+    # Поиск (подбор обфускации WARP) — по ходу «✖️ Отменить»: job stop, итог «отменено» в том же сообщении
+    real_jstart, real_jstatus, real_jstop = botapi.job_start, botapi.job_status, botapi.job_stop
+    jst = {"stopped": False, "ids": []}
+
+    async def fake_jstart(*a, **kw):
+        return botapi.Result(True, 0, data={"id": "20261204-000000-abcd", "cancel": True})
+
+    async def fake_jstatus(job_id, offset=0):
+        if jst["stopped"]:
+            return botapi.Result(True, 0, data={"state": "done", "ok": False, "rc": 130, "error": "Отменено",
+                                                "offset": 9, "log": "  ▲ Отменено\n"})
+        return botapi.Result(True, 0, data={"state": "running", "offset": 5, "log": "сканирую\n"})
+
+    async def fake_jstop(job_id):
+        jst["stopped"] = True
+        jst["ids"].append(job_id)
+        return botapi.Result(True, 0)
+    botapi.job_start, botapi.job_status, botapi.job_stop = fake_jstart, fake_jstatus, fake_jstop
+    try:
+        SESSION.sent.clear()
+        await press("warp:obfs")
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            if any(n == "EditMessageText" and m.reply_markup and "diag:jstop:20261204-000000-abcd" in
+                   [b.callback_data for row in m.reply_markup.inline_keyboard for b in row] for n, m in SESSION.sent):
+                break
+        chk("подбор обфускации идёт — на сообщении «✖️ Отменить»", any(
+            n == "EditMessageText" and m.reply_markup and ("✖️ Отменить", "diag:jstop:20261204-000000-abcd") in
+            [(b.text, b.callback_data) for row in m.reply_markup.inline_keyboard for b in row] for n, m in SESSION.sent),
+            [n for n, _ in SESSION.sent])
+        await press("diag:jstop:20261204-000000-abcd")
+        ok_done = await wait_jobs()
+        last = [m for n, m in SESSION.sent if n in ("SendMessage", "EditMessageText") and "обфускации" in (m.text or "")][-1]
+        chk("«Отменить» — job stop этой задачи, итог «отменено» в том же сообщении",
+            ok_done and jst["ids"] == ["20261204-000000-abcd"] and last.text.startswith("✖️") and "отменено" in last.text,
+            [jst, last.text[:80]])
+    finally:
+        botapi.job_start, botapi.job_status, botapi.job_stop = real_jstart, real_jstatus, real_jstop
+    chk("после отмены незавершённых задач нет", store.jobs() == {}, store.jobs())
 
     print("WG + обфускатор")
     os.makedirs(os.path.join(ROOT, "etc/awg-wgobf"), exist_ok=True)
@@ -1803,8 +2133,42 @@ async def run():
             async with http.post(base + path, json=data, headers={"Authorization": "tma " + init_data(uid, extra=extra)}) as r:
                 return r.status, await r.json(content_type=None)
 
+        from awgbot import alerts as alz
+        from awgbot import store as tzstore
+        tzstore.save(alz.USER_TZ, {})
+        st, body = await api_("/api/me", {"tz": "Asia/Yekaterinburg"})
+        st2, _ = await api_("/api/me", {"tz": "No/Such_Zone"})
+        st3, _ = await post("/api/me", init_data(111))
+        chk("панель: /api/me запоминает часовой пояс браузера (поздравление в 00:01); чужой пояс и пустое тело — не мешают",
+            st == st2 == st3 == 200 and tzstore.load(alz.USER_TZ) == {"111": "Asia/Yekaterinburg"}, [st, st2, st3, tzstore.load(alz.USER_TZ)])
+        tzstore.save(alz.USER_TZ, {})
         async with http.get(base + "/app.js") as r:
             chk("скрипт панели отдаётся", r.status == 200 and "runJob" in await r.text(), r.status)
+        # Скорость панели: Server-Timing у ответов API — вызовы awg2 запроса и весь ответ бота
+        hdr = {"Authorization": "tma " + init_data(111)}
+        async with http.post(base + "/api/clients", json={}, headers=hdr) as r:
+            stm = r.headers.get("Server-Timing", "")
+        chk("панель: Server-Timing у /api/clients — вызовы awg2 (clients list, server info) и бот",
+            re.search(r'a\d;dur=\d+;desc="clients list', stm) and 'desc="server info' in stm and re.search(r"bot;dur=\d+", stm), stm)
+        async with http.post(base + "/api/call", json={"args": ["clients", 'list"\r\nX-Bad: 1']}, headers=hdr) as r:
+            stm, bad, code = r.headers.get("Server-Timing", ""), r.headers.get("X-Bad"), r.status
+        chk("Server-Timing: второе слово команды от панели — только безопасные символы, без перевода строки",
+            code < 500 and bad is None and 'desc="clients listX-Bad 1"' in stm, [code, stm])
+        st, body = await api_("/api/perf", {})
+        sysi = body.get("sys") or {}
+        chk("панель: /api/perf — ядра, нагрузка, память и вызовы awg2 с запуска (без имён клиентов)",
+            st == 200 and sysi.get("cpus", 0) >= 1 and len(sysi.get("load", [])) == 3 and sysi.get("mem_total", 0) > 0
+            and any(r["cmd"] == "clients list" and r["n"] >= 1 for r in body.get("stats", [])), [st, sysi, body.get("stats", [])[:3]])
+        st, body = await api_("/api/perf/run", {"mode": "each"})
+        pr = body.get("prof") or {}
+        chk("панель: «По одному» — каждая команда своим запуском (по убыванию), самая долгая — с разбором",
+            st == 200 and len(body.get("rows", [])) == 8 and body["rows"][0]["ms"] >= body["rows"][-1]["ms"]
+            and body.get("sum", 0) >= body["rows"][0]["ms"] and pr.get("cmd") == body["rows"][0]["cmd"]
+            and pr.get("funcs") and pr.get("steps"), body)
+        st, body = await api_("/api/perf/run", {})
+        chk("панель: «Замерить» — один вызов awg2 и набор обзора разом, мимо кэша",
+            st == 200 and body.get("one", 0) > 0 and body.get("wall", 0) > 0 and len(body.get("rows", [])) == 8
+            and {r["cmd"] for r in body["rows"]} >= {"status", "clients list", "server info", "tunnels status"}, body)
         async with http.get(base + "/icons.js") as r:
             chk("иконки панели отдаются", r.status == 200 and "const ICONS" in await r.text(), r.status)
         async with http.get(base + "/") as r:

@@ -18,7 +18,26 @@ server_exists() { [[ -f "$SERVER_CONF" ]]; }
 iface_up() { ip link show "$AWG_IF" &>/dev/null; }
 
 # ── Метки шапки ───────────────────────────────────────────
+# В читающем вызове API метки шапки awg0.conf читаются один раз
+# (_conf_markers_load) — сводки спрашивают их по многу раз и в подпроцессах
+declare -gA _CONF_MK=()
+_CONF_MK_ON=""
+_conf_markers_load() {
+  local line
+  [[ -n "${API_RO:-}" && -f "$SERVER_CONF" && -z "$_CONF_MK_ON" ]] || return 0
+  _CONF_MK=()
+  while IFS= read -r line; do
+    [[ "$line" == \[* ]] && break
+    [[ "$line" =~ ^#\ ([A-Za-z0-9_]+)=(.*)$ ]] || continue
+    [[ -n "${_CONF_MK[${BASH_REMATCH[1]}]+x}" ]] || _CONF_MK[${BASH_REMATCH[1]}]="${BASH_REMATCH[2]}"
+  done < "$SERVER_CONF"
+  _CONF_MK_ON=1
+}
 conf_marker() {
+  if [[ -n "${_CONF_MK_ON:-}" ]]; then
+    [[ -n "${_CONF_MK[$1]+x}" ]] && printf '%s\n' "${_CONF_MK[$1]}"
+    return 0
+  fi
   [[ -f "$SERVER_CONF" ]] || return 0
   awk -v k="$1" '
     /^\[/ { exit }
@@ -159,7 +178,8 @@ client_files_sync_suffix() {
 
 # Клиенты сервера: строки «имя<TAB>ключ<TAB>AllowedIPs<TAB>expires<TAB>orig_ips<TAB>mimicry
 # <TAB>limit<TAB>blocked_by».
-clients_tsv() { server_exists || return 0; py peers "$SERVER_CONF"; }
+# Разбор конфига — с диска, пока конфиг тот же (pyc: только в читающем вызове API)
+clients_tsv() { server_exists || return 0; pyc peers "$SERVER_CONF" peers "$SERVER_CONF"; }
 # То же через «|»: табуляция для read — пробельный разделитель, подряд идущие
 # табы схлопываются, и пустые колонки (срок, orig_ips) сдвигают соседние.
 clients_psv() { clients_tsv | tr '\t' '|'; }
@@ -168,13 +188,25 @@ clients_psv() { clients_tsv | tr '\t' '|'; }
 # AllowedIPs — адрес-заглушка, настоящий лежит в orig_ips: без этого
 # peers_sync выкидывал его из списков WARP/Xray/exit, и после разблокировки
 # клиент шёл мимо туннеля.
+# В читающем вызове API (API_RO) — из памяти, если список прочитан заранее
+# (_api_ro_prefetch clients): статусы туннелей читали его по нескольку раз, и
+# каждый раз это Python
+_CNI_ON=0 _CNI=""
 clients_name_ip() {
+  if [[ -n "${API_RO:-}" && "$_CNI_ON" == 1 ]]; then [[ -z "$_CNI" ]] || printf '%s\n' "$_CNI"; return 0; fi
+  _clients_name_ip
+}
+_clients_name_ip() {
   local name aip orig _
   while IFS='|' read -r name _ aip _ orig _; do
     [[ -n "$orig" ]] && aip="$orig"
     [[ -n "$name" && -n "$aip" ]] || continue
     echo "${name}|${aip%%/*}"
   done < <(clients_psv)
+}
+_cni_load() {
+  [[ -n "${API_RO:-}" && "$_CNI_ON" != 1 ]] || return 0
+  _CNI=$(_clients_name_ip); _CNI_ON=1
 }
 
 client_exists() { clients_tsv | awk -F'\t' -v n="$1" '$1 == n {f = 1} END {exit !f}'; }

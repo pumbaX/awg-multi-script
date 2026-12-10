@@ -251,6 +251,7 @@ mimicry_generate() {
   if (( OBF_LEVEL == 2 )); then gen_chain "$MIMICRY" "$CPS_DOMAIN" --only-i1
   else gen_chain "$MIMICRY" "$CPS_DOMAIN"; fi || { warn "Генератор не выдал пакетов — без мимикрии"; MIMICRY=none; OBF_LEVEL=1; return 0; }
   ok "Пакетов: ${#I_LINES[@]}, символов: $(i_chain_len)"
+  (( OBF_LEVEL == 3 && ${#I_LINES[@]} == 1 )) && warn "Пакет $MIMICRY крупный — под предел длины I1-I5 влез только I1"
   (( $(i_chain_len) > 2500 )) && warn "Цепочка длинная — в QR не влезет, выдавать файлом"
   return 0
 }

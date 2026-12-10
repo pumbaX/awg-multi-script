@@ -40,6 +40,8 @@ client_add() {
     expire_install
     py expire-set "$SERVER_CONF" "$name" "$expire"
   fi
+  # Exit-ноды «для выбранных» с выходом новых «общий выход» — клиент сразу там
+  exits_new_client "${addr%%/*}"
   log_info "клиент добавлен: $name $addr"
 }
 

@@ -91,6 +91,8 @@ if ! python3 -c 'import venv, ensurepip' 2>/dev/null; then
   fi
 fi
 
+# Бот уже стоял — это обновление: в конце «перезапущен», а не «открой /start»
+HAD_BOT=0; [[ -f "$UNIT" ]] && HAD_BOT=1
 (( WEB_ONLY )) || systemctl stop awg-bot 2>/dev/null || true
 mkdir -p "$DEST"
 rm -rf "$DEST/awgbot"
@@ -171,7 +173,8 @@ fi
 systemctl restart awg-bot
 sleep 3
 if systemctl is-active --quiet awg-bot; then
-  ok "Бот запущен — открой его в Telegram и нажми /start"
+  if (( HAD_BOT )); then ok "Бот перезапущен на новом коде"
+  else ok "Бот запущен — открой его в Telegram и нажми /start"; fi
   restart_web
 else
   err "Бот не запустился: journalctl -u awg-bot -n 30"

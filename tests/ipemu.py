@@ -30,7 +30,8 @@ def kv(args):
     out, i = {}, 0
     while i < len(args):
         k = args[i]
-        if k in ("from", "to", "lookup", "table", "priority", "pref", "fwmark", "dev", "metric", "src", "via", "iif", "mark"):
+        if k in ("from", "to", "lookup", "table", "priority", "pref", "fwmark", "dev", "metric", "src", "via", "iif", "mark",
+                 "suppress_prefixlength"):
             out[k] = args[i + 1] if i + 1 < len(args) else ""
             i += 2
         else:
@@ -56,6 +57,11 @@ if a[:2] == ["rule", "add"]:
     rules = load(RF, [])
     rule = {"prio": int(r.get("priority") or r.get("pref") or 32765), "from": r.get("from", "all"),
             "fwmark": r.get("fwmark", ""), "lookup": r.get("lookup") or r.get("table")}
+    # «to подсеть lookup main suppress_prefixlength 0» — к клиентам VPN по main
+    if r.get("to"):
+        rule["to"] = r["to"]
+    if r.get("suppress_prefixlength"):
+        rule["suppress"] = r["suppress_prefixlength"]
     # Действие вместо таблицы: «prohibit» — отказ (route get: Permission denied)
     if "prohibit" in r.get("_", []):
         rule["action"] = "prohibit"
@@ -66,6 +72,7 @@ elif a[:2] == ["rule", "del"]:
     rules = load(RF, [])
     for i, x in enumerate(rules):
         if ((not r.get("lookup") or x["lookup"] == r["lookup"]) and (not r.get("from") or x["from"] == r["from"])
+                and (not r.get("to") or x.get("to") == r["to"])
                 and (not r.get("fwmark") or x["fwmark"] == r["fwmark"])
                 and ("prohibit" not in r.get("_", []) or x.get("action") == "prohibit")
                 and (not r.get("priority") or x["prio"] == int(r["priority"]))):
@@ -76,8 +83,10 @@ elif a[:2] == ["rule", "del"]:
     sys.exit(2)
 elif a[:2] in (["rule", "show"], ["rule", "list"]) or a == ["rule"]:
     for x in sorted(load(RF, []), key=lambda x: x["prio"]):
-        print("%d:\tfrom %s%s %s" % (x["prio"], x["from"], " fwmark " + x["fwmark"] if x["fwmark"] else "",
-                                       "prohibit" if x.get("action") == "prohibit" else "lookup %s" % x["lookup"]))
+        print("%d:\tfrom %s%s%s %s%s" % (x["prio"], x["from"], " to " + x["to"] if x.get("to") else "",
+                                           " fwmark " + x["fwmark"] if x["fwmark"] else "",
+                                           "prohibit" if x.get("action") == "prohibit" else "lookup %s" % x["lookup"],
+                                           " suppress_prefixlength " + x["suppress"] if x.get("suppress") else ""))
 elif a[:2] == ["route", "flush"] and "cache" in a:
     pass
 elif a[:1] == ["route"] and len(a) > 1 and a[1] in ("replace", "add", "del", "flush", "show") and "table" in a:
@@ -113,6 +122,12 @@ elif a[:2] == ["route", "get"]:
     for x in sorted(load(RF, []), key=lambda x: x["prio"]) + [{"prio": 32766, "from": "all", "fwmark": "", "lookup": "main"}]:
         if x["from"] != "all" and (not src or ipaddress.ip_address(src) not in ipaddress.ip_network(x["from"], strict=False)):
             continue
+        if x.get("to") and ipaddress.ip_address(dst) not in ipaddress.ip_network(x["to"], strict=False):
+            continue
+        # main без маршрута по умолчанию: у подсети клиентов он свой — awg0
+        if x.get("to") and x.get("suppress") and x["lookup"] == "main":
+            print("%s from %s dev awg0 iif %s" % (dst, src, r.get("iif", "")))
+            sys.exit(0)
         if x["fwmark"]:
             val = x["fwmark"].split("/")[0]
             if mark.lower() != val.lower():

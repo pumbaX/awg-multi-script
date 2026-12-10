@@ -45,7 +45,10 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
   const nav = async (hash, sel = "h1") => {
     if (page.url() === base + "#" + hash) await page.reload({ waitUntil: "domcontentloaded" });
     else await page.goto(base + "#" + hash, { waitUntil: "domcontentloaded" });
-    await page.waitForSelector(sel); await page.waitForTimeout(300); await noNull();
+    await page.waitForSelector(sel);
+    // Обзор сперва рисуется из снимка на устройстве — проверки идут по свежему
+    if (hash === "/") await page.waitForFunction(() => !/обновляю/.test((document.querySelector(".head .eyebrow") || {}).textContent || ""), null, { timeout: 20000 });
+    await page.waitForTimeout(300); await noNull();
   };
   // Подсказка прошлого шага не должна сойти за итог этого
   const step = async (name, fn) => {
@@ -255,6 +258,10 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
     await step("обфускатор не установлен", async () => {
       await nav("/wgobf", "button:has-text('Установить')");
       await page.waitForSelector("text=STUN · видеозвонок");
+      // DNS клиентов — списком: те же семь, что при создании сервера, без Яндекса
+      const opts = await page.$$eval("select[data-name=wgobf-dns] option", (o) => o.map((x) => x.textContent));
+      if (opts.length !== 7 || !opts.some((t) => t.startsWith("DNS4EU")) || !opts.some((t) => t.startsWith("OpenDNS"))
+        || opts.some((t) => /Яндекс/.test(t))) throw new Error("DNS обфускатора: " + opts.join(" | "));
       await shot("14-wgobf-install");
     });
     await step("сервер после создания", async () => {
@@ -313,6 +320,46 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
     await page.waitForSelector(".head .sub >> text=/^" + (before - 1) + " из /");
     await page.click(".topo svg .node[data-c=alice]");
     await page.waitForURL(/#\/client\/alice$/);
+  });
+  await step("обзор: при открытии — сразу снимок с устройства, свежие сводки — следом", async () => {
+    await nav("/", ".head h1");
+    const has = await page.evaluate(() => { try { return !!JSON.parse(localStorage.getItem("awg-home-snap")).main[1]; } catch (_) { return false; } });
+    if (!has) throw new Error("снимок обзора не сохранился");
+    // Свежая сводка задерживается: экран — сразу из снимка, с пометкой «обновляю…»
+    let release; const gate = new Promise((ok) => { release = ok; });
+    const slow = async (r) => { await gate; r.continue().catch(() => {}); };
+    await page.route(/\/api\/status$/, slow);
+    try {
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.waitForSelector(".head .eyebrow >> text=обновляю", { timeout: 5000 });
+      if (!await page.$(".head h1") || await page.$("#app .spin")) throw new Error("из снимка не нарисовалось");
+      release();
+      await page.waitForFunction(() => !/обновляю/.test(document.querySelector(".head .eyebrow").textContent), null, { timeout: 20000 });
+    } finally { release(); await page.unroute(/\/api\/status$/, slow); }
+    // Снимку 3 часа — показан с возрастом; старше суток — не показывается
+    await page.evaluate(() => { const s = JSON.parse(localStorage.getItem("awg-home-snap")); s.at -= 3 * 3600000; localStorage.setItem("awg-home-snap", JSON.stringify(s)); });
+    let release2; const gate2 = new Promise((ok) => { release2 = ok; });
+    const slow2 = async (r) => { await gate2; r.continue().catch(() => {}); };
+    await page.route(/\/api\/status$/, slow2);
+    try {
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.waitForSelector(".head .eyebrow >> text=/обновляю… данные .+ назад/", { timeout: 5000 });
+    } finally { release2(); await page.unroute(/\/api\/status$/, slow2); }
+    await page.waitForFunction(() => !/обновляю/.test(document.querySelector(".head .eyebrow").textContent), null, { timeout: 20000 });
+    await page.evaluate(() => { const s = JSON.parse(localStorage.getItem("awg-home-snap")); s.at -= 25 * 3600000; localStorage.setItem("awg-home-snap", JSON.stringify(s)); });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForSelector(".head h1");
+    if (/обновляю/.test(await page.textContent(".head .eyebrow"))) throw new Error("показан снимок старше суток");
+  });
+  await step("обзор: события — только нынешних клиентов (удалённый остаётся в журнале)", async () => {
+    const logf = sandboxRoot + "/expire.log", was = fs.existsSync(logf) ? fs.readFileSync(logf, "utf8") : null;
+    fs.writeFileSync(logf, "2026-01-01 10:00:00 expired: ghost (было 2025-12-31)\n2026-01-02 10:00:00 limit90: alice (5 ГБ)\n");
+    try {
+      await nav("/", ".head h1");
+      await page.waitForSelector(".feed .ev");
+      const t = await page.textContent(".feed");
+      if (!/alice/.test(t) || /ghost/.test(t)) throw new Error("события: " + t);
+    } finally { if (was === null) fs.unlinkSync(logf); else fs.writeFileSync(logf, was); }
   });
   await step("список", async () => { await nav("/clients", "[data-name]"); await page.waitForSelector(".head h1 >> text=Клиенты"); await shot("02-clients"); });
   await step("поиск", async () => {
@@ -486,6 +533,9 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
     await shot("06-add");
     await page.click("text=Создать");
     await page.waitForURL(/#\/client\/carol\/qr/); await page.waitForSelector("img.qr, .card.muted");
+    // Exit-ноды на всех: под QR — маршрут, общий выход отмечен; ссылки на диагностику тут нет
+    await page.waitForSelector("[data-name=route] .rchips button[data-v=shared].on");
+    if (await page.$("[data-name=route] >> text=Куда идёт адрес")) throw new Error("под QR — ссылка «Куда идёт адрес»");
   });
   await step("переименование: «Назад» не ведёт на карточку со старым именем", async () => {
     await nav("/clients", "[data-name=carol]");
@@ -545,6 +595,17 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
   await step("мимикрия", async () => {
     await nav("/client/alice/mimicry", ".item");
     await page.waitForSelector(".item:has-text('Как у сервера') .sub");
+    // Крупный QUIC в цепочку не влезает: при «Цепочке» так и сказано, у DNS и при «Только I1» — нет
+    await page.click(".chip >> text=Цепочка I1-I5");
+    const w = await page.textContent("[data-name=mim-quic] .sub.warn").catch(() => "");
+    if (!/только I1/.test(w) || await page.$("[data-name=mim-dns] .sub.warn")) throw new Error("цепочка QUIC: " + w);
+    await page.click(".chip >> text=Только I1");
+    if (await page.$("[data-name=mim-quic] .sub.warn")) throw new Error("предупреждение при «Только I1»");
+    const gap = await page.evaluate(() => {
+      const card = document.querySelector("[data-name=mim-quic]").closest(".card"), ch = card.previousElementSibling;
+      return ch && ch.matches(".chips") ? Math.round(card.getBoundingClientRect().top - ch.getBoundingClientRect().bottom) : -1;
+    });
+    if (gap < 10) throw new Error("чипы уровня впритык к списку: " + gap);
     await shot("09-mimicry");
   });
   await step("удалить клиента: возврат к списку, первое «Назад» уводит с него", async () => {
@@ -1173,8 +1234,12 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
     const fake = async (r) => {
       const body = r.request().postData() || "";
       if (body.includes('["warp","status"]')) return r.fulfill({ contentType: "application/json", body: JSON.stringify({
-        ok: true, rc: 0, data: { backend: "wg", configured: true, up: true, scout: "0.13.2" }, log: "  Туннель : ● WARP FRA\n" }) });
-      if (body.includes('"scout-update"')) sent.push(body);
+        ok: true, rc: 0, data: { backend: "wg", configured: true, up: true, scout: "0.13.2", health: true, autopilot: false,
+          country: "DE", obfs: "Jc 6 · Jmin 10 · Jmax 50 · I1" }, log: "  Туннель : ● WARP FRA\n" }) });
+      if (body.includes('"scout-update"') || body.includes('"autopilot"') || body.includes('"obfs"') || body.includes('"endpoint"')) {
+        sent.push(body);
+        if (body.includes('"autopilot"')) return r.fulfill({ contentType: "application/json", body: JSON.stringify({ ok: true, rc: 0, data: null, log: "" }) });
+      }
       return r.continue();
     };
     await page.route("**/api/**", fake);
@@ -1186,9 +1251,45 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       if (del < 0 || !/Обновить скаут/.test(order[del + 1] || "")) throw new Error("кнопки: " + order.join(" | "));
       await page.waitForSelector("text=сейчас 0.13.2");
       await shot("31b-warp-scout");
+      // Автопилот: переключатель с страной поиска в подписи → «warp autopilot on»
+      await page.waitForSelector("[data-name=warp-autopilot] >> text=в стране Германия");
+      await page.click("[data-name=warp-autopilot] .item");
+      await page.waitForFunction(() => document.querySelector("[data-name=warp-autopilot] .switch.on"));
+      if (!sent.some((b) => b.includes('["warp","autopilot","on"]'))) throw new Error("автопилот не ушёл в awg2: " + sent.join(" "));
+      // Экран endpoint: текущая обфускация; страна — прошлая (DE), «Подобрать обфускацию» — в ней
+      await nav("/tunnels/warp/endpoint", R + "[data-name=warp-obfs] >> text=Jc 6 · Jmin 10 · Jmax 50");
+      await page.waitForSelector("[data-name=warp-country] >> text=Германия");
+      if (!await page.$("[data-name=warp-country] svg.flag")) throw new Error("у страны нет флага");
+      await page.click("button:has-text('Подобрать обфускацию')");
+      await page.waitForFunction(() => /Подбор обфускации WARP/.test(document.body.textContent));
+      if (!sent.some((b) => b.includes('["warp","obfs","DE"]'))) throw new Error("подбор не ушёл в awg2: " + sent.join(" "));
+      // Выбор страны: лист с поиском по названию, городу (кириллица — транслитом) и коду
+      await nav("/tunnels/warp/endpoint", R + "[data-name=warp-country] >> text=Германия");
+      await page.click("[data-name=warp-country]");
+      const pk = "[data-name=cf-country-pick]";
+      await page.waitForSelector(pk + " .cpi[data-cc=DE].on");
+      const cpis = () => page.$$eval(pk + " .cpi", (b) => b.map((x) => x.dataset.cc).join(","));
+      if ((await page.$$(pk + " .cpi")).length < 100) throw new Error("стран в списке: " + (await cpis()));
+      await page.fill(pk + " input[type=search]", "франкф");
+      await page.waitForFunction((sel) => document.querySelectorAll(sel).length === 1, pk + " .cpi");
+      if (await cpis() !== "DE") throw new Error("франкф: " + await cpis());
+      await page.fill(pk + " input[type=search]", "ам");
+      await page.waitForFunction((sel) => document.querySelectorAll(sel).length === 3, pk + " .cpi");
+      if (await cpis() !== "BR,JO,NL") throw new Error("ам: " + await cpis());
+      await page.fill(pk + " input[type=search]", "zz");
+      await page.waitForSelector(pk + " >> text=Ничего не нашлось");
+      await page.fill(pk + " input[type=search]", "nl");
+      await page.click(pk + " .cpi[data-cc=NL]");
+      await page.waitForSelector(pk, { state: "hidden" });
+      await page.waitForSelector("[data-name=warp-country] >> text=Нидерланды");
+      await shot("31c-warp-country");
+      await page.click("button:has-text('Искать в этой стране')");
+      await page.waitForFunction(() => /Поиск endpoint WARP \(Нидерланды\)/.test(document.body.textContent));
+      if (!sent.some((b) => b.includes('["warp","endpoint","NL"]'))) throw new Error("поиск не ушёл в awg2: " + sent.join(" "));
+      await nav("/tunnels/warp", R + "button:has-text('Обновить скаут')");
       await page.click("button:has-text('Обновить скаут')");
       await page.waitForFunction(() => /Обновление warpscout/.test(document.body.textContent));
-      if (!sent.length) throw new Error("обновление не ушло в awg2");
+      if (!sent.some((b) => b.includes("scout-update"))) throw new Error("обновление не ушло в awg2");
     } finally {
       await page.unroute("**/api/**", fake);
     }
@@ -1266,6 +1367,50 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
     await nav("/client/alice", ".rcard .rchips button[data-v=shared].on");
     await page.click(".rcard .rchips button[data-v=n1]");
     await page.waitForSelector(".rcard .rchips button[data-v=n1].on");
+    // Теперь «выбранные»: новый клиент идёт напрямую — выход выбирается сразу под QR,
+    // без поиска в списке, и со страницы конфига не уводит
+    // Форма уже открывалась: сначала её снимок («reloading»), потом свежая — пишем в свежую
+    await nav("/add", "#app:not(.reloading) input[placeholder=anna_phone]");
+    await page.fill("#app:not(.reloading) input[placeholder=anna_phone]", "erin");
+    await page.click("text=Создать");
+    await page.waitForURL(/#\/client\/erin\/qr/);
+    await page.waitForSelector("[data-name=route] .rchips button[data-v=off].on");
+    for (const v of ["shared", "n1"]) {
+      if (!await page.$(`[data-name=route] .rchips button[data-v=${v}]`)) throw new Error("под QR нет выхода " + v);
+    }
+    await page.click("[data-name=route] .rchips button[data-v=shared]");
+    await page.waitForSelector("[data-name=route] .rchips button[data-v=shared].on");
+    await page.waitForSelector(".toast >> text=Маршрут erin: Общий выход");
+    if (!/#\/client\/erin\/qr$/.test(page.url()) || !await page.$("img.qr, .card.muted")) throw new Error("выбор маршрута увёл со страницы QR");
+    await shot("36c-qr-route");
+    await nav("/client/erin", ".rcard .rchips button[data-v=shared].on");
+    await nav("/clients", "[data-name=erin]");
+    await page.click(".ctools button:has-text('Выбрать')");
+    await page.click("[data-name=erin] .name");
+    await page.click(".bar >> text=Удалить");
+    await page.waitForSelector(".toast >> text=Удалён: erin");
+    // Выход новых — «сразу на общий выход»: следующий новый клиент уже на нём, без выбора
+    await nav("/tunnels/exits", "[data-name=ex-new]");
+    if (await page.$("[data-name=ex-new] .switch.on")) throw new Error("выход новых по умолчанию не «напрямую»");
+    await page.click("[data-name=ex-new]");
+    await page.waitForSelector(".toast >> text=Новые клиенты — через общий выход");
+    await page.waitForSelector("[data-name=ex-new] .switch.on");
+    // Форма уже открывалась: сначала её снимок («reloading»), потом свежая — пишем в свежую
+    await nav("/add", "#app:not(.reloading) input[placeholder=anna_phone]");
+    await page.fill("#app:not(.reloading) input[placeholder=anna_phone]", "fred");
+    await page.click("text=Создать");
+    await page.waitForURL(/#\/client\/fred\/qr/);
+    await page.waitForSelector("[data-name=route] .rchips button[data-v=shared].on");
+    await nav("/tunnels/exits", "[data-name=ex-new] .switch.on");
+    await page.waitForSelector(".exl .item[data-name=fred] >> text=общий выход");
+    await page.click("[data-name=ex-new]");
+    await page.waitForSelector(".toast >> text=Новые клиенты — напрямую");
+    await nav("/clients", "[data-name=fred]");
+    await page.click(".ctools button:has-text('Выбрать')");
+    await page.click("[data-name=fred] .name");
+    await page.click(".bar >> text=Удалить");
+    await page.waitForSelector(".toast >> text=Удалён: fred");
+    await nav("/client/alice", ".rcard .rchips button[data-v=n1].on");
     await page.click(".rcard .rchips button[data-v=off]");
     await page.waitForSelector(".rcard .rchips button[data-v=off].on");
     await page.click(".rcard .rchips button[data-v=shared]");
@@ -1502,9 +1647,32 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
     }
   });
   await step("диагностика", async () => { await nav("/diag", "text=Система"); await shot("40-diag"); });
+  await step("скорость панели: экраны, вызовы awg2, замер и отчёт", async () => {
+    await nav("/clients", "[data-name]");
+    await nav("/server", "h1");
+    // Server-Timing от бота дошёл до страницы: у запросов — время awg2
+    const withAwg = await page.evaluate(() => PERF.req.some((r) => r.awg.length && r.bot > 0));
+    if (!withAwg) throw new Error("в замере запросов нет времени awg2 (Server-Timing)");
+    await nav("/diag", "text=Скорость панели");
+    await page.click("text=Скорость панели");
+    await page.waitForSelector("[data-name=perf-sys] >> text=Ядер процессора");
+    const navText = await page.textContent("[data-name=perf-nav]");
+    if (!/\/clients/.test(navText) || !/\/server/.test(navText)) throw new Error("экраны: " + navText);
+    if (/alice|bob/.test(navText)) throw new Error("в замере имена клиентов: " + navText);
+    await page.waitForSelector("[data-name=perf-stats] >> text=clients list");
+    await page.click("button:has-text('Замерить')");
+    await page.waitForSelector("[data-name=perf-run] >> text=Один вызов awg2", { timeout: 60000 });
+    await page.waitForSelector("[data-name=perf-run] >> text=tunnels status");
+    await page.click("button:has-text('По одному')");
+    await page.waitForSelector("[data-name=perf-prof] >> text=Где время у", { timeout: 90000 });
+    await page.click("[data-name=perf-copy]");
+    await shot("40a-perf");
+    await nav("/diag", "text=Система");          // следующие шаги — с экрана диагностики
+  });
   await step("домены мимикрии", async () => {
     await page.click("text=Домены мимикрии: мир");
-    await page.waitForSelector("button:has-text('Назад')", { timeout: 90000 });
+    await page.waitForFunction(() => /готово|ошибка/.test((document.querySelector("#app .jobhead .pill") || {}).textContent || ""),
+      null, { timeout: 90000 });
     await shot("41-domains");
   });
   await step("задача: связь пропала — «нет связи», «Повторить проверку» доводит до итога", async () => {
@@ -1532,6 +1700,43 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       await page.waitForSelector("text=Endpoint");
       await page.waitForSelector(".toast >> text=/Домены мимикрии \\(мир\\): (готово|ошибка)/", { timeout: 90000 });
     } finally { await page.unroute(/\/api\/job\/status$/); }
+  });
+  await step("задача идёт: «Отменить» (у поиска) и «Назад»; итог «отменено»", async () => {
+    await nav("/diag", "text=Система");
+    // Ответы задачи подменены: отмену на сервере проверяет тест awg2 (job stop)
+    let stopped = false, cancel = true;
+    const json = (r, body) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    await page.route(/\/api\/job$/, (r) => json(r, { ok: true, data: { id: "20261204-000000-abcd", cancel } }));
+    await page.route(/\/api\/job\/status$/, (r) => json(r, { ok: true, data: stopped
+      ? { state: "done", ok: false, rc: 130, error: "Отменено", offset: 20, log: "  ▲ Отменено\n" }
+      : { state: "running", offset: 10, log: "сканирую…\n" } }));
+    await page.route(/\/api\/job\/stop$/, (r) => { stopped = true; json(r, { ok: true, data: null }); });
+    try {
+      await page.click("text=Домены мимикрии: мир");
+      await page.waitForSelector("[data-name=job-cancel]");
+      await page.waitForSelector("[data-name=job-leave]");
+      await page.click("[data-name=job-cancel]");
+      await page.waitForSelector(".jobhead .pill:has-text('отменено')", { timeout: 10000 });
+      await page.waitForSelector(".jobhead .jt >> text=Отменено — ничего не изменилось");
+      const asked = (await page.evaluate(() => window.__log)).filter((l) => l.startsWith("confirm:Отменить «Домены мимикрии"));
+      if (!asked.length) throw new Error("отмена без вопроса");
+      if (await page.$("[data-name=job-cancel]")) throw new Error("«Отменить» осталась после итога");
+      // Не прерываемая задача — только «Назад»: уходит с экрана, задача идёт дальше
+      await nav("/diag", "text=Система");
+      stopped = false; cancel = false;
+      await page.click("text=Домены мимикрии: мир");
+      await page.waitForSelector("[data-name=job-leave]");
+      if (await page.$("[data-name=job-cancel]")) throw new Error("«Отменить» у не прерываемой задачи");
+      await page.click("[data-name=job-leave]");
+      await page.waitForFunction(() => !document.querySelector("#app .jobhead"), null, { timeout: 5000 });
+      stopped = true;                 // итог пришёл, когда экран уже другой — подсказкой
+      await page.waitForSelector(".toast >> text=/Домены мимикрии \\(мир\\): отменено/", { timeout: 10000 });
+    } finally {
+      await page.unroute(/\/api\/job$/); await page.unroute(/\/api\/job\/status$/); await page.unroute(/\/api\/job\/stop$/);
+    }
+    const r = await page.evaluate(() => fetch("/api/job/stop", { method: "POST", headers: { "Content-Type": "application/json",
+      Authorization: "tma " + Telegram.WebApp.initData }, body: JSON.stringify({ id: "20261204-000000-dead" }) }).then((x) => x.json()));
+    if (r.ok !== false || !/нет/.test(r.error || "")) throw new Error("/api/job/stop с чужим номером: " + JSON.stringify(r));
   });
   await step("журналы", async () => {
     await nav("/diag/logs", ".item");
@@ -1651,8 +1856,11 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
   await step("проверка обновлений — на месте, экран не перерисовывается", async () => {
     await page.evaluate(() => { document.querySelector("#app h1").dataset.keep = "1"; });
     await page.click("button:has-text('Проверить')");
-    await page.waitForSelector(".toast >> text=Доступна v9.9.9");
-    await page.waitForSelector("button:has-text('Обновить до v9.9.9')");
+    await page.waitForSelector(".toast >> text=/Доступно: awg2 v9\\.9\\.9/");
+    // Одна кнопка «Обновить» — awg2, затем бот и панель; новая версия — рядом с установленной
+    await page.waitForSelector("[data-name=update-go]");
+    await page.waitForSelector("[data-name=versions] >> text=→ v9.9.9");
+    if (await page.$("#app button:has-text('Обновить бота')")) throw new Error("на экране обновления осталась отдельная кнопка бота");
     if (!await page.$("#app h1[data-keep]")) throw new Error("экран обновления перерисовался целиком");
     // Список изменений из CHANGELOG.md канала — разметка без innerHTML
     await page.waitForSelector(".chlog-h >> text=Что нового в v9.9.9");
@@ -1662,32 +1870,87 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
     if (await page.locator(".chlog-v >> text=v1.1.1").count()) throw new Error("в списке изменений — уже установленная версия");
     await shot("48-update-available");
   });
-  await step("обновление: шкала по этапам журнала, в конце — 100% и зелёная", async () => {
+  await step("обновление: анимация по этапам журнала, связь пропала — «жду связь», в конце — 100% и готово", async () => {
     // Задача подставная: настоящее обновление заменило бы awg2 стенда
     const ver = await page.evaluate(() => S.version);
-    const steps = [["running", "→ Канал: стабильный\n"], ["running", "→ Прежняя версия: /usr/local/bin/awg2.bak\n"],
-      ["done", "√ Установлено: " + ver + "\n"]];
+    // null — бот перезапускается: запрос не доходит, задача на сервере идёт дальше
+    const steps = [["running", "→ Канал: стабильный\n"], ["running", "→ Прежняя версия: /usr/local/bin/awg2.bak\n√ Установлено: " + ver + "\n"],
+      ["running", "→ Бот и панель: 3.4.65 → 3.4.66\n→ Зависимости Python...\n"], null, null, null,
+      ["done", "→ Код и зависимости: /opt/awg-bot\n√ Бот перезапущен на новом коде\n"]];
     let i = 0;
     await page.route("**/api/job", (r) => r.fulfill({ contentType: "application/json", body: JSON.stringify({ ok: true, data: { id: "fake1" } }) }));
     await page.route("**/api/job/status", (r) => {
-      const [state, log] = steps[Math.min(i, steps.length - 1)]; i++;
+      const cur = steps[Math.min(i, steps.length - 1)]; i++;
+      if (!cur) return r.abort();
+      const [state, log] = cur;
       r.fulfill({ contentType: "application/json", body: JSON.stringify({ ok: true, data:
         { state, log, offset: i, ok: state === "done", data: { version: ver } } }) });
     });
     try {
-      await page.click("button:has-text('Обновить до v9.9.9')");
-      await page.waitForSelector(".jobhead .jbar");
-      await page.waitForFunction(() => +document.querySelector(".jbar").getAttribute("aria-valuenow") >= 75, null, { timeout: 15000 });
-      await page.waitForSelector(".jobhead .jbar.ok[aria-valuenow='100']", { timeout: 15000 });
-      await page.waitForSelector(".jobhead .jt >> text=/^100% · /");
-      await shot("48a-update-bar");
+      await page.click("[data-name=update-go]");
+      // По умолчанию — кольцо; тонкой шкалы у «Обновить» нет
+      await page.waitForSelector("[data-name=upd-anim].ua--ring");
+      if (await page.$(".jobhead .jbar")) throw new Error("у «Обновить» и анимация, и шкала");
+      await page.waitForFunction(() => +document.querySelector("[data-name=upd-anim]").getAttribute("aria-valuenow") >= 45, null, { timeout: 15000 });
+      await page.waitForSelector("[data-name=upd-anim].wait", { timeout: 15000 });
+      await page.waitForSelector(".jobhead .jt >> text=жду связь");
+      const waitPct = +await page.getAttribute("[data-name=upd-anim]", "aria-valuenow");
+      if (waitPct >= 85) throw new Error("без связи шкала ушла за следующий этап: " + waitPct);
+      await shot("48a-update-wait");
+      await page.waitForSelector("[data-name=upd-anim].done[aria-valuenow='100']", { timeout: 15000 });
+      if (await page.$("[data-name=upd-anim].wait")) throw new Error("связь вернулась, а «жду связь» осталось");
+      // Конфетти по умолчанию — и у кольца
+      await page.waitForSelector("[data-name=upd-anim] .ua-conf i", { state: "attached" });
+      // Галочка — внутри кольца, а не во весь экран; процент — один (в анимации), в строке — только время
+      const geo = await page.evaluate(() => { const r = (s) => document.querySelector(s).getBoundingClientRect();
+        return { ic: r("[data-name=upd-anim] .ua-n svg").width, ring: r("[data-name=upd-anim] .ua-ring > svg").width }; });
+      if (!(geo.ic > 0 && geo.ic < geo.ring / 3)) throw new Error("галочка не по размеру: " + JSON.stringify(geo));
+      await page.waitForFunction(() => /^[^%]*\d+\s*с$/.test(document.querySelector(".jobhead .jt").textContent.trim()), null, { timeout: 5000 })
+        .catch(async () => { throw new Error("строка времени: " + await page.textContent(".jobhead .jt")); });
+      await shot("48a-update-done");
     } finally {
       // Подмена задач — только для этого шага: иначе следующие задачи получили бы её ответы
       await page.unroute("**/api/job"); await page.unroute("**/api/job/status");
     }
     const r = await page.evaluate(() => [jobReached(JOB_STAGES["bot update"], "Скачиваю код бота\nЗависимости Python..."),
-      jobReached(JOB_STAGES["bot update"], "")]);
-    if (JSON.stringify(r) !== "[[30,75],[0,5]]") throw new Error("этапы обновления бота: " + JSON.stringify(r));
+      jobReached(JOB_STAGES["bot update"], ""), jobReached(JOB_STAGES["update install"], "Установлено: v1\nБот и панель: 1 → 2"),
+      jobReached(JOB_STAGES["update install"], "Бот и панель — уже последние (3.4.65)")]);
+    if (JSON.stringify(r) !== "[[30,75],[0,5],[45,52],[96,100]]") throw new Error("этапы обновления: " + JSON.stringify(r));
+    await nav("/update", "text=Канал");
+  });
+  await step("тема: анимация обновления — кольцо, конвейер или волна, с предпросмотром", async () => {
+    await page.click(".top button[aria-label='Тема']");
+    const pick = ".drawer.on [data-name=upd-anim-pick]";
+    await page.waitForSelector(pick + " button[data-v=ring].on");
+    await page.waitForSelector(".drawer.on .ua-prev .ua--ring");
+    await page.click(pick + " button[data-v=wave]");
+    await page.waitForSelector(".drawer.on .ua-prev .ua--wave");
+    const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("awg-look") || "{}").upd);
+    if (saved !== "wave") throw new Error("выбор не запомнился: " + saved);
+    await page.click(pick + " button[data-v=line]");
+    await page.waitForSelector(".drawer.on .ua-prev .ua--line");
+    // Конвейер с 0%: точка — на первом кружке, а не левее его, ещё до первого кадра
+    const off = await page.evaluate(() => {
+      const a = updAnim("line"); document.body.append(a.el);
+      const c = (s) => { const r = a.el.querySelector(s).getBoundingClientRect(); return r.left + r.width / 2; };
+      const d = Math.abs(c(".ua-tok") - c(".ua-st")); a.el.remove(); return d;
+    });
+    if (off > 2) throw new Error("точка конвейера на 0% не на первом кружке: смещение " + off);
+    await page.click(pick + " button[data-v=ring]");
+    await page.waitForSelector(".drawer.on .ua-prev .ua--ring");
+    // Раздел анимации — ниже «Клетки на фоне»
+    const below = await page.evaluate(() => { const t = (s) => document.querySelector(".drawer.on " + s).getBoundingClientRect().top;
+      return t("[data-name=upd-anim-pick]") > t("[aria-label='Клетка на фоне']"); });
+    if (!below) throw new Error("выбор анимации обновления — выше «Клетки на фоне»");
+    // Конфетти в конце — переключатель, по умолчанию включён, выбор запоминается
+    const cf = ".drawer.on [data-name=upd-confetti]";
+    await page.waitForSelector(cf + "[aria-checked=true]");
+    await page.click(cf);
+    await page.waitForSelector(cf + "[aria-checked=false]");
+    if (await page.evaluate(() => JSON.parse(localStorage.getItem("awg-look") || "{}").confetti) !== false) throw new Error("конфетти: выбор не запомнился");
+    await page.click(cf);
+    await page.waitForSelector(cf + "[aria-checked=true]");
+    await page.keyboard.press("Escape");
     await nav("/update", "text=Канал");
   });
   await step("стрелка ↑ у версии в шапке", async () => {
@@ -2072,15 +2335,16 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
     await nav("/bot", "text=Уведомления");
     await page.click("text=Уведомления");
     await page.waitForSelector("h1:has-text('Уведомления')");
-    if (await page.locator(".switch.on").count() !== 10) throw new Error("ждали 10 включённых уведомлений");
+    if (await page.locator(".switch.on").count() !== 11) throw new Error("ждали 11 включённых уведомлений");
     await page.waitForSelector(".card.item:has-text('Xray: через выход трафик не идёт и снова работает')");
     await page.waitForSelector(".card.item:has-text('Exit-нода не отвечает и снова работает')");
     await page.waitForSelector(".card.item:has-text('WARP упал или не отвечает и снова работает')");
     await page.waitForSelector(".card.item:has-text('Пятница: поддержать проект') >> text=только владельцу");
+    await page.waitForSelector(".card.item:has-text('1 января в 00:01: поздравление с Новым годом') >> text=по их времени");
     await page.click(".card.item >> text=Диск заполнен");
-    await page.waitForFunction(() => document.querySelectorAll(".switch.on").length === 9);
+    await page.waitForFunction(() => document.querySelectorAll(".switch.on").length === 10);
     await nav("/bot/alerts", ".switch");
-    if (await page.locator(".switch.on").count() !== 9) throw new Error("выключенное уведомление не сохранилось");
+    if (await page.locator(".switch.on").count() !== 10) throw new Error("выключенное уведомление не сохранилось");
     await shot("52a-alerts");
   });
   await step("меню бота в чат", async () => {
@@ -2298,6 +2562,103 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       if (bad.length) throw new Error(bad.join("; "));
     });
   }
+
+  // Новый год — по дате устройства (часы и пояс браузера подменены: Новосибирск, UTC+7 — даты
+  // у края суток не совпадают с UTC сервера): 29.12–8.01 гирлянда, снег
+  // на карточках и приветствие; снегопад — только 31 декабря и 1 января
+  await step("Новый год: гирлянда и сугробы 29.12–8.01, снегопад в новогоднюю ночь, приветствие; /api/me несёт часовой пояс", async () => {
+    const bad = [];
+    for (const [when, want] of [
+      [new Date("2026-12-28T23:50:00+07:00"), { on: false }],
+      [new Date("2026-12-29T00:10:00+07:00"), { on: true, snow: false, text: "С наступающим 2027!" }],
+      [new Date("2026-12-31T23:50:00+07:00"), { on: true, snow: true, text: "С наступающим 2027!" }],
+      [new Date("2027-01-01T00:30:00+07:00"), { on: true, snow: true, text: "С Новым 2027 годом!" }],
+      [new Date("2027-01-08T23:50:00+07:00"), { on: true, snow: false, text: "С Новым 2027 годом!" }],
+      [new Date("2027-01-09T00:05:00+07:00"), { on: false }]]) {
+      const c = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 }, timezoneId: "Asia/Novosibirsk" });
+      await c.clock.setFixedTime(when);
+      await c.route(/telegram\.org/, (r) => r.abort());
+      await c.addInitScript(({ initData, theme }) => {
+        const noop = () => {};
+        window.Telegram = { WebApp: { initData, colorScheme: theme, ready: noop, expand: noop, onEvent: noop, close: noop,
+          BackButton: { show: noop, hide: noop, onClick: noop }, HapticFeedback: { notificationOccurred: noop },
+          showConfirm: (t, cb) => cb(false), showAlert: noop } };
+        try { localStorage.setItem("awg-look", JSON.stringify({ skin: "toolza" })); } catch (_) { /* как есть */ }
+      }, { initData, theme });
+      const p = await c.newPage();
+      const me = [];
+      p.on("request", (r) => { if (r.url().endsWith("/api/me")) me.push(r.postData() || ""); });
+      p.on("pageerror", (e) => bad.push(`${when.toDateString()}: ${e}`));
+      await p.goto(base + "#/", { waitUntil: "domcontentloaded" });
+      await p.waitForSelector(".head h1");
+      await p.waitForTimeout(300);
+      const got = await p.evaluate(() => {
+        const card = document.querySelector("#app > .ny-card");
+        const kp = document.querySelector("#app > .kpis");
+        return { on: document.documentElement.classList.contains("ny-on"),
+          garland: document.querySelectorAll(".top .ny-garland i").length, snow: !!document.getElementById("ny-snow"),
+          text: card ? card.textContent : "", cap: kp ? getComputedStyle(kp).backgroundImage : "" };
+      });
+      const tag = when.toLocaleString("ru-RU", { timeZone: "Asia/Novosibirsk" });
+      if (got.on !== want.on || (got.garland > 0) !== want.on) bad.push(`${tag}: оформление ${JSON.stringify(got)}`);
+      if (want.on && got.snow !== want.snow) bad.push(`${tag}: снегопад ${got.snow}, ждали ${want.snow}`);
+      if (want.on ? !got.text.includes(want.text) || !got.text.includes("Спасибо, что ты с Тулзой") : got.text) bad.push(`${tag}: приветствие «${got.text}»`);
+      if (want.on !== /svg/.test(got.cap)) bad.push(`${tag}: снег на карточках ${got.cap.slice(0, 40)}`);
+      if (!me.some((b) => b.includes('"tz":"Asia/Novosibirsk"'))) bad.push(`${tag}: /api/me без часового пояса: ${me.join(" | ")}`);
+      // Снегопад не мешает нажатиям: «Проверить» нажимается сквозь снег
+      if (want.snow) {
+        await p.click("button:has-text('Проверить')");
+        await p.waitForURL(/#\/diag$/).catch(() => bad.push(`${tag}: сквозь снег кнопка не нажалась`));
+        await p.evaluate(() => { location.hash = "/server"; });
+        await p.waitForSelector("text=Endpoint");
+        if (!await p.evaluate(() => document.querySelectorAll(".top .ny-garland").length === 1 && !!document.getElementById("ny-snow")
+          && document.querySelectorAll("#ny-snow").length === 1)) bad.push(`${tag}: при переходе гирлянда или снег задвоились`);
+      }
+      await c.close();
+    }
+    // Тумблер в «Теме»: 30 декабря выключил — украшений нет и после перезагрузки; 2 декабря
+    // включил заранее — украшения уже сейчас; выбор — до 9 января, потом снова само
+    const tgl = async (when, want) => {
+      const c = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 } });
+      await c.clock.setFixedTime(when);
+      await c.route(/telegram\.org/, (r) => r.abort());
+      await c.addInitScript(({ initData, theme }) => {
+        const noop = () => {};
+        window.Telegram = { WebApp: { initData, colorScheme: theme, ready: noop, expand: noop, onEvent: noop, close: noop,
+          BackButton: { show: noop, hide: noop, onClick: noop }, HapticFeedback: { notificationOccurred: noop },
+          showConfirm: (t, cb) => cb(false), showAlert: noop } };
+        try { if (!localStorage.getItem("awg-look")) localStorage.setItem("awg-look", JSON.stringify({ skin: "toolza" })); } catch (_) { /* как есть */ }
+      }, { initData, theme });
+      const p = await c.newPage();
+      p.on("pageerror", (e) => bad.push(`тумблер: ${e}`));
+      await p.goto(base + "#/", { waitUntil: "domcontentloaded" });
+      await p.waitForSelector(".head h1");
+      const state = () => p.evaluate(() => ({ on: document.documentElement.classList.contains("ny-on"),
+        garland: !!document.querySelector(".top .ny-garland"), card: !!document.querySelector("#app > .ny-card") }));
+      const s0 = await state();
+      await p.click(".top button[aria-label='Тема']");
+      await p.waitForSelector(".drawer.on .tg[aria-label='Новогоднее настроение']");
+      const sw0 = await p.getAttribute(".drawer.on .tg[aria-label='Новогоднее настроение']", "aria-checked");
+      await p.click(".drawer.on .tg[aria-label='Новогоднее настроение']");
+      await p.waitForSelector(`.drawer.on .tg[aria-label='Новогоднее настроение'][aria-checked=${want}]`);
+      // «Обзор» перерисовывается с запросами к серверу — приветствие появится (или уйдёт) следом
+      await p.waitForFunction((w) => document.documentElement.classList.contains("ny-on") === w
+        && !!document.querySelector("#app > .ny-card") === w, want, { timeout: 10000 }).catch(() => {});
+      const s1 = await state();
+      await p.reload({ waitUntil: "domcontentloaded" }); await p.waitForSelector(".head h1"); await p.waitForTimeout(300);
+      const s2 = await state();
+      const until = await p.evaluate(() => (JSON.parse(localStorage.getItem("awg-look") || "{}").ny || {}).until);
+      await c.close();
+      return { s0, sw0, s1, s2, until };
+    };
+    const off = await tgl(new Date("2026-12-30T12:00:00"), false);
+    if (!off.s0.on || off.sw0 !== "true" || off.s1.on || off.s1.garland || off.s1.card || off.s2.on || off.s2.card
+      || off.until !== new Date(2027, 0, 9).getTime()) bad.push("тумблер выкл 30.12: " + JSON.stringify(off));
+    const on = await tgl(new Date("2026-12-02T12:00:00"), true);
+    if (on.s0.on || on.sw0 !== "false" || !on.s1.on || !on.s1.garland || !on.s1.card || !on.s2.on || !on.s2.card)
+      bad.push("тумблер вкл 2.12: " + JSON.stringify(on));
+    if (bad.length) throw new Error(bad.join("; "));
+  });
 
   const log = await page.evaluate(() => window.__log);
   say("ALERTS", JSON.stringify(log.filter((l) => l.startsWith("alert:"))));

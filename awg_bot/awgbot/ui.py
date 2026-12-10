@@ -40,6 +40,11 @@ esc = html.escape
 COLS = 2
 WIDE = 17           # ширина подписи, после которой кнопка — во всю строку (проверено на телефоне)
 
+# DNS в конфигах клиентов — тот же список, что CLIENT_DNS в awg2 и в панели; первый — по умолчанию
+CLIENT_DNS = [("Cloudflare", "1.1.1.1, 1.0.0.1"), ("Google", "8.8.8.8, 8.8.4.4"), ("Quad9", "9.9.9.9, 149.112.112.112"),
+              ("DNS4EU", "86.54.11.1, 86.54.11.13"), ("OpenDNS", "208.67.222.222, 208.67.220.220"),
+              ("AdGuard", "94.140.14.14, 94.140.15.15"), ("Control D", "76.76.2.0, 76.76.10.0")]
+
 
 class Row(tuple):
     """Кнопки одной строкой, без раскладки."""
@@ -281,9 +286,19 @@ def fmt_expire(ts: int | None) -> str:
     return f"{fmt_time(ts)} ({'через ' + fmt_dur(left) if left > 0 else 'истёк'})"
 
 
+def chain_word(n: object) -> str:
+    """Сколько пакетов профиля войдёт в цепочку I1-I5 (пусто — все пять)."""
+    n = n if isinstance(n, int) else 0
+    if not n or n >= 5:
+        return ""
+    return "в цепочку влезает только I1: пакет крупный" if n == 1 else f"в цепочке {n} пакета из 5"
+
+
 def profile_hints(profiles: list[dict]) -> str:
-    """Подсказки к профилям мимикрии — текстом: на кнопке им тесно."""
-    return "\n".join(f"• <b>{esc(p['label'])}</b> — {esc(p['hint'])}" for p in profiles)
+    """Подсказки к профилям мимикрии — текстом: на кнопке им тесно. Крупный
+    пакет (QUIC) в цепочку под предел длины влезает один — об этом тут же."""
+    return "\n".join(f"• <b>{esc(p['label'])}</b> — {esc(p['hint'])}"
+                     + (f" ⚠️ {chain_word(p.get('chain'))}" if chain_word(p.get("chain")) else "") for p in profiles)
 
 
 def state_icon(state: str) -> str:

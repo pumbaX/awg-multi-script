@@ -130,6 +130,11 @@ async def warp_screen(cb: CallbackQuery, state: FSMContext, arg: str = "") -> No
     if wg:
         hints.append("📥 Импорт — свой wgcf-profile.conf, если регистрация отсюда не проходит")
     if wg and conf:
+        hints.append("🔎 Поиск endpoint — лучший узел Cloudflare вместе с обфускацией AmneziaWG, с которой он прошёл")
+        hints.append("🎭 Обфускация — подобрать, когда WARP режут: первый пакет (QUIC, DNS, STUN, SIP), потом перебор, до 15 минут")
+        hints.append("🛩 Автопилот — WARP замолчал: клиенты напрямую, а он ищет другой узел"
+                     + (f" в стране {esc(d.get('country_label') or d['country'])}" if d.get("country") else "")
+                     + " и возвращает WARP")
         hints.append("🔄 Обновить скаут — последняя версия warpscout для поиска endpoint"
                      + (f" (сейчас {esc(d['scout'])})" if d.get("scout") else ""))
     await ui.render(cb, "<b>☁️ WARP (Cloudflare)</b>\n" + ui.pre(r.log, 1500, tail=False)
@@ -143,6 +148,9 @@ async def warp_screen(cb: CallbackQuery, state: FSMContext, arg: str = "") -> No
         ("🔑 Ключ Warp+", warp.data("key")) if wg and conf else None,
         ("📥 Импорт профиля", warp.data("import")) if wg else None,
         ("🔎 Поиск endpoint", warp.data("ep")) if wg and conf else None,
+        ("🎭 Обфускация", warp.data("obfs")) if wg and conf else None,
+        (f"{'✅' if d.get('autopilot') else '⬜️'} Автопилот",
+         warp.data("ap", "off" if d.get("autopilot") else "on")) if wg and conf else None,
         ("🔄 Обновить скаут", warp.data("scout")) if wg and conf else None,
         ("🔀 Сменить бэкенд", warp.data("backend")),
         ("🗑 Удалить", warp.data("rm")) if conf else None,
@@ -152,6 +160,19 @@ async def warp_screen(cb: CallbackQuery, state: FSMContext, arg: str = "") -> No
 @warp("scout")
 async def _warp_scout(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     await jobs.start(cb, "Обновление warpscout", "warp", "scout-update", back_to="warp")
+
+
+@warp("obfs")
+async def _warp_obfs(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    await jobs.start(cb, "Подбор обфускации WARP", "warp", "obfs", "auto", back_to="warp")
+
+
+@warp("ap")
+async def _warp_ap(cb: CallbackQuery, state: FSMContext, v: str) -> None:
+    r = await api.call("warp", "autopilot", "on" if v == "on" else "off")
+    if not r.ok:
+        await cb.answer(r.message[:190], show_alert=True)
+    await warp_screen(cb, state)
 
 
 @warp("install")
@@ -219,19 +240,57 @@ async def _warp_import_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> 
     await ui.result(msg, await api.call("warp", "import", stdin=text), "Импорт профиля WARP", "warp")
 
 
+def _flag(cc: str) -> str:
+    """DE → 🇩🇪: флаг из букв кода рисует сам Telegram."""
+    return "".join(chr(0x1F1E6 + ord(c) - 65) for c in cc) if re.fullmatch(r"[A-Z]{2}", cc) else "🌍"
+
+
+EP_MAX = 24             # найденных стран кнопками; больше — просим уточнить
+
+
 @warp("ep")
 async def _warp_ep(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    await ask.ask(cb, state, "warp_ep", "Страна выхода — две буквы (<code>DE</code>, <code>NL</code>) "
-                                        "или любая.", "warp", [("🌍 Любая страна", warp.data("epgo"))])
+    # Страна — из списка дата-центров Cloudflare: название, город или код; прошлая — кнопкой
+    d = await api.data("warp", "status", default={}) or {}
+    last = str(d.get("country") or "")
+    buttons = [("🌍 Любая страна", warp.data("epgo"))]
+    if re.fullmatch(r"[A-Z]{2}", last):
+        buttons.append((f"{_flag(last)} {(d.get('country_label') or last).split(' (')[0]}", warp.data("epc", last)))
+    await ask.ask(cb, state, "warp_ep", "<b>🔎 Страна выхода WARP</b>\nНапиши страну, город или код: "
+                                        "<code>Германия</code>, <code>Frankfurt</code>, <code>DE</code>.", "warp", buttons)
 
 
 @ask.on("warp_ep")
 async def _warp_ep_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
-    cc = ask.text_of(msg).upper()
-    if not re.fullmatch(r"[A-Z]{2}", cc):
-        await ask.retry(msg, state, ctx, "Две латинские буквы, например DE")
+    words = ask.text_of(msg).split()[:6]
+    rows = await api.data("warp", "countries", *words, default=None) if words else []
+    if rows is None:
+        await ask.retry(msg, state, ctx, "Список стран не получен — попробуй ещё раз")
         return
-    await jobs.start(msg, f"Поиск endpoint WARP ({cc})", "warp", "endpoint", cc, back_to="warp")
+    rows = [r for r in rows if isinstance(r, dict) and re.fullmatch(r"[A-Z]{2}", str(r.get("cc") or ""))]
+    if not rows:
+        await ask.retry(msg, state, ctx, "Не нашлось — напиши иначе: страну, город или код")
+        return
+    if len(rows) == 1:
+        r = rows[0]
+        await jobs.start(msg, f"Поиск endpoint WARP ({r.get('name') or r['cc']})", "warp", "endpoint", r["cc"],
+                         back_to="warp")
+        return
+    more = len(rows) > EP_MAX
+    await ui.render(msg, f"<b>🔎 Страна выхода WARP</b>\nНашлось: {len(rows)}. Выбери"
+                         + (f" — показаны первые {EP_MAX}, уточни запрос, чтобы увидеть остальные." if more else "."),
+                    ui.kb([(f"{_flag(r['cc'])} {r.get('name') or r['cc']}", warp.data("epc", r["cc"])) for r in rows[:EP_MAX]],
+                          ("🔎 Искать иначе", warp.data("ep")), ui.back("warp")))
+
+
+@warp("epc")
+async def _warp_ep_country(cb: CallbackQuery, state: FSMContext, cc: str) -> None:
+    if not re.fullmatch(r"[A-Z]{2}", cc):
+        await _warp_ep(cb, state, "")
+        return
+    rows = await api.data("warp", "countries", cc, default=[]) or []
+    name = next((r.get("name") for r in rows if isinstance(r, dict) and r.get("cc") == cc), "") or cc
+    await jobs.start(cb, f"Поиск endpoint WARP ({name})", "warp", "endpoint", cc, back_to="warp")
 
 
 @warp("epgo")
@@ -701,13 +760,28 @@ async def _ex_clients(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     route = {"kind": "exits", "mode": d.get("mode") or "all"}
     label = {"off": "напрямую", "shared": "общий"}
     page = int(arg) if arg.isdigit() else 0
+    # Выход новых клиентов — только в режиме «выбранные»: при «все» новые и так идут через ноды
+    peers, new = route["mode"] == "peers", d.get("new") == "shared"
     text = "<b>👥 Клиенты и exit-ноды</b>\n"
     text += ("Нажми клиента, чтобы выбрать его выход." if d.get("up")
              else "Маршруты выключены — выбор вступит в силу, когда их включишь.") + clients.odd_note(odd)
+    if peers:
+        text += f"\nНовые клиенты: <b>{'через общий выход' if new else 'напрямую'}</b>."
     await ui.render(cb, text, ui.kb(
         ui.paged([(f"{c['name']} → {label.get(clients.exit_of(c, route), clients.exit_of(c, route))}",
                    ex.data("pick", c["name"])) for c in rows], page, lambda p: ex.data("cl", str(p))),
+        ("🆕 Новые напрямую" if new else "🆕 Новые → общий", ex.data("new", "off" if new else "shared"))
+        if peers else None,
         ui.back("ex")))
+
+
+@ex("new")
+async def _ex_new(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    r = await api.call("exits", "new", "shared" if arg == "shared" else "off")
+    if not r.ok:
+        await ui.render(cb, ui.fail(r, "Новые клиенты"), ui.kb(ui.back(ex.data("cl"))))
+        return
+    await _ex_clients(cb, state, "")
 
 
 @ex("pick")

@@ -127,6 +127,7 @@ amnezia_migrate() {
     _amnezia_back "$c" "$restart"; _amnezia_state_clear; return 1
   fi
   mkdir -p "$AWG_DIR" && chmod 700 "$AWG_DIR"
+  expire_log_archive
   if ! { printf '%s\n\n' "$sum"; _postup_lines "$net" "$dev"; py amnezia-conf "$d" peers; } | write_file "$SERVER_CONF" 600; then
     err "awg0.conf не записан"
     rm -f "$SERVER_CONF"; _amnezia_back "$c" "$restart"; _amnezia_state_clear; return 1

@@ -8,12 +8,14 @@
 import base64
 import difflib
 import importlib
+import io
 import json
 import os
 import re
 import struct
 import sys
 import time
+import unicodedata
 import urllib.parse
 
 
@@ -1402,6 +1404,104 @@ def cmd_exit_conf_fix(path):
     write_atomic(path, "\n".join(out))
 
 
+# Параметры AmneziaWG в профиле WARP: Cloudflare их не знает, но мусорные
+# пакеты и первый пакет I1 перед рукопожатием проводят его мимо DPI.
+WARP_AWG_KEYS = ["Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4", "I5"]
+_WARP_NUM = re.compile(r"^\d{1,10}(-\d{1,10})?$")
+
+
+def _ini_pairs(text):
+    """(секция в нижнем регистре, ключ, значение) — строки «Ключ = значение»."""
+    sec = ""
+    for line in text.replace("\r", "").split("\n"):
+        t = line.strip()
+        if t.startswith("["):
+            sec = t.lower()
+            continue
+        k, sep, v = t.partition("=")
+        if sep:
+            yield sec, k.strip(), v.strip()
+
+
+def cmd_warp_merge(dst, src):
+    """Узел и обфускация из конфига warpscout (-conf) — в профиль WARP: Endpoint
+    в [Peer] и параметры AmneziaWG в [Interface]. Ключи и адрес профиля — свои:
+    у сканера своя учётная запись. Параметры, которых в найденном нет (I2…I5),
+    остаются. I1 — произвольная строка («<b 0x…>»), её не трогает ни sed, ни shell."""
+    found, ep = {}, ""
+    for sec, k, v in _ini_pairs(read(src)):
+        if sec == "[interface]" and k in WARP_AWG_KEYS and v:
+            if k[0] in "JSH" and not _WARP_NUM.match(v):
+                die(f"{k} = {v}: не число")
+            if "\n" in v or len(v) > 4096:
+                die(f"{k}: слишком длинное значение")
+            found[k] = v
+        elif sec == "[peer]" and k == "Endpoint":
+            ep = v
+    if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}:\d{1,5}|\[[0-9A-Fa-f:]+\]:\d{1,5}", ep):
+        die("в найденном конфиге нет Endpoint")
+    out, sec, done = [], "", False
+
+    def put_params():
+        while out and not out[-1].strip():
+            out.pop()
+        out.extend(f"{k} = {found[k]}" for k in WARP_AWG_KEYS if k in found)
+        out.append("")
+
+    for line in read(dst).replace("\r", "").split("\n"):
+        t = line.strip()
+        if t.startswith("["):
+            if sec == "[interface]" and not done:
+                put_params()
+                done = True
+            sec = t.lower()
+            out.append(line)
+            continue
+        k = t.partition("=")[0].strip()
+        if sec == "[interface]" and k in found:
+            continue
+        if sec == "[peer]" and k == "Endpoint":
+            out.append(f"Endpoint = {ep}")
+            continue
+        out.append(line)
+    if sec == "[interface]" and not done:
+        put_params()
+        done = True
+    if not done:
+        die("в профиле нет секции [Interface]")
+    write_atomic(dst, "\n".join(out).rstrip("\n") + "\n")
+
+
+def cmd_ws_junk(text_file):
+    """Строка «warpscout scan -proto awg -jc N -jmin N -jmax N [-i1 "…"|-i1 none]»
+    из вывода find-junk → по строке «-jc» «N» … (готовые аргументы скана)."""
+    import shlex
+    cmd = ""
+    for line in read(text_file).replace("\r", "").split("\n"):
+        if re.search(r"\bscan\b.*-jc\s+\d", line):
+            cmd = line.strip()
+    if not cmd:
+        die("find-junk не нашёл набор")
+    try:
+        argv = shlex.split(cmd)
+    except ValueError as e:
+        die(f"команда find-junk не разобрана: {e}")
+    args, i = [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-jc", "-jmin", "-jmax") and i + 1 < len(argv) and _WARP_NUM.match(argv[i + 1]):
+            args += [a, argv[i + 1]]
+            i += 2
+        elif a == "-i1" and i + 1 < len(argv) and "\n" not in argv[i + 1]:
+            args += [a, argv[i + 1]]
+            i += 2
+        else:
+            i += 1
+    if "-jc" not in args:
+        die("в команде find-junk нет -jc")
+    print("\n".join(args))
+
+
 # Хуки awg-quick/wg-quick (PreUp/PostUp/PreDown/PostDown) выполняются через
 # eval от root. Конфиг сервера из бэкапа мог прийти чужой — пропускаем только
 # команды, какие пишет сама Тулза и её прежние версии: iptables/ip6tables,
@@ -1824,20 +1924,56 @@ def cmd_xray_tags(path):
         print(t)
 
 
-def cmd_xray_outs(path, names=""):
+def _xray_out_rows(conf, names=""):
     """Выходы для карточек панели: тег, протокол, защита, транспорт, адрес, порт,
-    имя (у выходов подписки — из неё) (TSV)."""
+    имя (у выходов подписки — из неё) — строки TSV."""
     clean = lambda v: str(v).replace("\t", " ").replace("\n", " ")  # noqa: E731
     known = _sub_names(names) if names else {}
-    for o in jload(path).get("outbounds", []):
+    rows = []
+    for o in conf.get("outbounds", []):
         if not o.get("tag") or o.get("protocol") in SKIP_PROTO:
             continue
         st, sets = o.get("streamSettings") or {}, o.get("settings") or {}
         srv = (sets.get("vnext") or sets.get("servers") or [sets])[0] or {}
         port = srv.get("port") or 0
-        print("\t".join(clean(v) for v in (o["tag"], o.get("protocol", ""), st.get("security") or "none",
-                                          st.get("network") or "tcp", srv.get("address", ""),
-                                          port if isinstance(port, int) else 0, known.get(o["tag"], ""))))
+        rows.append("\t".join(clean(v) for v in (o["tag"], o.get("protocol", ""), st.get("security") or "none",
+                                                st.get("network") or "tcp", srv.get("address", ""),
+                                                port if isinstance(port, int) else 0, known.get(o["tag"], ""))))
+    return rows
+
+
+def cmd_xray_outs(path, names=""):
+    """Выходы для карточек панели (TSV, см. _xray_out_rows)."""
+    for row in _xray_out_rows(jload(path), names):
+        print(row)
+
+
+def cmd_xray_facts(path, names=""):
+    """Сводка конфига Xray одним запуском — для статуса (API и меню), который
+    звал на это по Python на каждый пункт: строки «ключ<TAB>значение»:
+    bal — балансировщик, main — выход по умолчанию, obs — observatory (JSON),
+    line — он же одной строкой, tag — выход (по строке на каждый), out —
+    карточка выхода (TSV). Пункт, который не прочитался, пропущен: оболочка
+    подставит то же, что при сбое отдельной команды."""
+    try:
+        conf = jload(path)
+    except (OSError, ValueError):
+        sys.exit(1)
+    one = lambda v: str(v).replace("\n", " ")  # noqa: E731
+    out = []
+    for key, fn in (("bal", lambda: _xray_balancer(conf)), ("main", lambda: _xray_main(conf)),
+                    ("obs", lambda: json.dumps(_obs_info(conf), ensure_ascii=False)),
+                    ("line", lambda: _obs_line(_obs_info(conf)))):
+        try:
+            out.append("%s\t%s" % (key, one(fn())))
+        except Exception:  # noqa: BLE001 — как упавшая отдельная команда
+            pass
+    for key, fn in (("tag", lambda: proxy_tags(conf)), ("out", lambda: _xray_out_rows(conf, names))):
+        try:
+            out += ["%s\t%s" % (key, one(v)) for v in fn()]
+        except Exception:  # noqa: BLE001
+            pass
+    print("\n".join(out))
 
 
 # ── Подписка ──────────────────────────────────────────────
@@ -2300,9 +2436,19 @@ def cmd_xray_balancer(path, strategy):
     jsave(path, conf)
 
 
+def _xray_balancer(conf):
+    b = conf.get("routing", {}).get("balancers") or []
+    return b[0].get("strategy", {}).get("type", "random") if b else "off"
+
+
 def cmd_xray_balancer_get(path):
-    b = jload(path).get("routing", {}).get("balancers") or []
-    print(b[0].get("strategy", {}).get("type", "random") if b else "off")
+    print(_xray_balancer(jload(path)))
+
+
+def _obs_line(info):
+    host = info["probeUrl"].split("://", 1)[-1][:40]
+    extra = " · параллельно" if info["enableConcurrency"] else ""
+    return "%s · %s%s" % (info["probeInterval"], host, extra)
 
 
 def cmd_xray_observatory_get(path, fmt="json"):
@@ -2313,9 +2459,7 @@ def cmd_xray_observatory_get(path, fmt="json"):
                               1 if info["enableConcurrency"] else 0))
         return
     if fmt == "line":
-        host = info["probeUrl"].split("://", 1)[-1][:40]
-        extra = " · параллельно" if info["enableConcurrency"] else ""
-        print("%s · %s%s" % (info["probeInterval"], host, extra))
+        print(_obs_line(info))
         return
     if fmt != "json":
         die("формат: json|shell|line")
@@ -2458,9 +2602,13 @@ def cmd_xray_main(path, tag):
     jsave(path, conf)
 
 
+def _xray_main(conf):
+    rule = _xray_main_rule(conf.get("routing", {}).get("rules", []))
+    return "balancer" if rule and rule.get("balancerTag") else (rule or {}).get("outboundTag", "")
+
+
 def cmd_xray_main_get(path):
-    rule = _xray_main_rule(jload(path).get("routing", {}).get("rules", []))
-    print("balancer" if rule and rule.get("balancerTag") else (rule or {}).get("outboundTag", ""))
+    print(_xray_main(jload(path)))
 
 
 def cmd_xray_prepare(path, mode, peers=""):
@@ -2650,7 +2798,13 @@ ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def _typed(val, typ):
-    """Значение по типу ключа: s строка, n число, b да/нет, j JSON, f файл."""
+    """Значение по типу ключа: s строка, n число, b да/нет, j JSON, f файл;
+    L — список строк, R=колонки — список объектов (строки TSV): элементы через
+    \\x1f (_kvl, _kvr) — без отдельного Python на список, как с py json-list."""
+    if typ == "L":
+        return [x for x in val.split(KV_SEP) if x]
+    if typ.startswith("R="):
+        return _rows([_split_key(c) for c in typ[2:].split(",")], val.split(KV_SEP))
     if typ == "n":
         try:
             return int(val)
@@ -2677,9 +2831,23 @@ def _stdin_lines():
     return [l[:-1] if l.endswith("\r") else l for l in sys.stdin.read().split("\n")]
 
 
+KV_SEP = "\x1f"             # разделитель элементов в значениях L и R= (json-kv)
+
+
 def _split_key(key):
     name, _, typ = key.partition(":")
     return name, typ or "s"
+
+
+def _rows(spec, lines):
+    rows = []
+    for line in lines:
+        if not line:
+            continue
+        vals = line.split("\t")
+        vals += [""] * (len(spec) - len(vals))
+        rows.append({name: _typed(v, typ) for (name, typ), v in zip(spec, vals)})
+    return rows
 
 
 def cmd_json_kv():
@@ -2762,15 +2930,7 @@ def cmd_dns_check(path, *names):
 
 def cmd_json_rows(*cols):
     """Строки TSV → список объектов по колонкам «имя[:тип]»."""
-    spec = [_split_key(c) for c in cols]
-    rows = []
-    for line in _stdin_lines():
-        if not line:
-            continue
-        vals = line.split("\t")
-        vals += [""] * (len(spec) - len(vals))
-        rows.append({name: _typed(v, typ) for (name, typ), v in zip(spec, vals)})
-    print(json.dumps(rows, ensure_ascii=False))
+    print(json.dumps(_rows([_split_key(c) for c in cols], _stdin_lines()), ensure_ascii=False))
 
 
 def cmd_json_list():
@@ -2927,6 +3087,614 @@ def cmd_api_jobs(jobs_dir, *active_ids):
     print(json.dumps(rows, ensure_ascii=False))
 
 
+# ── Дата-центры Cloudflare ────────────────────────────────
+# colo из cdn-cgi/trace (FRA, AMS…) → город и страна: статус WARP по-человечески
+# и выбор страны поиска узла по названию, городу или коду. Данные — списки
+# speed.cloudflare.com/locations и cloudflarestatus.com (по сборке
+# Netrvin/cloudflare-colo-list, MIT), декабрь 2026; названия стран — по-русски.
+CF_COLOS = """
+AAE DZ Annaba
+ABJ CI Abidjan
+ABQ US Albuquerque
+ACC GH Accra
+ACX CN Xingyi
+ADB TR Izmir
+ADD ET Addis Ababa
+ADL AU Adelaide
+AGR IN Agra
+AIP IN Jalandhar
+AKL NZ Auckland
+AKX KZ Aktobe
+ALA KZ Almaty
+ALG DZ Algiers
+AMD IN Ahmedabad
+AMM JO Amman
+AMS NL Amsterdam
+ANC US Anchorage
+ARI CL Arica
+ARN SE Stockholm
+ARU BR Aracatuba
+ASK CI Yamoussoukro
+ASU PY Asunción
+ATH GR Athens
+ATL US Atlanta
+AUS US Austin
+AVA CN Anshun
+BAH BH Manama
+BAQ CO Barranquilla
+BBI IN Bhubaneswar
+BCN ES Barcelona
+BDQ IN Jamnagar
+BEG RS Belgrade
+BEL BR Belém
+BEY LB Beirut
+BGI BB Bridgetown
+BGR US Bangor
+BGW IQ Baghdad
+BKK TH Bangkok
+BLR IN Bangalore
+BNA US Nashville
+BNE AU Brisbane
+BOD FR Bordeaux
+BOG CO Bogotá
+BOM IN Mumbai
+BOS US Boston
+BRU BE Brussels
+BSB BR Brasilia
+BSR IQ Basra
+BTS SK Bratislava
+BUD HU Budapest
+BWN BN Bandar Seri Begawan
+CAI EG Cairo
+CAN CN Guangzhou
+CAW BR Campos dos Goytacazes
+CBR AU Canberra
+CCU IN Kolkata
+CDG FR Paris
+CEB PH Cebu
+CFC BR Cacador
+CGB BR Cuiaba
+CGD CN Changde
+CGK ID Jakarta
+CGO CN Zhengzhou
+CGP BD Chittagong
+CGY PH Cagayan de Oro
+CHC NZ Christchurch
+CJB IN Coimbatore
+CKG CN Chongqing
+CLE US Cleveland
+CLO CO Cali
+CLT US Charlotte
+CMB LK Colombo
+CMH US Columbus
+CNF BR Belo Horizonte
+CNN IN Kannur
+CNX TH Chiang Mai
+COK IN Kochi
+COR AR Córdoba
+CPH DK Copenhagen
+CPT ZA Cape Town
+CRK PH Tarlac City
+CSX CN Changsha
+CTU CN Chengdu
+CVG US Cincinnati
+CWB BR Curitiba
+CZL DZ Constantine
+CZX CN Changzhou
+DAC BD Dhaka
+DAD VN Da Nang
+DAR TZ Dar es Salaam
+DEL IN New Delhi
+DEN US Denver
+DFW US Dallas
+DKR SN Dakar
+DLA CM Douala
+DLC CN Dalian
+DME RU Moscow
+DMM SA Dammam
+DOH QA Doha
+DPS ID Denpasar
+DTW US Detroit
+DUB IE Dublin
+DUR ZA Durban
+DUS DE Düsseldorf
+DXB AE Dubai
+DYU TJ Dushanbe
+EBB UG Kampala
+EBL IQ Erbil
+EVN AM Yerevan
+EWR US Newark
+EZE AR Buenos Aires
+FCO IT Rome
+FIH CD Kinshasa
+FLN BR Florianopolis
+FOC CN Fuzhou
+FOR BR Fortaleza
+FRA DE Frankfurt
+FRU KG Bishkek
+FSD US Sioux Falls
+FUK JP Fukuoka
+FUO CN Foshan
+GBE BW Gaborone
+GDL MX Guadalajara
+GEO GY Georgetown
+GIG BR Rio de Janeiro
+GND GD St. George's
+GOT SE Gothenburg
+GRU BR São Paulo
+GUA GT Guatemala City
+GUM GU Hagatna
+GVA CH Geneva
+GYD AZ Baku
+GYE EC Guayaquil
+GYN BR Goiania
+HAK CN Chengmai
+HAM DE Hamburg
+HAN VN Hanoi
+HBA AU Hobart
+HEL FI Helsinki
+HFA IL Haifa
+HGH CN Shaoxing
+HKG HK Hong Kong
+HNL US Honolulu
+HRE ZW Harare
+HYD IN Hyderabad
+HYN CN Taizhou
+IAD US Ashburn
+IAH US Houston
+ICN KR Seoul
+IND US Indianapolis
+ISB PK Islamabad
+IST TR Istanbul
+ISU IQ Sulaymaniyah
+IXC IN Chandigarh
+JAI IN Jaipur
+JAX US Jacksonville
+JDO BR Juazeiro do Norte
+JED SA Jeddah
+JHB MY Johor Bahru
+JIB DJ Djibouti
+JNB ZA Johannesburg
+JOG ID Yogyakarta
+JOI BR Joinville
+JRG IN Sambalpur
+JXG CN Jiaxing
+KBP UA Kyiv
+KCH MY Kuching
+KEF IS Reykjavík
+KGL RW Kigali
+KHH TW Kaohsiung City
+KHI PK Karachi
+KHN CN Nanchang
+KIN JM Kingston
+KIV MD Chișinău
+KIX JP Osaka
+KMG CN Kunming
+KNU IN Kanpur
+KTM NP Kathmandu
+KUL MY Kuala Lumpur
+KWE CN Guiyang
+KWI KW Kuwait City
+LAD AO Luanda
+LAS US Las Vegas
+LAX US Los Angeles
+LCA CY Nicosia
+LED RU Saint Petersburg
+LHE PK Lahore
+LHR GB London
+LHW CN Lanzhou
+LIM PE Lima
+LIS PT Lisbon
+LJU SI Ljubljana
+LLK AZ Astara
+LLW MW Lilongwe
+LOS NG Lagos
+LPB BO La Paz
+LUH IN Ludhiana
+LUN ZM Lusaka
+LUX LU Luxembourg City
+LYA CN Luoyang
+LYS FR Lyon
+MAA IN Chennai
+MAD ES Madrid
+MAN GB Manchester
+MAO BR Manaus
+MBA KE Mombasa
+MCI US Kansas City
+MCT OM Muscat
+MDE CO Medellín
+MEL AU Melbourne
+MEM US Memphis
+MEX MX Mexico City
+MFM MO Macau
+MIA US Miami
+MLA MT Valletta
+MLE MV Male
+MLG ID Malang
+MNL PH Manila
+MPM MZ Maputo
+MRS FR Marseille
+MRU MU Port Louis
+MSP US Minneapolis
+MSQ BY Minsk
+MUC DE Munich
+MXP IT Milan
+NAG IN Nagpur
+NBO KE Nairobi
+NJF IQ Najaf
+NOU NC Noumea
+NQN AR Neuquen
+NQZ KZ Astana
+NRT JP Tokyo
+NVT BR Timbo
+OKA JP Naha
+OKC US Oklahoma City
+OMA US Omaha
+ORD US Chicago
+ORF US Norfolk
+ORN DZ Oran
+OSL NO Oslo
+OTP RO Bucharest
+OUA BF Ouagadougou
+PAT IN Patna
+PBH BT Thimphu
+PBM SR Paramaribo
+PDX US Portland
+PER AU Perth
+PHL US Philadelphia
+PHX US Phoenix
+PIT US Pittsburgh
+PKX CN Beijing
+PMO IT Palermo
+PMW BR Palmas
+PNH KH Phnom Penh
+PNQ IN Pune
+POA BR Porto Alegre
+POS TT Port of Spain
+PPT PF Tahiti
+PRG CZ Prague
+PRN XK Prishtine
+PTY PA Panama City
+QRO MX Queretaro
+QWJ BR Americana
+RAO BR Ribeirao Preto
+RDU US Durham
+REC BR Recife
+RIC US Richmond
+RIX LV Riga
+RUH SA Riyadh
+RUN RE Saint-Denis
+SAN US San Diego
+SAP HN San Pedro Sula
+SAT US San Antonio
+SCL CL Santiago
+SDQ DO Santo Domingo
+SEA US Seattle
+SFO US San Francisco
+SGN VN Ho Chi Minh City
+SHA CN Shanghai
+SIN SG Singapore
+SJC US San Jose
+SJK BR São José dos Campos
+SJO CR San José
+SJP BR São José do Rio Preto
+SJU PR San Juan
+SJW CN Hengshui
+SKG GR Thessaloniki
+SKP MK Skopje
+SLC US Salt Lake City
+SMF US Sacramento
+SOD BR Sorocaba
+SOF BG Sofia
+SSA BR Salvador
+STI DO Santiago de los Caballeros
+STL US St. Louis
+STR DE Stuttgart
+SUV FJ Suva
+SYD AU Sydney
+SZX CN Shenzhen
+TAO CN Qingdao
+TBS GE Tbilisi
+TEN CN Tongren
+TEZ IN Nagaon
+TGU HN Tegucigalpa
+TIA AL Tirana
+TLH US Tallahassee
+TLL EE Tallinn
+TLV IL Tel Aviv
+TNA CN Jinan
+TNR MG Antananarivo
+TPA US Tampa
+TPE TW Taipei
+TUN TN Tunis
+TXL DE Berlin
+TYN CN Yangquan
+UDI BR Uberlandia
+UDR IN Udaipur
+UIO EC Quito
+ULN MN Ulaanbaatar
+URT TH Surat Thani
+VCP BR Campinas
+VIE AT Vienna
+VIX BR Vitoria
+VNO LT Vilnius
+VTE LA Vientiane
+WAW PL Warsaw
+WDH NA Windhoek
+WLG NZ Wellington
+WRO PL Wroclaw
+WUH CN Wuhan
+XAP BR Chapeco
+XFN CN Xiangyang
+XIY CN Baoji
+XNH IQ Nasiriyah
+YHZ CA Halifax
+YUL CA Montréal
+YVR CA Vancouver
+YWG CA Winnipeg
+YXE CA Saskatoon
+YYC CA Calgary
+YYZ CA Toronto
+ZAG HR Zagreb
+ZDM PS Ramallah
+ZRH CH Zurich
+"""
+CC_RU = """
+AE ОАЭ
+AL Албания
+AM Армения
+AO Ангола
+AR Аргентина
+AT Австрия
+AU Австралия
+AZ Азербайджан
+BB Барбадос
+BD Бангладеш
+BE Бельгия
+BF Буркина-Фасо
+BG Болгария
+BH Бахрейн
+BN Бруней
+BO Боливия
+BR Бразилия
+BT Бутан
+BW Ботсвана
+BY Беларусь
+CA Канада
+CD ДР Конго
+CH Швейцария
+CI Кот-д’Ивуар
+CL Чили
+CM Камерун
+CN Китай
+CO Колумбия
+CR Коста-Рика
+CY Кипр
+CZ Чехия
+DE Германия
+DJ Джибути
+DK Дания
+DO Доминиканская Республика
+DZ Алжир
+EC Эквадор
+EE Эстония
+EG Египет
+ES Испания
+ET Эфиопия
+FI Финляндия
+FJ Фиджи
+FR Франция
+GB Великобритания
+GD Гренада
+GE Грузия
+GH Гана
+GR Греция
+GT Гватемала
+GU Гуам
+GY Гайана
+HK Гонконг
+HN Гондурас
+HR Хорватия
+HU Венгрия
+ID Индонезия
+IE Ирландия
+IL Израиль
+IN Индия
+IQ Ирак
+IS Исландия
+IT Италия
+JM Ямайка
+JO Иордания
+JP Япония
+KE Кения
+KG Киргизия
+KH Камбоджа
+KR Южная Корея
+KW Кувейт
+KZ Казахстан
+LA Лаос
+LB Ливан
+LK Шри-Ланка
+LT Литва
+LU Люксембург
+LV Латвия
+MD Молдова
+MG Мадагаскар
+MK Северная Македония
+MN Монголия
+MO Макао
+MT Мальта
+MU Маврикий
+MV Мальдивы
+MW Малави
+MX Мексика
+MY Малайзия
+MZ Мозамбик
+NA Намибия
+NC Новая Каледония
+NG Нигерия
+NL Нидерланды
+NO Норвегия
+NP Непал
+NZ Новая Зеландия
+OM Оман
+PA Панама
+PE Перу
+PF Французская Полинезия
+PH Филиппины
+PK Пакистан
+PL Польша
+PR Пуэрто-Рико
+PS Палестинские территории
+PT Португалия
+PY Парагвай
+QA Катар
+RE Реюньон
+RO Румыния
+RS Сербия
+RU Россия
+RW Руанда
+SA Саудовская Аравия
+SE Швеция
+SG Сингапур
+SI Словения
+SK Словакия
+SN Сенегал
+SR Суринам
+TH Таиланд
+TJ Таджикистан
+TN Тунис
+TR Турция
+TT Тринидад и Тобаго
+TW Тайвань
+TZ Танзания
+UA Украина
+UG Уганда
+US США
+VN Вьетнам
+XK Косово
+ZA ЮАР
+ZM Замбия
+ZW Зимбабве
+"""
+
+
+def _colos():
+    return [ln.split(" ", 2) for ln in CF_COLOS.strip().splitlines()]
+
+
+def _cc_ru():
+    return dict(ln.split(" ", 1) for ln in CC_RU.strip().splitlines())
+
+
+def _fold(s):
+    """Для поиска: регистр, ё/е и диакритика не важны (Düsseldorf = dusseldorf)."""
+    s = unicodedata.normalize("NFKD", str(s).lower().replace("ё", "е"))
+    return "".join(ch for ch in s if not unicodedata.combining(ch))
+
+
+def colo_countries():
+    """Страны с дата-центрами: [{cc, name, cities}] по алфавиту русских названий."""
+    ru, by = _cc_ru(), {}
+    for _, cc, city in _colos():
+        cities = by.setdefault(cc, [])
+        if city not in cities:
+            cities.append(city)
+    return sorted(({"cc": cc, "name": ru.get(cc, cc), "cities": sorted(v)} for cc, v in by.items()),
+                  key=lambda r: _fold(r["name"]))
+
+
+def cmd_ws_countries():
+    """Вывод warpscout scan -json (stdin) → коды стран узлов, где есть рабочие
+    endpoint, по убыванию числа (поровну — в порядке вывода сканера). Страна — по коду узла (FRA → DE) из таблицы
+    дата-центров, нет его там — node_country из двух букв. Узлы, которые DPI
+    рвёт посреди сессии (torn-down и т. п.), не в счёт. Вход не JSON (старая
+    сборка без -json) — выход 3: тогда о стране ничего не известно."""
+    text = sys.stdin.read()
+    # JSON сканера — вперемешку со строками хода («28/70»), одной строкой или
+    # с переносами: берём каждый целый JSON-объект, где бы он ни начинался
+    docs, dec, i = [], json.JSONDecoder(), 0
+    while True:
+        m = re.compile(r"[{\[]").search(text, i)
+        if not m:
+            break
+        try:
+            obj, end = dec.raw_decode(text, m.start())
+        except ValueError:
+            i = m.start() + 1
+            continue
+        if isinstance(obj, (dict, list)):
+            docs.append(obj)
+        i = end
+    if not docs:
+        sys.exit(3)
+    colo_cc = {c[0]: c[1] for c in _colos()}
+    count = {}
+
+    def walk(x):
+        if isinstance(x, list):
+            for y in x:
+                walk(y)
+        elif isinstance(x, dict):
+            node = str(x.get("node") or x.get("colo") or "").upper()
+            ncc = str(x.get("node_country") or x.get("country") or "").upper()
+            cc = colo_cc.get(node) or (ncc if re.fullmatch(r"[A-Z]{2}", ncc) else "")
+            if cc:
+                count[cc] = count.get(cc, 0) + 1
+            for k, v in x.items():
+                if isinstance(v, (dict, list)) and not re.search(r"torn|drop|fail|error|reject", str(k), re.I):
+                    walk(v)
+    for d in docs:
+        walk(d)
+    order = list(count)
+    for cc in sorted(count, key=lambda c: (-count[c], order.index(c))):
+        print(cc)
+
+
+def cmd_colo(code):
+    """FRA → «Frankfurt<TAB>DE<TAB>Германия»; неизвестный код — пусто, код 1."""
+    code = code.strip().upper()
+    for c, cc, city in _colos():
+        if c == code:
+            print("%s\t%s\t%s" % (city, cc, _cc_ru().get(cc, cc)))
+            return
+    sys.exit(1)
+
+
+_TRANSLIT = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+                     ["a", "b", "v", "g", "d", "e", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s",
+                      "t", "u", "f", "h", "ts", "ch", "sh", "sch", "", "y", "", "e", "yu", "ya"]))
+
+
+def colo_search(query, rows=None):
+    """Страны по запросу. Две буквы, совпавшие с кодом, — только эта страна;
+    иначе начало слова в названии или городе: «герм», «франкф» (кириллица
+    транслитом — города латиницей), «dussel». Пусто — все."""
+    rows = colo_countries() if rows is None else rows
+    q = _fold(query).strip()
+    if not q:
+        return rows
+    exact = [r for r in rows if r["cc"].lower() == q]
+    if exact:
+        return exact
+    qs = {q, "".join(_TRANSLIT.get(ch, ch) for ch in q)}
+    words = lambda t: re.split(r"[\s\-'.]+", _fold(t))
+    return [r for r in rows if any(w.startswith(x) for x in qs for t in [r["name"], *r["cities"]] for w in words(t))]
+
+
+def cmd_colo_find(*words):
+    """Страны по запросу — «DE<TAB>Германия» построчно (меню awg2)."""
+    if not " ".join(words).strip():
+        return
+    for r in colo_search(" ".join(words)):
+        print("%s\t%s" % (r["cc"], r["name"]))
+
+
+def cmd_colo_countries(*words):
+    """Страны с дата-центрами (по запросу — найденные) в JSON: бот и панель."""
+    print(json.dumps(colo_search(" ".join(words)), ensure_ascii=False))
+
+
 def cmd_tg_targets(conf, admins_json):
     """Кому слать уведомления от таймеров: токен, прокси бота и ID
     владельцев (ADMIN_ID, у старых ботов ADMIN_CHAT_ID) и приглашённых
@@ -2955,12 +3723,81 @@ def cmd_tg_targets(conf, admins_json):
 
 
 def cmd_api_envelope(rc, data_file, log_file):
+    print(json.dumps(_api_envelope(rc, data_file, log_file), ensure_ascii=False))
+
+
+def cmd_trace_profile(path, t0, t1, rc):
+    """Трассировка bash (PS4 «+ВРЕМЯ СТЕК_ФУНКЦИЙ|команда») → где время:
+    функции — с вложенными, шаги — имя программы без аргументов."""
+    ev = []
     try:
-        raw = read(data_file).strip()
+        with open(path, errors="replace") as f:
+            for line in f:
+                m = re.match(r"^\++(\d+\.\d+) ([^|]*)\|(.*)$", line.rstrip("\n"))
+                if m:
+                    ev.append((float(m.group(1)), m.group(2).split(), m.group(3)))
+    except OSError:
+        pass
+    ev.sort(key=lambda e: e[0])
+    end = float(t1)
+    incl, steps = {}, {}
+    for i, (t, stack, cmd) in enumerate(ev):
+        d = ((ev[i + 1][0] if i + 1 < len(ev) else end) - t) * 1000
+        for fn in set(stack):
+            if fn not in ("main", "api_dispatch", "source"):
+                incl[fn] = incl.get(fn, 0.0) + d
+        word = (cmd.split() or [""])[0].strip("'\"")
+        if not re.fullmatch(r"[\w.:-]{1,40}", word) or "=" in word:
+            word = "…"
+        key = (word, stack[0] if stack else "")
+        steps[key] = steps.get(key, 0.0) + d
+    funcs = sorted(incl.items(), key=lambda x: -x[1])[:14]
+    top = sorted(steps.items(), key=lambda x: -x[1])[:10]
+    print(json.dumps({"total": round((end - float(t0)) * 1000), "rc": int(rc), "n": len(ev),
+                      "funcs": [{"fn": fn, "ms": round(ms)} for fn, ms in funcs],
+                      "steps": [{"cmd": w, "fn": fn, "ms": round(ms)} for (w, fn), ms in top]}, ensure_ascii=False))
+
+
+def cmd_api_data(data_file):
+    """Данные команды из её файла — готовым JSON (в том числе отложенные, «#awg2-defer»)."""
+    print(json.dumps(_api_envelope("0", data_file, os.devnull)["data"], ensure_ascii=False))
+
+
+def cmd_api_batch_env(*triples):
+    """Ответы команд пакета (код, файл данных, файл журнала)... → список."""
+    print(json.dumps([_api_envelope(*triples[i:i + 3]) for i in range(0, len(triples) - 2, 3)], ensure_ascii=False))
+
+
+_DEFER = "#awg2-defer\t"
+_DEFER_FN = {"json-kv": "cmd_json_kv", "json-rows": "cmd_json_rows", "json-list": "cmd_json_list",
+             "batch-env": "cmd_api_batch_env"}
+
+
+def _deferred(raw):
+    """«#awg2-defer<TAB>преобразователь<TAB>аргументы…» и строки → данные: JSON
+    собирается здесь, тем же запуском, что и ответ (api_obj, api_rows, api_list)."""
+    head, _, body = raw.partition("\n")
+    parts = head.split("\t")[1:]
+    fn = globals().get(_DEFER_FN.get(parts[0] if parts else "", ""))
+    if fn is None:
+        return None
+    old_in, old_out = sys.stdin, sys.stdout
+    sys.stdin, sys.stdout = io.StringIO(body), io.StringIO()
+    try:
+        fn(*parts[1:])
+        out = sys.stdout.getvalue()
+    finally:
+        sys.stdin, sys.stdout = old_in, old_out
+    return json.loads(out)
+
+
+def _api_envelope(rc, data_file, log_file):
+    try:
+        raw = read(data_file)
     except OSError:
         raw = ""
     try:
-        data = json.loads(raw) if raw else None
+        data = _deferred(raw) if raw.startswith(_DEFER) else (json.loads(raw.strip()) if raw.strip() else None)
     except ValueError:
         data = None
     try:
@@ -2972,8 +3809,7 @@ def cmd_api_envelope(rc, data_file, log_file):
     if rc != "0":
         errs = [l.strip()[1:].strip() for l in log.splitlines() if l.strip().startswith("×")]
         error = errs[-1] if errs else (log.splitlines()[-1].strip() if log else "код %s" % rc)
-    print(json.dumps({"ok": rc == "0", "rc": int(rc), "data": data, "log": log, "error": error},
-                     ensure_ascii=False))
+    return {"ok": rc == "0", "rc": int(rc), "data": data, "log": log, "error": error}
 
 
 # ════════════════════════ архивы ════════════════════════
@@ -3549,9 +4385,10 @@ COMMANDS = {
     "net-of": cmd_net_of, "pick-net": cmd_pick_net, "net-overlaps": cmd_net_overlaps,
     "allowed-except": cmd_allowed_except,
     "rand-key": cmd_rand_key, "phobos-link": cmd_phobos_link, "exit-conf-fix": cmd_exit_conf_fix,
+    "warp-merge": cmd_warp_merge, "ws-junk": cmd_ws_junk,
     "conf-hooks": cmd_conf_hooks, "mod-compat-patch": cmd_mod_compat_patch,
     "xray-link": cmd_xray_link, "xray-default": cmd_xray_default, "xray-add": cmd_xray_add,
-    "xray-del": cmd_xray_del, "xray-tags": cmd_xray_tags, "xray-outs": cmd_xray_outs, "xray-restore-clean": cmd_xray_restore_clean, "xray-probe": cmd_xray_probe,
+    "xray-del": cmd_xray_del, "xray-tags": cmd_xray_tags, "xray-outs": cmd_xray_outs, "xray-facts": cmd_xray_facts, "xray-restore-clean": cmd_xray_restore_clean, "xray-probe": cmd_xray_probe,
     "xray-probe-tag": cmd_xray_probe_tag, "xray-tun-probe": cmd_xray_tun_probe, "xray-compat": cmd_xray_compat,
     "xray-test-copy": cmd_xray_test_copy,
     "xray-balancer": cmd_xray_balancer, "xray-balancer-get": cmd_xray_balancer_get,
@@ -3566,6 +4403,7 @@ COMMANDS = {
     "clients-json": cmd_clients_json, "api-envelope": cmd_api_envelope,
     "api-job-status": cmd_api_job_status, "api-jobs": cmd_api_jobs,
     "tg-targets": cmd_tg_targets,
+    "api-batch-env": cmd_api_batch_env, "api-data": cmd_api_data, "trace-profile": cmd_trace_profile, "colo": cmd_colo, "ws-countries": cmd_ws_countries, "colo-countries": cmd_colo_countries, "colo-find": cmd_colo_find,
 }
 
 def main():

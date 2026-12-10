@@ -493,7 +493,7 @@ print("── API")
 reset()
 sh("_wgobf_write_service_files; wgobf_preset_add media port=41000 masking=MEDIA >/dev/null 2>&1; "
    "wgobf_add_client c1 media >/dev/null 2>&1; wgobf_add_client c2 >/dev/null 2>&1; wgobf_preset_default media >/dev/null")
-rc, out, _ = sh(f'API_DATA="{TMP}/st.json"; _api_wgobf status >/dev/null 2>&1; cat "$API_DATA"')
+rc, out, _ = sh(f'API_DATA="{TMP}/st.json"; _api_wgobf status >/dev/null 2>&1; py api-data "$API_DATA"')
 try:
     d = json.loads(out)
 except ValueError:
@@ -506,7 +506,7 @@ chk("api wgobf status: профили (основной первым), проф�
     and pr[0].get("engine") == "clusterm" and pr[0].get("clients") == 1 and d.get("default") == "media"
     and d.get("ipv6") is False and "нет IPv6" in (d.get("ipv6_why") or "") and d.get("dummy") == 4
     and d.get("idle") == 300 and d.get("ph_version") == "1.4.1", out[-600:])
-rc, out, _ = sh(f'API_DATA="{TMP}/cl.json"; _api_wgobf clients >/dev/null 2>&1; cat "$API_DATA"')
+rc, out, _ = sh(f'API_DATA="{TMP}/cl.json"; _api_wgobf clients >/dev/null 2>&1; py api-data "$API_DATA"')
 try:
     rows = {r["name"]: r for r in json.loads(out)}
 except (ValueError, KeyError, TypeError):
@@ -514,7 +514,7 @@ except (ValueError, KeyError, TypeError):
 chk("api wgobf clients: профиль, ключ и IPv6 клиента", rows.get("c1", {}).get("preset") == "media"
     and rows.get("c2", {}).get("preset") == "main" and rows.get("c1", {}).get("pub", "").endswith("=")
     and rows.get("c1", {}).get("ip") == "10.77.1.2" and rows.get("c1", {}).get("ip6") == "", out[-400:])
-rc, out, _ = sh(f'API_DATA="{TMP}/b.json"; _api_wgobf bundle c1 >/dev/null 2>&1; cat "$API_DATA"')
+rc, out, _ = sh(f'API_DATA="{TMP}/b.json"; _api_wgobf bundle c1 >/dev/null 2>&1; py api-data "$API_DATA"')
 try:
     b = json.loads(out)
 except ValueError:

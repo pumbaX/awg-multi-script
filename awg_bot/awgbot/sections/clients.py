@@ -245,18 +245,36 @@ async def _purge_ok(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 TUNNEL_NAMES = {"warp": "WARP", "xray": "Xray", "tun2socks": "tun2socks", "exits": "exit-ноды"}
 
 
+# Подробности маршрута Xray и exit-нод — отдельным статусом. Статус туннеля,
+# работавшего в прошлый раз, просим сразу вместе с «tunnels status»: оба
+# попадают в один пакет — один запуск awg2, а не два подряд. Подсказка в
+# настройках бота переживает его перезапуск; туннель сменился — второй вызов,
+# как раньше, и подсказка новая.
+_ROUTE_DETAIL = {"xray": ("xray", "status"), "exits": ("exits", "status")}
+
+
 async def active_route() -> dict:
     """Работающий туннель: {"kind": warp|xray|tun2socks|exits|"", для exits —
     mode (all|peers) и nodes}."""
-    t = await api.data("tunnels", "status", default={}) or {}
+    hint = store.setting("route_hint")
+    detail: dict | None = None
+    if hint in _ROUTE_DETAIL:
+        t, detail = await asyncio.gather(api.data("tunnels", "status", default={}),
+                                         api.data(*_ROUTE_DETAIL[hint], default={}))
+    else:
+        t = await api.data("tunnels", "status", default={})
+    t = t or {}
     kind = next((k for k in ("warp", "xray", "tun2socks", "exits") if t.get(k) == "up"), "")
+    if t and kind != hint:
+        store.set_setting("route_hint", kind)
     route = {"kind": kind}
+    if kind in _ROUTE_DETAIL and kind != hint:
+        detail = await api.data(*_ROUTE_DETAIL[kind], default={})
+    d = detail or {}
     if kind == "exits":
-        e = await api.data("exits", "status", default={}) or {}
-        route.update(mode=e.get("mode") or "all", nodes=[n["name"] for n in e.get("nodes") or []])
+        route.update(mode=d.get("mode") or "all", nodes=[n["name"] for n in d.get("nodes") or []])
     elif kind == "xray":
-        x = await api.data("xray", "status", default={}) or {}
-        route.update(tags=list(x.get("tags") or []), main=x.get("main") or "", per_client=bool(x.get("per_client")))
+        route.update(tags=list(d.get("tags") or []), main=d.get("main") or "", per_client=bool(d.get("per_client")))
     return route
 
 
@@ -948,7 +966,9 @@ async def _mim_set(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     if not r.ok:
         await ui.render(cb, ui.fail(r, "Мимикрия"), ui.kb(ui.back(act.data("v", name))))
         return
-    await ui.render(cb, f"✅ Мимикрия <b>{esc(name)}</b> обновлена — новый конфиг ниже, "
+    n = r.data.get("packets") if isinstance(r.data, dict) else None
+    got = "" if not isinstance(n, int) or not n else " (только I1)" if n == 1 else f" (I1-I{n})"
+    await ui.render(cb, f"✅ Мимикрия <b>{esc(name)}</b> обновлена{got} — новый конфиг ниже, "
                         "старый больше не подключится.",
                     ui.kb(ui.back(act.data("v", name), "◀️ К клиенту")))
     await send_config(cb.bot, ui.chat_of(cb).chat.id, name)  # type: ignore[arg-type]

@@ -27,7 +27,45 @@ xray_fail() {
   return 1
 }
 xray_state_get() { sed -n "s/^$1=//p" "$XRAY_STATE" 2>/dev/null | head -1; }
-xray_tags()      { [[ -f "$XRAY_CONF" ]] && py xray-tags "$XRAY_CONF" 2>/dev/null; }
+xray_tags() {
+  [[ -f "$XRAY_CONF" ]] || return 1
+  if [[ -n "${API_RO:-}" ]]; then
+    _xray_facts; (( ${#_XF_TAGS[@]} )) && printf '%s\n' "${_XF_TAGS[@]}"; return 0
+  fi
+  py xray-tags "$XRAY_CONF" 2>/dev/null
+}
+# Сводка конфига Xray одним запуском Python (py xray-facts): балансировщик,
+# выход по умолчанию, observatory, теги и карточки выходов. Статус звал на это
+# по Python на пункт — в API и в текстовом журнале вместе больше десятка, а на
+# слабом VPS каждый ~0,1 с. В читающем вызове API (API_RO, конфиг не меняется)
+# — один раз на вызов: зови в этой оболочке до подпроцессов $(…) и конвейеров.
+# Там же — с диска (pyc), пока конфиг и список подписки те же
+_XF_ON=0 _XF_BAL=off _XF_MAIN="" _XF_OBS='{}' _XF_LINE=""
+_XF_TAGS=() _XF_OUTS=()
+_xray_facts() {
+  [[ -n "${API_RO:-}" && "$_XF_ON" == 1 ]] && return 0
+  local k v
+  _XF_ON=1 _XF_BAL=off _XF_MAIN="" _XF_OBS='{}' _XF_LINE="" _XF_TAGS=() _XF_OUTS=()
+  [[ -f "$XRAY_CONF" ]] || return 0
+  while IFS= read -r v; do
+    k=${v%%$'\t'*}; v=${v#*$'\t'}
+    case "$k" in
+      bal) _XF_BAL=$v ;; main) _XF_MAIN=$v ;; obs) _XF_OBS=$v ;; line) _XF_LINE=$v ;;
+      tag) _XF_TAGS+=("$v") ;; out) _XF_OUTS+=("$v") ;;
+    esac
+  done < <(pyc xray-facts "$XRAY_CONF $XRAY_SUB_LIST" xray-facts "$XRAY_CONF" "$XRAY_SUB_LIST" 2>/dev/null)
+  return 0
+}
+# Версия Xray (26.3.27). Запомнена в $STATE_DIR/xray_ver до смены бинаря:
+# сам Xray запускается долго, а статус спрашивает её на каждом открытии
+xray_version() {
+  local key k v cache="$STATE_DIR/xray_ver"
+  key=$(stat -c '%Y:%s:%i' "$XRAY_BIN" 2>/dev/null) || return 0
+  if read -r k v 2>/dev/null < "$cache" && [[ "$k" == "$key" && -n "$v" ]]; then echo "$v"; return 0; fi
+  v=$("$XRAY_BIN" version 2>/dev/null | head -1 | awk '{print $2}')
+  [[ -n "$v" ]] && mkdir -p "$STATE_DIR" && echo "$key $v" > "$cache" 2>/dev/null
+  echo "$v"
+}
 xray_ru_on()     { [[ -f "$XRAY_CONF" ]] && grep -q '"ruleTag": "ru-direct"' "$XRAY_CONF"; }
 
 _xray_asset() {
@@ -305,7 +343,8 @@ xray_balancer() {  # стратегия
 # Observatory (leastPing|leastLoad): URL / интервал / параллельная проверка выходов.
 xray_obs_on() {
   local b
-  b=$(py xray-balancer-get "$XRAY_CONF" 2>/dev/null) || return 1
+  if [[ -n "${API_RO:-}" ]]; then _xray_facts; b=$_XF_BAL
+  else b=$(py xray-balancer-get "$XRAY_CONF" 2>/dev/null) || return 1; fi
   [[ "$b" == leastPing || "$b" == leastLoad ]]
 }
 
@@ -831,6 +870,7 @@ EOF
 Description=AWG Toolza — xray0 через tun2socks
 After=$XRAY_UNIT
 PartOf=$XRAY_UNIT
+ConditionPathExists=$XRAY_STATE
 
 [Service]
 ExecStart=$T2S_BIN --device tun://$XRAY_IF --proxy socks5://$XRAY_SOCKS --loglevel warn
@@ -843,11 +883,15 @@ EOF
   else
     remove_unit "$XRAY_TUN_UNIT"
   fi
+  # Условие — то же, что у Xray: без него при выключенном Xray (юниты включены,
+  # состояния нет — например, после восстановления бэкапа) загрузка ждала xray0
+  # ~20 с и юнит падал. PartOf пропущенного Xray этого не останавливает.
   write_unit "$XRAY_ROUTING_UNIT" <<EOF
 [Unit]
 Description=AWG Toolza — маршруты клиентов в Xray
 After=$after awg-quick@awg0.service
 PartOf=$XRAY_UNIT
+ConditionPathExists=$XRAY_STATE
 
 [Service]
 Type=oneshot
@@ -948,9 +992,10 @@ xray_uninstall() {
 
 # ── Статус и диагностика ──────────────────────────────────
 xray_status() {
-  local tags=() n total name tag fail obs_line
+  local n total name tag fail t gone
   if ! xray_installed; then echo -e "  Xray      : ${D}○ не установлен${N}"; return 0; fi
-  echo -e "  Версия    : $("$XRAY_BIN" version 2>/dev/null | head -1 | awk '{print $2}')"
+  _xray_facts
+  echo -e "  Версия    : $(xray_version)"
   fail=$(xray_fail)
   if [[ "$fail" == notraffic ]]; then
     echo -e "  Туннель   : ${R}▲ включён, но через выход трафик не идёт${N} — клиенты Xray не в туннеле"
@@ -964,16 +1009,19 @@ xray_status() {
   else
     echo -e "  Туннель   : ${D}○ выключен${N}"
   fi
-  mapfile -t tags < <(xray_tags)
-  echo -e "  Выходы    : ${W}${tags[*]:-нет}${N}"
-  echo -e "  Балансир  : $(py xray-balancer-get "$XRAY_CONF" 2>/dev/null || echo off)"
-  if xray_obs_on; then
-    obs_line=$(py xray-observatory-get "$XRAY_CONF" line 2>/dev/null) || true
-    [[ -n "$obs_line" ]] && echo -e "  Проверка  : ${W}$obs_line${N}"
+  echo -e "  Выходы    : ${W}${_XF_TAGS[*]:-нет}${N}"
+  echo -e "  Балансир  : $_XF_BAL"
+  if [[ "$_XF_BAL" == leastPing || "$_XF_BAL" == leastLoad ]] && [[ -n "$_XF_LINE" ]]; then
+    echo -e "  Проверка  : ${W}$_XF_LINE${N}"
   fi
-  (( ${#tags[@]} )) && echo -e "  По умолч. : ${W}$(py xray-main-get "$XRAY_CONF" 2>/dev/null | sed 's/^balancer$/балансировщик/')${N}"
+  if (( ${#_XF_TAGS[@]} )); then
+    if [[ "$_XF_MAIN" == balancer ]]; then echo -e "  По умолч. : ${W}балансировщик${N}"
+    else echo -e "  По умолч. : ${W}$_XF_MAIN${N}"; fi
+  fi
   xray_client_outs | while IFS='|' read -r name _ tag; do
-    echo -e "  ${D}  $name → $tag$(xray_tags | grep -qxF "$tag" || echo " (выхода нет — по умолчанию)")${N}"
+    gone=" (выхода нет — по умолчанию)"
+    for t in "${_XF_TAGS[@]}"; do [[ "$t" == "$tag" ]] && gone=""; done
+    echo -e "  ${D}  $name → $tag$gone${N}"
   done
   xray_ru_on && echo -e "  РФ-сайты  : ${G}напрямую${N}"
   xray_sub_on && xray_sub_status

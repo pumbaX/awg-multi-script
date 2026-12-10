@@ -125,8 +125,10 @@ COUNTRY_SOURCES=(
 
 # Страна по геосервисам (кэш) и выбранная вручную. Флаг — по ручной, если она есть:
 # геобазы бывают дружно неправы (сервер в Вене, а адрес «нидерландский»).
-country_auto() { awk 'NR == 1 && $1 ~ /^[A-Z][A-Z]$/ {print $1}' "$COUNTRY_CACHE" 2>/dev/null || true; }
-country_manual() { awk 'NR == 1 && $1 ~ /^[A-Z][A-Z]$/ {print $1}' "$COUNTRY_MANUAL" 2>/dev/null || true; }
+# Первое слово первой строки, если это код страны (без awk: сводка — на каждом вызове)
+_cc_file() { local c=""; read -r c _ 2>/dev/null < "$1" || true; [[ "$c" =~ ^[A-Z][A-Z]$ ]] && echo "$c"; return 0; }
+country_auto() { _cc_file "$COUNTRY_CACHE"; }
+country_manual() { _cc_file "$COUNTRY_MANUAL"; }
 country_is_manual() { [[ -n "$(country_manual)" ]]; }
 server_country() {
   local c
@@ -136,8 +138,8 @@ server_country() {
 }
 # Голоса последней проверки: «NL=4,DE=1» (или пусто)
 country_votes() {
-  local v
-  v=$(awk 'NR == 1 {print $4}' "$COUNTRY_CACHE" 2>/dev/null)
+  local v=""
+  read -r _ _ _ v _ 2>/dev/null < "$COUNTRY_CACHE" || true
   [[ "$v" =~ ^[A-Z]{2}=[0-9]+(,[A-Z]{2}=[0-9]+)*$ ]] && echo "$v"
   return 0
 }

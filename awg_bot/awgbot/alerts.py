@@ -16,7 +16,10 @@
           модуля — после перезагрузки VPN не поднимется. Модуль под новые ядра
           awg2 собирает сам (таймер): о ядре без модуля — только если автосборка
           не справилась (с её причиной) или молчит KERNEL_FIX_WAIT;
-  support по пятницам — напоминание поддержать проект, только владельцам.
+  support по пятницам — напоминание поддержать проект, только владельцам;
+  newyear 1 января в 00:01 по времени получателя — поздравление с Новым годом,
+          владельцам и админам (часовой пояс — из браузера, когда человек
+          открывает Mini App или веб-панель; не открывал — Москва).
 
 Каждое событие — один раз, пока не сменится (новая версия, другое ядро).
 Сроки и лимиты трафика клиентов сообщает таймер awg2: он работает и без бота.
@@ -26,7 +29,9 @@
 
   alerts.json        настройки: выключенные уведомления, режим автобэкапа;
   alerts_state.json  что уже сообщено (ведёт только цикл);
-  autobackup.json    последний автобэкап и его ошибка.
+  autobackup.json    последний автобэкап и его ошибка;
+  user_tz.json       часовые пояса из Mini App и веб-панели (0 — веб-панель);
+  newyear.json       кого и с каким годом уже поздравили.
 """
 
 from __future__ import annotations
@@ -38,8 +43,10 @@ import os
 import shutil
 import ssl
 import time
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
@@ -70,7 +77,8 @@ KINDS = [("iface", "awg0 упал", "awg0 упал и поднялся"), ("warp
          ("reboot", "Перезагрузка", "Сервер перезагрузился"),
          ("update", "Новая версия", "Новая версия Тулзы"), ("kernel", "Новое ядро", "Новое ядро: модуль AWG и перезагрузка"),
          ("cert", "Сертификат", "Сертификат Mini App истекает"), ("disk", f"Диск {DISK_WARN}%", f"Диск заполнен на {DISK_WARN}%"),
-         ("support", "Поддержка", "Пятница: поддержать проект")]
+         ("support", "Поддержка", "Пятница: поддержать проект"),
+         ("newyear", "Новый год", "1 января в 00:01: поздравление с Новым годом")]
 KIND_IDS = {k for k, _, _ in KINDS}
 BACKUP_MODES = {"off": "выключен", "day": "ежедневно", "week": "еженедельно"}
 BACKUP_PERIOD = {"day": 86400, "week": 7 * 86400}
@@ -79,8 +87,17 @@ BACKUP_KEEP = (3, 7, 14, 30)
 # первое — не раньше чем через SUPPORT_GRACE после установки или обновления бота
 SUPPORT_WDAY, SUPPORT_HOUR = 4, 12
 SUPPORT_GRACE = 3 * 86400
-SUPPORT_TEXT = ("<b>AWG Toolza</b> бесплатна и развивается на донаты.\n"
-                "Если Тулза тебе помогает — поддержи проект: так выходят новые версии.")
+SUPPORT_TEXT = ("☕️ <b>С пятницей!</b>\n"
+                "AWG Toolza бесплатна и растёт благодаря тем, кому она помогает. "
+                "Если Тулза тебя выручает — поддержи проект: так выходят новые версии 💚")
+SUPPORT_BUTTON = ("☕️ Поддержать", ui.SUPPORT_URL, "success")
+
+# Поздравление с Новым годом: 1 января в 00:01 по времени получателя
+NEWYEAR_STATE = store.STATE_DIR / "newyear.json"
+USER_TZ = store.STATE_DIR / "user_tz.json"
+NEWYEAR_TZ = "Europe/Moscow"                    # пояс тех, кто панель не открывал
+NEWYEAR_MINUTE = 1                              # 00:01
+NEWYEAR_WAKE = 3600                             # не дольше: новые админы и пояса
 
 
 EXIT_WHY = {"silent": "не отвечает", "nonet": "без выхода в интернет", "link": "лежит: интерфейс не поднят"}
@@ -228,6 +245,84 @@ def update_text(d: dict[str, Any], upd: str) -> str:
     return f"🚀 AWG Toolza{beta}: есть обновление <b>{esc(upd)}</b>"
 
 
+def _zone(name: object) -> tzinfo | None:
+    if not isinstance(name, str) or not name or len(name) > 64:
+        return None
+    try:
+        return ZoneInfo(name)
+    except (KeyError, ValueError, OSError):           # нет такого пояса или базы tzdata
+        return None
+
+
+def remember_tz(uid: int, name: object) -> None:
+    """Часовой пояс из браузера — Mini App (uid пользователя Telegram) или
+    веб-панели (0: в ней один пользователь — владелец сервера). Пишем только
+    при смене: /api/me зовётся на каждом открытии."""
+    if _zone(name) is None:
+        return
+    data = store.load(USER_TZ)
+    if data.get(str(uid)) != name:
+        data[str(uid)] = name
+        store.save(USER_TZ, data)
+
+
+def user_zone(uid: int) -> tzinfo:
+    """Свой пояс из Mini App; у владельца — ещё и из веб-панели; иначе Москва."""
+    data = store.load(USER_TZ)
+    keys = [str(uid)] + (["0"] if uid in access.owners() else [])
+    for key in keys:
+        z = _zone(data.get(key))
+        if z:
+            return z
+    return _zone(NEWYEAR_TZ) or timezone(timedelta(hours=3))
+
+
+def newyear_text(year: int) -> str:
+    return (f"🎄 <b>С Новым {year} годом!</b>\n"
+            "Спасибо, что пользуешься AWG Toolza, и спасибо за поддержку — с ней Тулза растёт и становится лучше.\n"
+            "Пусть в новом году всё подключается с первого раза, блокировки обходятся сами, "
+            "а сервер не просит перезагрузки 🎆\n"
+            "Хороших праздников! 🥂")
+
+
+async def newyear_tick(bot: Bot, now: float) -> float:
+    """Поздравить тех, у кого уже 1 января 00:01 (и позже в тот же день — бот
+    мог быть выключен в полночь), раз в год. Итог — секунды до ближайших 00:01."""
+    st = store.load(NEWYEAR_STATE)
+    sent = st.get("sent") if isinstance(st.get("sent"), dict) else {}
+    wait, changed = float(NEWYEAR_WAKE), False
+    for uid in sorted(access.all_ids()):
+        z = user_zone(uid)
+        local = datetime.fromtimestamp(now, z)
+        start = datetime(local.year, 1, 1, 0, NEWYEAR_MINUTE, tzinfo=z)
+        if local.month == 1 and local.day == 1 and local >= start:
+            if sent.get(str(uid)) != local.year and enabled("newyear"):
+                sent[str(uid)] = local.year
+                changed = True
+                text = newyear_text(local.year)
+                await _deliver(lambda u, t=text: bot.send_message(u, t), uid)
+            start = datetime(local.year + 1, 1, 1, 0, NEWYEAR_MINUTE, tzinfo=z)
+        elif local >= start:
+            start = datetime(local.year + 1, 1, 1, 0, NEWYEAR_MINUTE, tzinfo=z)
+        wait = min(wait, start.timestamp() - now)
+    if changed:
+        store.save(NEWYEAR_STATE, {"sent": sent})
+    return max(wait, 1.0)
+
+
+async def newyear_loop(bot: Bot) -> None:
+    """Отдельно от цикла проверок (раз в 2 минуты): поздравление — ровно в 00:01."""
+    while True:
+        try:
+            wait = await newyear_tick(bot, time.time())
+        except asyncio.CancelledError:
+            raise
+        except Exception:                                   # noqa: BLE001
+            log.exception("Ошибка в поздравлении с Новым годом")
+            wait = 600.0
+        await asyncio.sleep(min(wait, NEWYEAR_WAKE))
+
+
 async def support_tick(bot: Bot, st: dict[str, Any], now: int) -> None:
     """Пятничное напоминание — владельцам: админы сервер не оплачивают."""
     since = _as_int(st.setdefault("support_since", now), now)
@@ -240,7 +335,7 @@ async def support_tick(bot: Bot, st: dict[str, Any], now: int) -> None:
             or now - since < SUPPORT_GRACE or not enabled("support")):
         return
     st["support"] = week
-    markup = ui.kb(ui.Row(("Поддержать 💚", ui.SUPPORT_URL)))
+    markup = ui.kb(ui.Row(SUPPORT_BUTTON))
     for uid in sorted(access.owners()):
         await _deliver(lambda u: bot.send_message(u, SUPPORT_TEXT, reply_markup=markup), uid)
 

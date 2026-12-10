@@ -517,6 +517,7 @@ class WebPanel:
 
     async def me(self, request: web.Request) -> web.Response:
         u = self.user_of(request)
+        await panel.remember_tz(request, 0)              # веб-панель — владелец сервера
         bot = Path(os.environ.get("AWG_BOT_UNIT", "/etc/systemd/system/awg-bot.service")).is_file()
         return web.json_response({"id": 0, "name": u["first_name"], "owner": True, "bot": __version__,
                                   "started": STARTED, "web": True, "tg_bot": bot})

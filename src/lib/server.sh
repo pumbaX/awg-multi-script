@@ -339,25 +339,24 @@ server_start_new() {
 pick_awg_net() { taken_networks | py pick-net awg; }
 
 # ── Создание сервера (меню) ───────────────────────────────
-_choose_dns() {
-  local c d
-  echo -e "  ${C}1)${N} Cloudflare ${D}1.1.1.1${N}"
-  echo -e "  ${C}2)${N} Google ${D}8.8.8.8${N}"
-  echo -e "  ${C}3)${N} Quad9 ${D}9.9.9.9${N}"
-  echo -e "  ${C}4)${N} Яндекс ${D}77.88.8.8${N}"
-  echo -e "  ${C}5)${N} Вручную"
-  read_choice c "${C}  DNS клиентов [1-5] (Enter = 1): ${N}" 1 5 1
-  case "$c" in
-    1) S_DNS="1.1.1.1, 1.0.0.1" ;; 2) S_DNS="8.8.8.8, 8.8.4.4" ;;
-    3) S_DNS="9.9.9.9, 149.112.112.112" ;; 4) S_DNS="77.88.8.8, 77.88.8.1" ;;
-    5) while true; do
-         read_line d "${C}  DNS через запятую: ${N}"
-         [[ -n "$d" ]] || { S_DNS="1.1.1.1, 1.0.0.1"; break; }
-         valid_dns_list "$d" && { S_DNS="$d"; break; }
-         warn "Нужны IPv4-адреса через запятую"
-       done ;;
-  esac
+# DNS клиентов из CLIENT_DNS или вручную → в переменную $1
+_pick_client_dns() {  # переменная
+  local __var="$1" __c __d __i __n=${#CLIENT_DNS[@]}
+  for __i in "${!CLIENT_DNS[@]}"; do
+    echo -e "  ${C}$((__i + 1)))${N} ${CLIENT_DNS[$__i]%%|*} ${D}${CLIENT_DNS[$__i]#*|}${N}"
+  done
+  echo -e "  ${C}$((__n + 1)))${N} Вручную"
+  read_choice __c "${C}  DNS клиентов [1-$((__n + 1))] (Enter = 1): ${N}" 1 $((__n + 1)) 1
+  if (( __c <= __n )); then printf -v "$__var" '%s' "${CLIENT_DNS[$((__c - 1))]#*|}"; return 0; fi
+  while true; do
+    read_line __d "${C}  DNS через запятую: ${N}"
+    [[ -n "$__d" ]] || { printf -v "$__var" '%s' "${CLIENT_DNS[0]#*|}"; return 0; }
+    valid_dns_list "$__d" && { printf -v "$__var" '%s' "$__d"; return 0; }
+    warn "Нужны IPv4-адреса через запятую"
+  done
 }
+
+_choose_dns() { _pick_client_dns S_DNS; }
 
 _choose_mtu() {  # $1 — значение по умолчанию
   local c v i opts=("$1")
@@ -530,6 +529,7 @@ server_create_ready() {
 
 # Создание из S_* и выбранной мимикрии.
 server_create() {
+  expire_log_archive
   server_write || return 1
   if ! server_start_new; then
     err "Сервер не поднялся — конфиг сохранён: $SERVER_CONF"
@@ -1103,6 +1103,7 @@ server_reset() {
   # Снимок счётчиков — метка жизни таймера: старый после сброса заставил бы
   # сторож «чинить» таймер посреди создания нового сервера
   rm -f "$EXPIRE_STATE_DIR/transfer"
+  expire_log_archive
   web_vpn_changed
   ok "Сервер сброшен. Создать новый: Сервер → Создать сервер"
   log_info "сервер сброшен"

@@ -41,6 +41,13 @@ DPI_HINT = (
 )
 
 
+@act("jstop")
+async def _job_stop(cb: CallbackQuery, state: FSMContext, job_id: str) -> None:
+    """«✖️ Отменить» на сообщении идущей задачи: итог поставит само слежение."""
+    r = await api.job_stop(job_id)
+    await cb.answer("Отменяю…" if r.ok else r.message[:190], show_alert=not r.ok)
+
+
 @act()
 async def show(cb: CallbackQuery, state: FSMContext, arg: str = "") -> None:
     await ui.render(cb, "<b>🩺 Диагностика</b>\n\n"

@@ -81,7 +81,29 @@ const S = { me: null, version: "", channel: "", update: "", status: null, client
 // Ждём чуть дольше сервера: по умолчанию он ждёт awg2 до 180 с, отправка в чат — до 300 с
 const postWait = (path, body) => (path === "/api/call" ? ((+body.timeout || 120) + 15) * 1000
   : path === "/api/client/del" ? 615e3 : path === "/api/send" ? 315e3 : 195e3);
+// Часовой пояс браузера — с каждым /api/me: бот поздравит с Новым годом в 00:01 по времени человека
+const ME_BODY = (() => { try { return { tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "" }; } catch (_) { return {}; } })();
+// ── Замер скорости (Диагностика → Скорость панели) ─────────
+// Каждый запрос: сколько ждали всего и сколько из этого думал awg2 (заголовок
+// Server-Timing от бота); каждый экран: сколько до содержимого и до конца.
+// Только в памяти страницы, без имён клиентов и адресов
+const PERF = { req: [], nav: [], cur: null, each: null };
+const perfLabel = (path, body) => (path === "/api/call" && Array.isArray(body.args) ? body.args.slice(0, 2).join(" ") : path.replace(/^\/api\//, ""));
+function perfNote(path, body, ms, st) {
+  if (/^\/api\/(job\/status|perf)/.test(path)) return;          // опросы задач и сам замер — не в счёт
+  const awg = [];
+  let bot = 0;
+  for (const part of String(st || "").split(",")) {
+    const m = /^\s*([\w-]+);dur=([\d.]+)(?:;desc="([^"]*)")?/.exec(part);
+    if (!m) continue;
+    if (m[1] === "bot") bot = +m[2]; else awg.push([m[3] || m[1], +m[2]]);
+  }
+  const rec = { what: perfLabel(path, body), ms: Math.round(ms), bot: Math.round(bot), awg };
+  PERF.req.unshift(rec); PERF.req.length = Math.min(PERF.req.length, 40);
+  if (PERF.cur) { PERF.cur.calls++; PERF.cur.awg = Math.max(PERF.cur.awg, ...awg.map((a) => a[1]), 0); }
+}
 async function post(path, body = {}, bg = false, ms = 0) {
+  const t0 = performance.now();
   const headers = WEB ? { "Content-Type": "application/json" }
     : { "Content-Type": "application/json", Authorization: "tma " + (tg ? tg.initData : "") };
   if (bg) headers["X-Awg-Bg"] = "1";
@@ -98,6 +120,7 @@ async function post(path, body = {}, bg = false, ms = 0) {
       signal: ac ? ac.signal : undefined,
     });
     d = await r.json().catch(() => ({}));
+    try { perfNote(path, body, performance.now() - t0, r.headers.get("Server-Timing")); } catch (_) { /* замер не мешает работе */ }
   } catch (e) {
     // «Failed to fetch» / «Load failed» — это обрыв связи, так и пишем
     throw new Error(ac && ac.signal.aborted ? `Сервер не ответил за ${Math.round(wait / 1000)} с — действие могло завершиться на сервере`
@@ -322,12 +345,15 @@ const EMOJI_ICON = {
   "◀": "arrow-left", "✅": "circle-check", "❌": "circle-x", "✖": "x", "🔃": "arrow-down-up", "📂": "folder",
   "👮": "user", "🎨": "palette", "📶": "gauge", "🚀": "zap", "🐢": "timer", "🚫": "circle-x", "📊": "chart-column", "📈": "chart-column", "🕒": "clock", "🎛": "sliders-horizontal", "↩": "undo-2", "💬": "message-square-text", "📱": "smartphone", "🔗": "share-2", "🙋": "user-plus", "🧯": "eraser",
   "🐳": "arrow-left-right", "🚚": "arrow-left-right",
+  "🧭": "compass", "🇷🇺": "flag", "📡": "radio", "⭐": "star", "🔭": "activity", "👤": "user", "✈": "send", "🔓": "lock-open",
+  "🔒": "lock", "🪂": "life-buoy", "🎄": "sparkles", "🛩": "plane", "⏱": "timer", "↪": "corner-up-right", "⚡": "zap",
 };
 // \p{…} старый движок не знает (вся панель падала на этой строке) — там
 // эмодзи узнаётся по суррогатной паре или блоку символов
 const EMOJI_RE = (() => {
-  try { return new RegExp("^(\\p{Extended_Pictographic})\\uFE0F?\\s*", "u"); } catch (_) {
-    return /^([\uD83C-\uDBFF][\uDC00-\uDFFF]|[\u00A9\u00AE\u203C\u2049\u2122\u2139\u2190-\u2BFF\u3030\u303D\u3297\u3299])\uFE0F?\s*/;
+  // Флаг (🇷🇺) — пара региональных букв: тоже значок, а не эмодзи в строке меню
+  try { return new RegExp("^(\\p{Regional_Indicator}{2}|\\p{Extended_Pictographic})\\uFE0F?\\s*", "u"); } catch (_) {
+    return /^(\uD83C[\uDDE6-\uDDFF]\uD83C[\uDDE6-\uDDFF]|[\uD83C-\uDBFF][\uDC00-\uDFFF]|[\u00A9\u00AE\u203C\u2049\u2122\u2139\u2190-\u2BFF\u3030\u303D\u3297\u3299])\uFE0F?\s*/;
   }
 })();
 function withIcon(label) {
@@ -370,7 +396,11 @@ const setPref = (k, v) => { try { localStorage.setItem("awg-" + k, v); } catch (
 // Хранится в этом браузере; «Авто» — как тема Telegram (в Mini App) или системы
 // skin — стиль: «Классика» (toolza, по умолчанию: нижняя панель разделов) или «Карточки»
 // (cards: шрифт Plex, меню в шапке, клиенты карточками). Экран туннелей — общий для обоих
-const LOOK_DEF = { mode: "auto", hue: null, sat: 80, bgHue: null, tint: 22, rb: 16, zoom: 100, grid: false, tab: "logo", skin: "toolza" };
+// ny — тумблер «Новогоднее настроение»: null — само (29.12–8.01), { on, until } — выбор до конца ближайшего сезона
+// upd — анимация экрана «Обновить»: ring (кольцо) | line (конвейер) | wave (волна); confetti — конфетти в конце
+const LOOK_DEF = { mode: "auto", hue: null, sat: 80, bgHue: null, tint: 22, rb: 16, zoom: 100, grid: false, tab: "logo", skin: "toolza",
+  ny: null, upd: "ring", confetti: true };
+const UPD_ANIMS = [["ring", "Кольцо"], ["line", "Конвейер"], ["wave", "Волна"]];
 const SKIN_RB = { cards: 20, toolza: 16 };
 const ZOOM_MIN = 75, ZOOM_MAX = 130;
 function loadLook() {
@@ -383,6 +413,9 @@ function loadLook() {
   if (!["auto", "dark", "light"].includes(L.mode)) L.mode = "auto";
   if (!["logo", "flag"].includes(L.tab)) L.tab = "logo";
   if (!SKIN_RB[L.skin]) L.skin = LOOK_DEF.skin;
+  if (!UPD_ANIMS.some(([k]) => k === L.upd)) L.upd = LOOK_DEF.upd;
+  L.confetti = L.confetti !== false;
+  if (!L.ny || typeof L.ny !== "object" || !(+L.ny.until > Date.now())) L.ny = null;
   // Скругление не выбирали (или осталось прежним по умолчанию) — своё у стиля
   if (v.rb == null || (v.skin == null && v.rb === SKIN_RB.toolza)) L.rb = SKIN_RB[L.skin];
   return L;
@@ -545,6 +578,11 @@ function lookPanel() {
         h("div", {}, h("div", { class: "eyebrow" }, "режим"), h("div", { class: "even3" },
           [["dark", "Тёмная"], ["light", "Светлая"], ["auto", WEB ? "Системная" : "Как Telegram"]].map(([k, t]) =>
             h("button", { class: "chip" + (LOOK.mode === k ? " on" : ""), onclick: () => { LOOK.mode = k; applyLook(true); drawTop(); draw(); } }, t)))),
+        h("div", { class: "tg", role: "switch", "aria-checked": String(nyOn()), "aria-label": "Новогоднее настроение", "data-name": "newyear",
+          onclick: () => { LOOK.ny = { on: !nyOn(), until: nyEnd() }; applyLook(true); drawTop(); draw(); if (curPath() === "/") render(); } },
+        h("div", {}, h("b", {}, "🎄 Новогоднее настроение"),
+          h("span", {}, "гирлянда, снег на карточках, в новогоднюю ночь — снегопад; само — с 29 декабря по 8 января")),
+        h("i", { class: "switch" + (nyOn() ? " on" : "") })),
         h("div", {}, h("div", { class: "eyebrow" }, "акцент · кнопки, меню, переключатели"), sw),
         slider("hue", "Оттенок акцента", 0, 360, LOOK.hue != null ? LOOK.hue : 156, "°", "hue"),
         slider("sat", "Насыщенность", 20, 100, LOOK.sat, "%"),
@@ -567,6 +605,15 @@ function lookPanel() {
           h("div", { class: "even2" }, h("button", { class: "btn-primary" }, icon("plus"), "Новый клиент"), h("button", {}, icon("download"), "Экспорт")),
           h("div", { class: "prow" }, h("span", { class: "chip on" }, "В сети ", h("span", { class: "n" }, "4")), pill("онлайн", "ok"),
             pill("92%", "warn"), h("i", { class: "switch on" }), ringSvg(64, 26, 4))),
+        // Анимация обновления — своим разделом в конце, под клеткой и предпросмотром цветов
+        h("div", { class: "eyebrow tsep" }, "анимация обновления"),
+        h("div", {}, h("div", { class: "even3", "data-name": "upd-anim-pick" },
+          UPD_ANIMS.map(([k, t]) => h("button", { class: "chip" + (LOOK.upd === k ? " on" : ""), "data-v": k,
+            onclick: () => { LOOK.upd = k; applyLook(true); draw(); } }, t))), updPreview(LOOK.upd)),
+        h("div", { class: "tg", role: "switch", "aria-checked": String(LOOK.confetti), "aria-label": "Конфетти в конце обновления",
+          "data-name": "upd-confetti", onclick: () => { LOOK.confetti = !LOOK.confetti; applyLook(true); draw(); } },
+        h("div", {}, h("b", {}, "🎉 Конфетти в конце"), h("span", {}, "обновление прошло — праздник на экране, у любого вида")),
+        h("i", { class: "switch" + (LOOK.confetti ? " on" : "") })),
         h("div", { class: "even2" },
           h("button", { onclick: () => { LOOK = Object.assign({}, LOOK_DEF, { mode: LOOK.mode, skin: LOOK.skin, rb: SKIN_RB[LOOK.skin] });
             applyLook(true); drawTop(); draw(); toast("Вид по умолчанию"); } },
@@ -680,9 +727,11 @@ function lockupEl(rail) {
 
 // ── Страна сервера: флаг в шапке ─────────────────────────
 // Свои маленькие SVG: Windows и Telegram Desktop не рисуют эмодзи-флаги (там
-// вместо флага две буквы). Страны, где чаще всего стоят VPS; у остальных —
-// код страны буквами. h — полосы сверху вниз, v — слева направо,
-// x — скандинавский крест (фон, крест, крест внутри)
+// вместо флага две буквы). Страны, где чаще всего стоят VPS, и все страны с
+// дата-центрами Cloudflare (выбор страны WARP); у остальных — код буквами.
+// Гербы и эмблемы — упрощённо: на 22 пикселях их всё равно не разглядеть.
+// h — полосы сверху вниз, v — слева направо, x — скандинавский крест (фон,
+// крест, крест внутри)
 const FLAGS = {
   NL: "h:#AE1C28,#fff,#21468B", DE: "h:#000,#DD0000,#FFCE00", RU: "h:#fff,#0039A6,#D52B1E", LV: "h:#9E3039,#9E3039,#fff,#9E3039,#9E3039",
   LT: "h:#FDB913,#006A44,#C1272D", EE: "h:#0072CE,#000,#fff", AT: "h:#C8102E,#fff,#C8102E", HU: "h:#CE2939,#fff,#477050",
@@ -777,6 +826,71 @@ const FLAGS = {
   TM: () => `<rect width="30" height="20" fill="#00843D"/><rect x="5" width="5" height="20" fill="#D22630"/><circle cx="17" cy="4" r="2" fill="#fff"/>
     <circle cx="17.8" cy="4" r="1.7" fill="#00843D"/>`,
   MN: () => `${flagBody("v:#C4272F,#015197,#C4272F")}<rect x="4" y="6" width="2" height="8" fill="#F9CF02"/>`,
+  // ── Остальные страны с дата-центрами Cloudflare ──
+  CI: "v:#F77F00,#fff,#009E60", MU: "h:#EB2336,#1A206D,#FFD500,#00A551", CR: "h:#002B7F,#fff,#CE1126,#CE1126,#fff,#002B7F",
+  RE: "v:#002395,#fff,#ED2939",
+  AO: () => `${flagBody("h:#CC092F,#000")}<path d="M17.6,7a4,4 0 1 1-5.4,5.6" stroke="#FFCB00" stroke-width="1.2" fill="none"/><polygon points="${starPts(14.4, 8.4, 1.3)}" fill="#FFCB00"/>`,
+  BB: () => `${flagBody("v:#00267F,#FFC726,#00267F")}<path d="M15,5v10M12,6.5q0,3.5 3,3.5q3,0 3-3.5" stroke="#000" stroke-width="1" fill="none"/>`,
+  BF: () => `${flagBody("h:#EF2B2D,#009E49")}<polygon points="${starPts(15, 10, 3)}" fill="#FCD116"/>`,
+  BH: () => `<rect width="30" height="20" fill="#CE1126"/><path d="M0,0H7.5L10.5,2 7.5,4 10.5,6 7.5,8 10.5,10 7.5,12 10.5,14 7.5,16 10.5,18 7.5,20H0Z" fill="#fff"/>`,
+  BN: () => `<rect width="30" height="20" fill="#F7E017"/><path d="M0,3.5 30,14" stroke="#fff" stroke-width="3.4"/><path d="M0,6.8 30,17.3" stroke="#000" stroke-width="3.4"/>
+    <circle cx="15" cy="10" r="2.8" fill="none" stroke="#CF1126" stroke-width="1.2"/>`,
+  BT: () => `<path d="M0,0H30L0,20Z" fill="#FFD520"/><path d="M30,0V20H0Z" fill="#FF4E12"/><path d="M8.5,13.5q3-6 6.5-3t6.5-3" stroke="#fff" stroke-width="1.6" fill="none"/>`,
+  BW: () => `<rect width="30" height="20" fill="#75AADB"/><rect y="7" width="30" height="6" fill="#fff"/><rect y="8.2" width="30" height="3.6" fill="#000"/>`,
+  CD: () => `<rect width="30" height="20" fill="#007FFF"/><path d="M0,20 30,0" stroke="#F7D618" stroke-width="7"/><path d="M0,20 30,0" stroke="#CE1021" stroke-width="4.6"/>
+    <polygon points="${starPts(6, 5, 3)}" fill="#F7D618"/>`,
+  CM: () => `${flagBody("v:#007A5E,#CE1126,#FCD116")}<polygon points="${starPts(15, 10, 2.6)}" fill="#FCD116"/>`,
+  DJ: () => `${flagBody("h:#6AB2E7,#12AD2B")}<path d="M0,0 13,10 0,20Z" fill="#fff"/><polygon points="${starPts(4.5, 10, 2)}" fill="#D7141A"/>`,
+  DO: () => `<rect width="30" height="20" fill="#fff"/><rect width="13" height="8" fill="#002D62"/><rect x="17" width="13" height="8" fill="#CE1126"/>
+    <rect y="12" width="13" height="8" fill="#CE1126"/><rect x="17" y="12" width="13" height="8" fill="#002D62"/>`,
+  ET: () => `${flagBody("h:#078930,#FCDD09,#DA121A")}<circle cx="15" cy="10" r="4" fill="#0F47AF"/><polygon points="${starPts(15, 10, 2.7)}" fill="none" stroke="#FCDD09" stroke-width=".6"/>`,
+  FJ: () => `<rect width="30" height="20" fill="#68BFE5"/><g transform="scale(.5)">${FLAGS.GB()}</g><rect x="19" y="6" width="6" height="8" rx="1.2" fill="#fff" stroke="#CE1126" stroke-width=".7"/>`,
+  GD: () => `<rect width="30" height="20" fill="#CE1126"/><rect x="2.5" y="2.5" width="25" height="15" fill="#007A5E"/><path d="M2.5,2.5H27.5L15,10ZM2.5,17.5H27.5L15,10Z" fill="#FCD116"/>
+    <circle cx="15" cy="10" r="2.6" fill="#CE1126"/><polygon points="${starPts(15, 10, 1.8)}" fill="#FCD116"/>`,
+  GH: () => `${flagBody("h:#CE1126,#FCD116,#006B3F")}<polygon points="${starPts(15, 10, 2.8)}" fill="#000"/>`,
+  GT: () => `${flagBody("v:#4997D0,#fff,#4997D0")}<circle cx="15" cy="10" r="2.6" fill="none" stroke="#6C9F3F" stroke-width="1"/>`,
+  GU: () => `<rect width="30" height="20" fill="#C62139"/><rect x="1.2" y="1.2" width="27.6" height="17.6" fill="#00297B"/><ellipse cx="15" cy="10" rx="3.2" ry="5" fill="#6BA4D9" stroke="#C62139" stroke-width=".6"/>`,
+  GY: () => `<rect width="30" height="20" fill="#009E49"/><path d="M0,0 30,10 0,20Z" fill="#fff"/><path d="M0,1.2 27.5,10 0,18.8Z" fill="#FCD116"/>
+    <path d="M0,0 15,10 0,20Z" fill="#000"/><path d="M0,1.6 13,10 0,18.4Z" fill="#CE1126"/>`,
+  HN: () => `${flagBody("h:#0073CF,#fff,#0073CF")}${[[15, 10], [11, 8.4], [11, 11.6], [19, 8.4], [19, 11.6]].map(([x, y]) =>
+    `<polygon points="${starPts(x, y, 0.95)}" fill="#0073CF"/>`).join("")}`,
+  IQ: () => `${flagBody("h:#CE1126,#fff,#000")}<path d="M10,10h10" stroke="#007A3D" stroke-width="1.4" stroke-dasharray="2 .8"/>`,
+  JM: () => `<rect width="30" height="20" fill="#009B3A"/><path d="M0,0 15,10 0,20ZM30,0 15,10 30,20Z" fill="#000"/><path d="M0,0 30,20M30,0 0,20" stroke="#FED100" stroke-width="2.6"/>`,
+  JO: () => `${flagBody("h:#000,#fff,#007A3D")}<path d="M0,0 15,10 0,20Z" fill="#CE1126"/><polygon points="${starPts(5, 10, 1.6)}" fill="#fff"/>`,
+  KH: () => `${flagBody("h:#032EA1,#E00025,#E00025,#032EA1")}<path d="M10,13.4h10v-1.4h-1.2v-2h-1.4v-1.8h-1.2v-1.8h-1.2v1.8h-1.2v1.8h-1.4v2H10Z" fill="#fff"/>`,
+  LA: () => `${flagBody("h:#CE1126,#002868,#002868,#CE1126")}<circle cx="15" cy="10" r="3.2" fill="#fff"/>`,
+  LB: () => `${flagBody("h:#ED1C24,#fff,#fff,#ED1C24")}<path d="M15,5.6 19.5,13.4H10.5Z" fill="#00A651"/><rect x="14.4" y="13.4" width="1.2" height="1.2" fill="#00A651"/>`,
+  LK: () => `<rect width="30" height="20" fill="#FFBE29"/><rect x="1" y="1" width="3.2" height="18" fill="#00534E"/><rect x="4.2" y="1" width="3.2" height="18" fill="#EB7400"/>
+    <rect x="8.4" y="1" width="20.6" height="18" fill="#8D153A"/><path d="M14,14.5q1-6 5-6q3,0 4,3h-2v3Z" fill="#FFBE29"/>`,
+  MG: () => `<rect width="30" height="20" fill="#fff"/><rect x="10" width="20" height="10" fill="#FC3D32"/><rect x="10" y="10" width="20" height="10" fill="#007E3A"/>`,
+  MO: () => `<rect width="30" height="20" fill="#00785E"/><path d="M11,12.6q4,2.6 8,0q-1-3-4-4.2q-3,1.2-4,4.2Z" fill="#fff"/><polygon points="${starPts(15, 4.4, 1.3)}" fill="#FBD116"/>
+    ${[[11.6, 5.6], [18.4, 5.6], [10.2, 7.6], [19.8, 7.6]].map(([x, y]) => `<polygon points="${starPts(x, y, 0.7)}" fill="#FBD116"/>`).join("")}`,
+  MV: () => `<rect width="30" height="20" fill="#D21034"/><rect x="7.5" y="5" width="15" height="10" fill="#007E3A"/><circle cx="15.5" cy="10" r="3.2" fill="#fff"/><circle cx="16.7" cy="10" r="2.7" fill="#007E3A"/>`,
+  MW: () => `${flagBody("h:#000,#CE1126,#339E35")}<path d="M10.5,6.6a4.5,4.5 0 0 1 9,0Z" fill="#CE1126"/>`,
+  MZ: () => `${flagBody("h:#007168,#000,#FCE100")}<rect y="6.2" width="30" height=".9" fill="#fff"/><rect y="12.9" width="30" height=".9" fill="#fff"/>
+    <path d="M0,0 12,10 0,20Z" fill="#D21034"/><polygon points="${starPts(4.5, 10, 2)}" fill="#FCE100"/>`,
+  NA: () => `<rect width="30" height="20" fill="#009543"/><path d="M0,0H30L0,20Z" fill="#003580"/><path d="M0,20 30,0" stroke="#fff" stroke-width="6"/>
+    <path d="M0,20 30,0" stroke="#D21034" stroke-width="4.2"/><circle cx="6" cy="5" r="2.2" fill="#FFCE00"/>`,
+  NC: () => `${flagBody("h:#0035AD,#ED4135,#009543")}<circle cx="10" cy="10" r="4.5" fill="#FAE600" stroke="#000" stroke-width=".5"/><rect x="9.4" y="6.6" width="1.2" height="6.8" fill="#000"/>`,
+  NP: () => `<path d="M9,1 21,9.5H13.5L21,19H9Z" fill="#DC143C" stroke="#003893" stroke-width="1"/><circle cx="12.3" cy="7" r="1.2" fill="#fff"/><circle cx="12.3" cy="14.6" r="1.4" fill="#fff"/>`,
+  OM: () => `${flagBody("h:#fff,#DB161B,#008000")}<rect width="8" height="20" fill="#DB161B"/><path d="M2.5,2.5l3,3M5.5,2.5l-3,3" stroke="#fff" stroke-width=".7"/>`,
+  PA: () => `<rect width="30" height="20" fill="#fff"/><rect x="15" width="15" height="10" fill="#DA121A"/><rect y="10" width="15" height="10" fill="#072357"/>
+    <polygon points="${starPts(7.5, 5, 2.4)}" fill="#072357"/><polygon points="${starPts(22.5, 15, 2.4)}" fill="#DA121A"/>`,
+  PF: () => `${flagBody("h:#CE1126,#fff,#fff,#CE1126")}<circle cx="15" cy="10" r="2.8" fill="#FFCE00"/><rect x="12.2" y="10.6" width="5.6" height="1.6" fill="#0052A5"/>`,
+  PR: () => `${flagBody("h:#ED0000,#fff,#ED0000,#fff,#ED0000")}<path d="M0,0 13,10 0,20Z" fill="#0050F0"/><polygon points="${starPts(4.6, 10, 2.2)}" fill="#fff"/>`,
+  PS: () => `${flagBody("h:#000,#fff,#007A3D")}<path d="M0,0 13,10 0,20Z" fill="#CE1126"/>`,
+  PY: () => `${flagBody("h:#D52B1E,#fff,#0038A8")}<circle cx="15" cy="10" r="2" fill="none" stroke="#0038A8" stroke-width=".6"/>`,
+  RW: () => `${flagBody("h:#00A1DE,#00A1DE,#FAD201,#20603D")}<circle cx="24" cy="5" r="2.4" fill="#E5BE01"/>`,
+  SN: () => `${flagBody("v:#00853F,#FDEF42,#E31B23")}<polygon points="${starPts(15, 10, 2.6)}" fill="#00853F"/>`,
+  SR: () => `<rect width="30" height="20" fill="#B40A2D"/><rect width="30" height="4" fill="#377E3F"/><rect y="16" width="30" height="4" fill="#377E3F"/>
+    <rect y="4" width="30" height="2" fill="#fff"/><rect y="14" width="30" height="2" fill="#fff"/><polygon points="${starPts(15, 10, 3)}" fill="#ECC81D"/>`,
+  TT: () => `<rect width="30" height="20" fill="#CE1126"/><path d="M0,0 30,20" stroke="#fff" stroke-width="7"/><path d="M0,0 30,20" stroke="#000" stroke-width="5"/>`,
+  TZ: () => `<rect width="30" height="20" fill="#00A3DD"/><path d="M0,0H30L0,20Z" fill="#1EB53A"/><path d="M0,20 30,0" stroke="#FCD116" stroke-width="7"/><path d="M0,20 30,0" stroke="#000" stroke-width="5"/>`,
+  UG: () => `${flagBody("h:#000,#FCDC04,#D90000,#000,#FCDC04,#D90000")}<circle cx="15" cy="10" r="3" fill="#fff"/>`,
+  ZM: () => `<rect width="30" height="20" fill="#198A00"/><rect x="20" y="8" width="3.3" height="12" fill="#DE2010"/><rect x="23.3" y="8" width="3.3" height="12" fill="#000"/>
+    <rect x="26.6" y="8" width="3.4" height="12" fill="#EF7D00"/><path d="M21,5q2.3-2 4.5,0q2.3-2 4.5,0" stroke="#EF7D00" stroke-width=".9" fill="none"/>`,
+  ZW: () => `${flagBody("h:#006400,#FFD200,#D40000,#000,#D40000,#FFD200,#006400")}<path d="M0,0 12,10 0,20Z" fill="#fff" stroke="#000" stroke-width=".5"/>
+    <polygon points="${starPts(4.5, 10, 2)}" fill="#D40000"/>`,
 };
 const COUNTRY = { NL: "Нидерланды", DE: "Германия", RU: "Россия", LV: "Латвия", LT: "Литва", EE: "Эстония", AT: "Австрия", HU: "Венгрия",
   BG: "Болгария", UA: "Украина", PL: "Польша", LU: "Люксембург", AM: "Армения", ES: "Испания", RS: "Сербия", AZ: "Азербайджан",
@@ -789,7 +903,14 @@ const COUNTRY = { NL: "Нидерланды", DE: "Германия", RU: "Ро�
   XK: "Косово", CN: "Китай", HK: "Гонконг", TW: "Тайвань", KR: "Южная Корея", VN: "Вьетнам", MY: "Малайзия", PH: "Филиппины",
   AU: "Австралия", NZ: "Новая Зеландия", BR: "Бразилия", MX: "Мексика", AR: "Аргентина", CL: "Чили", ZA: "ЮАР", EG: "Египет",
   SA: "Саудовская Аравия", QA: "Катар", KW: "Кувейт", IR: "Иран", PK: "Пакистан", BD: "Бангладеш", MA: "Марокко", TN: "Тунис",
-  DZ: "Алжир", UZ: "Узбекистан", KG: "Киргизия", TM: "Туркменистан", MN: "Монголия" };
+  DZ: "Алжир", UZ: "Узбекистан", KG: "Киргизия", TM: "Туркменистан", MN: "Монголия",
+  AO: "Ангола", BB: "Барбадос", BF: "Буркина-Фасо", BH: "Бахрейн", BN: "Бруней", BT: "Бутан", BW: "Ботсвана", CD: "ДР Конго",
+  CI: "Кот-д’Ивуар", CM: "Камерун", CR: "Коста-Рика", DJ: "Джибути", DO: "Доминиканская Республика", ET: "Эфиопия", FJ: "Фиджи",
+  GD: "Гренада", GH: "Гана", GT: "Гватемала", GU: "Гуам", GY: "Гайана", HN: "Гондурас", IQ: "Ирак", JM: "Ямайка", JO: "Иордания",
+  KH: "Камбоджа", LA: "Лаос", LB: "Ливан", LK: "Шри-Ланка", MG: "Мадагаскар", MO: "Макао", MU: "Маврикий", MV: "Мальдивы",
+  MW: "Малави", MZ: "Мозамбик", NA: "Намибия", NC: "Новая Каледония", NP: "Непал", OM: "Оман", PA: "Панама",
+  PF: "Французская Полинезия", PR: "Пуэрто-Рико", PS: "Палестина", PY: "Парагвай", RE: "Реюньон", RW: "Руанда", SN: "Сенегал",
+  SR: "Суринам", TT: "Тринидад и Тобаго", TZ: "Танзания", UG: "Уганда", ZM: "Замбия", ZW: "Зимбабве" };
 function countryName(cc) {
   if (COUNTRY[cc]) return COUNTRY[cc];
   try { if (window.Intl && Intl.DisplayNames) return new Intl.DisplayNames(["ru"], { type: "region" }).of(cc) || cc; } catch (_) { /* старый движок */ }
@@ -913,6 +1034,45 @@ function serverInfo(anchor) {
   }
 }
 
+// ── Новый год ─────────────────────────────────────────────
+// По дате на устройстве: 29 декабря – 8 января гирлянда под шапкой, снег на
+// карточках и приветствие на «Обзоре»; в новогоднюю ночь (31 декабря и
+// 1 января) — ещё и снегопад. Без анимаций в системе — без снегопада и мигания.
+// Тумблер в «Теме» действует до конца ближайшего сезона (до 9 января), потом — снова само:
+// выключил — без украшений в эти праздники; включил заранее — украшения уже сейчас.
+const nyAfter = (d) => d.getMonth() === 0 && d.getDate() <= 8;
+const nyAuto = (d) => (d.getMonth() === 11 && d.getDate() >= 29) || nyAfter(d);
+const nyEnd = (d = new Date()) => new Date(nyAfter(d) ? d.getFullYear() : d.getFullYear() + 1, 0, 9).getTime();
+const nyOn = (d = new Date()) => (LOOK.ny && LOOK.ny.until > d.getTime() ? !!LOOK.ny.on : nyAuto(d));
+function nySeason(d = new Date()) {
+  if (!nyOn(d)) return null;
+  const after = nyAfter(d);
+  return { year: after ? d.getFullYear() : d.getFullYear() + 1, before: !after,
+    snow: (d.getMonth() === 11 && d.getDate() === 31) || (d.getMonth() === 0 && d.getDate() === 1) };
+}
+
+function nyApply() {
+  const ny = nySeason();
+  document.documentElement.classList.toggle("ny-on", !!ny);
+  if (ny) topEl.append(h("div", { class: "ny-garland", "aria-hidden": "true" }, Array.from({ length: 80 }, () => h("i"))));
+  let snow = document.getElementById("ny-snow");
+  if (ny && ny.snow && !snow) {
+    snow = h("div", { id: "ny-snow", "aria-hidden": "true" });
+    for (let i = 0; i < 36; i++) {
+      const sz = 3 + Math.random() * 4.5, dur = 9 + Math.random() * 9;
+      snow.append(h("i", { style: `left:${(Math.random() * 100).toFixed(1)}%;width:${sz.toFixed(1)}px;height:${sz.toFixed(1)}px;`
+        + `opacity:${(0.45 + Math.random() * 0.5).toFixed(2)};animation-duration:${dur.toFixed(1)}s;animation-delay:-${(Math.random() * dur).toFixed(1)}s` }));
+    }
+    document.body.append(snow);
+  } else if (!(ny && ny.snow) && snow) snow.remove();
+}
+
+const nyCard = () => {
+  const ny = nySeason();
+  return ny ? h("div", { class: "ny-card", "data-name": "newyear" }, h("div", { class: "ny-ico" }, ny.before ? "🎄" : "🎆"),
+    h("div", {}, h("b", {}, ny.before ? `С наступающим ${ny.year}!` : `С Новым ${ny.year} годом!`), h("span", {}, "Спасибо, что ты с Тулзой"))) : null;
+};
+
 function drawTop() {
   const app = inApp();
   document.body.classList.toggle("rail-on", railOn());
@@ -952,6 +1112,7 @@ function drawTop() {
     app && WEB ? h("button", { class: "me", title: S.me.name || "Аккаунт", "aria-label": "Аккаунт", onclick: accountMenu },
       String(S.me.name || "A").slice(0, 1).toUpperCase()) : null,
     app ? null : supportButton()].filter(Boolean));
+  nyApply();
   drawNav();
   // Флаг в шапке — новый: окно, открытое по флагу, вернёт фокус ему, а не в пустоту
   const nf = topEl.querySelector(".cflag");
@@ -1278,14 +1439,24 @@ function snapSave(path, target) {
   if (SNAP.size > SNAP_MAX) SNAP.delete(SNAP.keys().next().value);
 }
 
+// Экран для замера: шаблон маршрута без имён — /client/…/qr
+const perfRoute = (re) => {
+  let s = re.source.replace(/^\^|\$$/g, ""), was;
+  // Группы изнутри наружу: с классом символов или повтором — «…», остальное — как есть
+  do { was = s; s = s.replace(/\((?:\?:)?([^()]*)\)[?]?/g, (_, x) => (/\[|\\[wdsS]|[+*]/.test(x) ? "…" : x)); } while (s !== was);
+  return s.replace(/\\\//g, "/").replace(/\\(.)/g, "$1").replace(/…+/g, "…") || "/";
+};
 async function show(path, target, my) {
   const live = () => my === token, inDrawer = target !== root;
+  const t0 = performance.now();
+  let rec = null, spin = false;
   // Экран отрисовывает то, что успел загрузить; ушли с него — молчит.
   // Условные части экрана приходят как null — их просто нет (иначе «null» текстом)
   const ctx = { put: (...nodes) => {
     if (!live()) return;
     target.classList.remove("reloading");
     target.replaceChildren(...egrid(nodes.flat(Infinity).filter((n) => n != null && n !== false)));
+    if (rec && !spin && !rec.first) rec.first = Math.round(performance.now() - t0);
   }, live, drawer: inDrawer };
   // Тот же экран обновляется после действия — прежнее остаётся на месте (без
   // «Загрузка…» и прыжка наверх), пока не придёт новое; нажать в нём нельзя
@@ -1296,15 +1467,21 @@ async function show(path, target, my) {
     const m = path.match(re);
     if (!m) continue;
     const snap = !same && !inDrawer && SNAP.get(path);
+    rec = { what: perfRoute(re), first: 0, full: 0, calls: 0, awg: 0, snap: !!snap, same };
+    PERF.cur = rec;
     if (same) target.classList.add("reloading");
     else {
       if (inDrawer) target.scrollTop = 0;
       else { window.scrollTo(0, 0); S.listShown = false; S.listRedraw = null; }
       if (snap) { target.replaceChildren(...snap); target.classList.add("reloading"); }
-      else ctx.put(h("div", { class: "spin" }, "Загрузка…"));
+      else { spin = true; ctx.put(h("div", { class: "spin" }, "Загрузка…")); spin = false; }
     }
     try {
       await fn(ctx, ...m.slice(1).map(decodeURIComponent));
+      if (live() && rec.what !== "/diag/perf") {
+        rec.full = Math.round(performance.now() - t0); rec.first = rec.first || rec.full;
+        PERF.nav.unshift(rec); PERF.nav.length = Math.min(PERF.nav.length, 20);
+      }
       // Карточка поменяла клиента — список за ней показывает то же самое
       if (inDrawer && live() && S.listRedraw) S.listRedraw();
     } catch (e) {
@@ -1314,6 +1491,7 @@ async function show(path, target, my) {
         h("button", { class: "btn-block", onclick: render }, "Повторить")));
     } finally {
       if (live()) target.classList.remove("reloading");
+      if (PERF.cur === rec) PERF.cur = null;
     }
     return true;
   }
@@ -1361,12 +1539,125 @@ const tidy = (l) => {
   return " ".repeat(Math.max(0, lead - 2)) + l.trim().replace(/ {3,}/g, "  ");
 };
 
+// ── Анимация «Обновить» ───────────────────────────────────
+// Один компонент, три вида (LOOK.upd). Цвет — акцент темы. Доля — та же, что у
+// шкалы по журналу; показанное число догоняет её плавно (вернулась связь —
+// пройденное «добегает» за секунду, а не прыгает). wait — связи нет: бот и панель
+// перезапускаются, задача на сервере идёт дальше.
+const UA_STEPS = ["awg2", "бот и панель", "перезапуск"];
+const uaStep = (p) => (p < 45 ? 0 : p < 92 ? 1 : 2);
+function updAnim(kind, mini = false) {
+  const svgEl = (tag, a) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); Object.entries(a).forEach(([k, v]) => e.setAttribute(k, v)); return e; };
+  const root = h("div", { class: `ua ua--${kind}` + (mini ? " mini" : ""), "data-name": "upd-anim", role: "progressbar",
+    "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": "0", "aria-label": "Ход обновления" });
+  const num = h("b", { class: "ua-n" }, "0%"), sub = h("small", { class: "ua-s" }, UA_STEPS[0]);
+  const center = h("div", { class: "ua-c" }, h("div", {}, num, sub));
+  let arc = null, fill = null, tok = null, sts = [], steps = [], liquid = null, conf = null, chip = null;
+  const C = 2 * Math.PI * 80;
+  if (kind === "ring") {
+    const s = svgEl("svg", { viewBox: "0 0 200 200", "aria-hidden": "true" });
+    s.append(svgEl("circle", { class: "ua-orbit", cx: 100, cy: 100, r: 94, fill: "none", "stroke-width": 2, "stroke-dasharray": "2 9" }),
+      svgEl("circle", { class: "ua-track", cx: 100, cy: 100, r: 80, fill: "none", "stroke-width": 11 }),
+      arc = svgEl("circle", { class: "ua-arc", cx: 100, cy: 100, r: 80, fill: "none", "stroke-width": 11, "stroke-linecap": "round",
+        transform: "rotate(-90 100 100)", "stroke-dasharray": C.toFixed(2), "stroke-dashoffset": C.toFixed(2) }));
+    root.append(h("div", { class: "ua-ring" }, s, center));
+    if (!mini) root.append(h("div", { class: "ua-steps" }, steps = UA_STEPS.map((t) => h("div", { class: "ua-step" }, h("i"), t))));
+    root.append(conf = h("div", { class: "ua-conf" }));
+  } else if (kind === "line") {
+    fill = h("div", { class: "ua-fill" }); tok = h("div", { class: "ua-tok" });
+    sts = UA_STEPS.map((t, i) => h("div", { class: "ua-st", style: `left:${["22px", "50%", "calc(100% - 22px)"][i]}` }, h("em", {}, String(i + 1)), h("span", {}, t)));
+    chip = h("div", { class: "ua-chip" });
+    root.append(h("div", { class: "ua-line" }, h("div", { class: "ua-rail" }), fill, ...sts, tok), h("div", { class: "ua-mid" }, num, sub), chip,
+      conf = h("div", { class: "ua-conf" }));
+  } else {
+    const wave = (cls, d) => { const s = svgEl("svg", { class: "ua-wave " + cls, viewBox: "0 0 400 18", preserveAspectRatio: "none", "aria-hidden": "true" });
+      s.append(svgEl("path", { d })); return s; };
+    liquid = h("div", { class: "ua-liq" }, wave("a", "M0 9 Q25 0 50 9 T100 9 T150 9 T200 9 T250 9 T300 9 T350 9 T400 9 V18 H0Z"),
+      wave("b", "M0 9 Q25 18 50 9 T100 9 T150 9 T200 9 T250 9 T300 9 T350 9 T400 9 V18 H0Z"));
+    conf = h("div", { class: "ua-conf" });
+    root.append(h("div", { class: "ua-tank" }, liquid, center, conf));
+  }
+  let shown = 0, target = 0, raf = 0, step = -1, done = false, fin = false, last = 0;
+  const paint = () => {
+    const p = Math.max(0, Math.min(100, shown));
+    root.setAttribute("aria-valuenow", String(Math.round(p)));
+    if (!done) num.textContent = Math.floor(p) + "%";
+    if (arc) arc.setAttribute("stroke-dashoffset", (C * (1 - p / 100)).toFixed(2));
+    if (fill) { const w = `calc((100% - 44px) * ${(p / 100).toFixed(4)})`; fill.style.width = w; tok.style.left = `calc(22px + ${w})`; }
+    if (liquid) liquid.style.height = (p * 0.86).toFixed(1) + "%";
+    // Шаги загораются по одному, даже если журнал принёс сразу два
+    const st = done ? 3 : uaStep(p);
+    if (st !== step) {
+      step = st;
+      if (!done) sub.textContent = UA_STEPS[st];
+      const mark = (els, cls) => els.forEach((e, i) => { e.className = cls + (i < st ? " ok" : i === st ? " on" : ""); });
+      mark(steps, "ua-step"); mark(sts, "ua-st");
+      sts.forEach((e, i) => { e.firstChild.replaceChildren(i < st ? icon("check") : String(i + 1)); });
+    }
+  };
+  // Плавно, по времени кадра: цель растёт раз в полторы секунды понемногу —
+  // число догоняет её около секунды, без рывка и остановки между опросами;
+  // в конце (100%) — быстро, хвост не тянется
+  const loop = (t) => {
+    const dt = last ? Math.min(0.1, (t - last) / 1000) : 1 / 60;
+    last = t;
+    const d = target - shown, tau = fin ? 0.3 : 1.1, minV = fin ? 60 : 3;
+    const stepV = Math.max(Math.abs(d) * (1 - Math.exp(-dt / tau)), minV * dt);
+    shown = Math.abs(d) <= stepV ? target : shown + Math.sign(d) * stepV;
+    paint();
+    if (Math.abs(target - shown) > 0.01 && root.isConnected !== false) raf = requestAnimationFrame(loop);
+    else { raf = 0; last = 0; }
+  };
+  const go = () => { if (!raf) raf = requestAnimationFrame(loop); };
+  paint();                        // положение точки, шаги и 0% — сразу, до первого кадра
+  return {
+    el: root,
+    set(p) { target = Math.max(target, Math.min(100, p)); go(); },
+    wait(on) { root.classList.toggle("wait", !!on); if (!done) sub.textContent = on ? "жду связь…" : UA_STEPS[Math.max(0, step)]; },
+    finish(ok, ver) {
+      root.classList.remove("wait");
+      if (!ok) { root.classList.add("bad"); sub.textContent = "ошибка"; return; }
+      target = 100; fin = true; go();
+      setTimeout(() => {
+        done = true; root.classList.add("done"); step = -1; paint();
+        // Галочка — значок в стиле остальных, а не символ шрифта
+        num.replaceChildren(kind === "wave" && ver ? ver : icon("check")); sub.textContent = "обновлено";
+        if (chip) chip.textContent = ver ? "Готово: " + ver : "Готово";
+        if (conf && LOOK.confetti !== false && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          let seed = 7; const rnd = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+          const cols = ["var(--acc)", "var(--amber)", "var(--blue)", "var(--violet)", "var(--red)"];
+          conf.replaceChildren(...Array.from({ length: 30 }, (_, i) => h("i", { style:
+            `left:${(rnd() * 100).toFixed(1)}%;background:${cols[i % cols.length]};animation-delay:${(rnd() * 0.5).toFixed(2)}s` })));
+        }
+      }, 700);
+    },
+  };
+}
+// Предпросмотр в «Теме»: тот же компонент, обновление «понарошку» по кругу
+function updPreview(kind) {
+  const box = h("div", { class: "ua-prev" });
+  let a = null, p = 0;
+  const start = () => { a = updAnim(kind, true); box.replaceChildren(a.el); p = 0; };
+  start();
+  const t = setInterval(() => {
+    if (!box.isConnected && p > 1) { clearInterval(t); return; }
+    p += p < 40 ? 4 : p < 90 ? 2.5 : 3;
+    if (p < 100) a.set(p);
+    else if (p < 101) a.finish(true, "v1.2.74");
+    if (p > 140) start();
+  }, 160);
+  return box;
+}
+
 // ── Шкала долгих задач обновления ─────────────────────────
 // Этапы — строки из журнала awg2 и установщика бота; доля — сколько обычно
 // пройдено к этому месту. Тот же список — в progress.py бота.
 const JOB_STAGES = {
-  "update install": [[/Канал:/, 10], [/Через зеркало/, 20], [/Прежняя версия|Уже последняя/, 75], [/Установлено:/, 92]],
-  "bot update": [[/Установщик бота|Найден локальный код/, 5], [/Скачиваю код бота|Код бота:/, 15], [/Зависимости Python/, 30],
+  // «Обновить»: awg2, затем бот и панель (их ставит уже новый awg2) — один журнал
+  "update install": [[/Канал:/, 5], [/Через зеркало/, 10], [/Прежняя версия|Уже последняя|awg2 — уже последняя/, 30], [/Установлено:/, 38],
+    [/Бот и панель:/, 45], [/Скачиваю код бота|Код бота:/, 52], [/Зависимости Python/, 62], [/Код и зависимости:/, 85],
+    [/Веб-панель перезапущена/, 92], [/Бот перезапущен|Бот запущен|уже последние|новее канала/, 96]],
+  "bot update": [[/Установщик бота|Найден локальный код|Бот и панель:/, 5], [/Скачиваю код бота|Код бота:/, 15], [/Зависимости Python/, 30],
     [/Код и зависимости:/, 75], [/Веб-панель перезапущена/, 85], [/Бот перезапущен/, 92]],
 };
 // [пройдено, следующий этап] по журналу
@@ -1382,7 +1673,8 @@ function jobReached(stages, text) {
 // opts.stdin — ввод задачи, opts.onBack(ok) — куда «Назад» (по умолчанию экран,
 // с которого задачу запустили, уже с новым состоянием).
 // Ушли с экрана — задача на сервере идёт дальше: опрос продолжается без
-// отрисовки, итог — подсказкой.
+// отрисовки, итог — подсказкой. Пока идёт — «Назад» (уйти, не прерывая) и у
+// поиска и диагностики «Отменить» (awg2 прерывает только их, cancel в ответе старта).
 async function runJob(ctx, title, args, done, opts = {}) {
   const started = Date.now(), name = plainTitle(title);
   const state = pill("идёт", "accent");
@@ -1390,26 +1682,44 @@ async function runJob(ctx, title, args, done, opts = {}) {
   const time = h("span", { class: "jt" }), log = h("pre", {}, "запускаю…");
   // Шкала — у обновлений awg2 и бота: этапы из журнала, между ними — понемногу к следующему
   const stages = JOB_STAGES[args.slice(0, 2).join(" ")];
-  const barIn = h("i"), bar = stages ? h("div", { class: "jbar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100" }, barIn) : null;
-  let pct = 0;
+  // «Обновить» (awg2, бот и панель) — анимация из «Темы» вместо тонкой шкалы
+  const anim = args[0] === "update" && args[1] === "install" ? updAnim(LOOK.upd) : null;
+  const barIn = h("i"), bar = stages && !anim ? h("div", { class: "jbar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100" }, barIn) : null;
+  let pct = 0, nextCap = 100;
   const setBar = (p, cls) => {
+    if (!bar && !anim) return;
+    pct = p;
+    if (anim) anim.set(p);
     if (!bar) return;
-    pct = p; barIn.style.width = Math.round(p) + "%"; bar.setAttribute("aria-valuenow", String(Math.round(p)));
+    barIn.style.width = Math.round(p) + "%"; bar.setAttribute("aria-valuenow", String(Math.round(p)));
     if (cls) bar.classList.add(cls);
   };
-  const finish = (ok, text) => { state.className = "pill " + (ok ? "ok" : "bad"); state.textContent = text; setBar(ok ? 100 : pct, ok ? "ok" : "bad"); };
+  const finish = (ok, text, ver) => {
+    state.className = "pill " + (ok ? "ok" : "bad"); state.textContent = text; setBar(ok ? 100 : pct, ok ? "ok" : "bad");
+    if (anim) anim.finish(ok, ver);
+  };
   const foot = h("div");
   const backBtn = (ok) => h("button", { class: "btn-block", onclick: () => (opts.onBack || render)(ok) }, "◀️ Назад");
-  ctx.put(h("h1", {}, name), h("div", { class: "jobhead", "data-name": "job" }, state, bar, time), log, foot);
-  let id;
+  let id, canCancel = false, cancelling = false;
+  const cancelBtn = () => h("button", { class: "btn-block", "data-name": "job-cancel", onclick: (ev) => busy(ev.currentTarget, async () => {
+    if (cancelling || !await confirmTg(`Отменить «${name}»? Найденное к этому моменту не сохранится.`)) return;
+    cancelling = true;
+    time.textContent = "отменяю…";
+    try { await post("/api/job/stop", { id }); } catch (e) { cancelling = false; throw e; }
+  }) }, "✖️ Отменить");
+  const runFoot = () => foot.replaceChildren(...[canCancel ? cancelBtn() : null,
+    h("button", { class: "btn-block", "data-name": "job-leave", onclick: () => back() }, "◀️ Назад")].filter(Boolean));
+  ctx.put(h("h1", {}, name), h("div", { class: "jobhead", "data-name": "job" }, state, bar, time), anim ? anim.el : null, log, foot);
   try {
-    id = (await post("/api/job", { args, stdin: opts.stdin })).data.id;
+    const st0 = (await post("/api/job", { args, stdin: opts.stdin })).data;
+    id = st0.id; canCancel = st0.cancel === true;
   } catch (e) {
     finish(false, "ошибка"); time.textContent = e.message;
     log.textContent = (e.log || "").trim() || "задача не запустилась";
     haptic("error"); foot.replaceChildren(backBtn(false));
     return;
   }
+  runFoot();
   let offset = 0, text = "", lostAt = 0;
   for (;;) {
     await new Promise((ok) => setTimeout(ok, 1500));
@@ -1419,10 +1729,13 @@ async function runJob(ctx, title, args, done, opts = {}) {
       lostAt = 0;
     } catch (e) {
       if (e.login) return;                 // сессия веб-панели кончилась — на экране уже вход
-      // Бот мог перезапуститься по ходу задачи — задача awg2 от этого не встаёт
+      // Бот мог перезапуститься по ходу задачи — задача awg2 от этого не встаёт.
+      // Связи нет — шкала честно ждёт: понемногу к следующему этапу, но не дальше него
       lostAt = lostAt || Date.now();
-      if (ctx.live()) time.textContent = `${e.message} — пробую снова…`;
-      if (Date.now() - lostAt < (window.AWG_JOB_LOST_MS || 90000)) continue;
+      if (ctx.live()) time.textContent = anim ? "Бот и панель перезапускаются — жду связь…" : `${e.message} — пробую снова…`;
+      if (anim) { anim.wait(true); setBar(Math.min(pct + (nextCap - 1 - pct) * 0.03, nextCap - 1)); }
+      // Обновлению — дольше: бот ставит зависимости, пока его нет на связи
+      if (Date.now() - lostAt < (window.AWG_JOB_LOST_MS || (anim ? 300000 : 90000))) continue;
       if (!ctx.live()) { toast(`⚠️ ${name}: нет связи с сервером — итог не известен`, 6000); return; }
       // Связи нет давно: не бросаем ошибку в никуда, а говорим как есть
       finish(false, "нет связи");
@@ -1431,33 +1744,39 @@ async function runJob(ctx, title, args, done, opts = {}) {
       await new Promise((ok) => foot.replaceChildren(
         h("button", { class: "btn-primary btn-block", onclick: ok }, "🔄 Повторить проверку"), backBtn(false)));
       state.className = "pill accent"; state.textContent = "идёт"; time.textContent = "проверяю…";
-      foot.replaceChildren(); lostAt = 0;
+      runFoot(); lostAt = 0;
       continue;
     }
     offset = st.offset || offset;
+    if (anim) anim.wait(false);
     if (st.log) text += st.log;
     const live = ctx.live();
     if (live && st.log) {
-      // Рамки заголовков из терминального вывода awg2 здесь не нужны
-      log.textContent = text.split("\n").filter((l) => !/^[\s━─═—–-]*$/.test(l)).map(tidy).slice(-300).join("\n") || "идёт…";
+      // Рамки заголовков из терминального вывода awg2 здесь не нужны, как и шкала
+      // curl «#### 45.0%» (её пишет awg2 прежних версий, пока качает обновление)
+      log.textContent = text.split("\n").filter((l) => !/^[\s━─═—–-]*$/.test(l) && !/^[\s#0-9.,%]*#[\s#0-9.,%]*$/.test(l))
+        .map(tidy).slice(-300).join("\n") || "идёт…";
       log.scrollTop = log.scrollHeight;
     }
     if (stages && st.state === "running") {
       const [got, next] = jobReached(stages, text);
+      nextCap = next;
       const p = Math.max(pct, got);
       setBar(p < next - 1 ? Math.min(p + (next - p) * 0.08, next - 1) : p);
     } else if (stages && st.state === "done" && st.ok) setBar(100);
+    // У анимации своё крупное число — второе в строке времени двоило бы его
     if (live) time.textContent = (bar ? Math.round(pct) + "% · " : "") + fmtDur((Date.now() - started) / 1000);
     if (st.state === "running") continue;
-    const ok = st.state === "done" && st.ok;
+    const ok = st.state === "done" && st.ok, stopped = !ok && st.rc === 130 && st.error === "Отменено";
     if (!live) {
-      haptic(ok ? "success" : "error");
-      toast(ok ? `✅ ${name}: готово` : `❌ ${name}: ошибка — журнал: Диагностика → Журналы`, 6000);
+      haptic(ok ? "success" : stopped ? "warning" : "error");
+      toast(ok ? `✅ ${name}: готово` : stopped ? `✖️ ${name}: отменено` : `❌ ${name}: ошибка — журнал: Диагностика → Журналы`, 6000);
       return;
     }
-    finish(ok, ok ? "готово" : "ошибка");
-    if (!ok) time.textContent = st.state === "lost" ? "Задача прервана: awg2 остановлен или сервер перезагружен" : (st.error || "ошибка");
-    haptic(ok ? "success" : "error");
+    finish(ok, ok ? "готово" : stopped ? "отменено" : "ошибка", st.data && st.data.version);
+    if (!ok) time.textContent = stopped ? "Отменено — ничего не изменилось"
+      : st.state === "lost" ? "Задача прервана: awg2 остановлен или сервер перезагружен" : (st.error || "ошибка");
+    haptic(ok ? "success" : stopped ? "warning" : "error");
     foot.replaceChildren(...[].concat(ok && done ? done(st.data) : [], backBtn(ok)).flat(Infinity)
       .filter((n) => n != null && n !== false));
     return;
@@ -2157,20 +2476,56 @@ function homeExtraLoad() {
   return x;
 }
 
+// Снимок обзора на устройстве: Mini App каждый раз открывается заново, и обзор
+// ждал свежие сводки секунды. Теперь при открытии он сразу рисуется из прошлой
+// сводки (не старше суток: панель открывают раз в несколько часов) с пометкой
+// «обновляю… данные N назад», а свежая подменяет её, когда придёт. Только
+// сводки — без ключей и конфигов, только в этом браузере; выход из веб-панели
+// его стирает
+const HOME_SNAP = "awg-home-snap", HOME_SNAP_MAX = 24 * 3600 * 1000;
+let homeSnapUsed = false;
+function homeSnapGet() {
+  try {
+    const s = JSON.parse(localStorage.getItem(HOME_SNAP) || "null");
+    return s && Date.now() - s.at < HOME_SNAP_MAX && Array.isArray(s.main) && s.main[1] ? s : null;
+  } catch (_) { return null; }
+}
+function homeSnapSave(main, extra) {
+  try { localStorage.setItem(HOME_SNAP, JSON.stringify({ at: Date.now(), main, extra })); } catch (_) { /* нет места или запрещено — без снимка */ }
+}
+const homeSnapDrop = () => { try { localStorage.removeItem(HOME_SNAP); } catch (_) { /* нечего стирать */ } };
+
 route(/^\/$/, async (ctx) => {
   const gen = chanGen;
-  const redraw = homeRedraw;
+  let redraw = homeRedraw;
   homeRedraw = null;
+  // Первое открытие обзора на этой странице: свежего ещё нет, а снимок есть —
+  // сразу он, свежие сводки грузятся следом и перерисовывают экран
+  if (!redraw && !homeSnapUsed) {
+    homeSnapUsed = true;
+    const snap = homeSnapGet();
+    if (snap) {
+      const ex = homeExtraLoad();
+      let clE = null;
+      Promise.all([post("/api/me", ME_BODY), post("/api/status"), post("/api/clients").catch((e) => { clE = e; return null; })])
+        .then((main) => { if (curPath() === "/") { homeRedraw = { ex, main, clErr: clE }; render(); } })
+        .catch((e) => { if (curPath() === "/") toast("⚠️ Обзор не обновился: " + e.message, 5000); });
+      redraw = { ex: { v: snap.extra || [null, null, null], p: ex.p }, main: snap.main, clErr: null, stale: true, age: Date.now() - snap.at };
+    }
+  }
+  const stale = !!(redraw && redraw.stale), staleAge = stale ? redraw.age : 0;
   let clErr = redraw ? redraw.clErr : null;
   const ex = redraw ? redraw.ex : homeExtraLoad();
   const [me, d, cl] = redraw ? redraw.main
-    : await Promise.all([post("/api/me"), post("/api/status"), post("/api/clients").catch((e) => { clErr = e; return null; })]);
+    : await Promise.all([post("/api/me", ME_BODY), post("/api/status"), post("/api/clients").catch((e) => { clErr = e; return null; })]);
   const extra = ex.v || await Promise.race([ex.p, new Promise((ok) => setTimeout(() => ok(null), HOME_EXTRA_WAIT))]);
   if (!extra) ex.p.then(() => { if (ctx.live() && curPath() === "/") { homeRedraw = { ex, main: [me, d, cl], clErr }; render(); } });
   const [traffic, evlog, wob] = extra || [null, null, null];
   S.me = me;
   setStatus(d, gen);
-  if (cl) { S.clients = cl; if (!S.sort) S.sort = cl.sort || "activity"; }
+  // Клиенты из снимка — только для этого экрана: остальные берут свежих
+  if (cl && !stale) { S.clients = cl; if (!S.sort) S.sort = cl.sort || "activity"; }
+  if (!stale && d) homeSnapSave([me, d, cl], extra);
   drawTop();
   const s = d.server || {}, comp = d.components || {}, rows = (cl && cl.rows) || [], r = (cl && cl.route) || {};
   const mdl = exitsModel(rows, r), alerts = homeAlerts(d);
@@ -2188,7 +2543,8 @@ route(/^\/$/, async (ctx) => {
   for (const c of rows) c.online = liveOnline(c, S.live);
   const now = new Date();
   const eyebrow = now.toLocaleDateString("ru-RU", { weekday: "long", day: "numeric", month: "long" }) + " · "
-    + now.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+    + now.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })
+    + (stale ? " · обновляю…" + (staleAge >= 120000 ? ` данные ${fmtDur(staleAge / 1000)} назад` : "") : "");
   const online = rows.filter((c) => c.online).length, byLimit = rows.filter((c) => c.blocked && c.blocked_by === "traffic").length;
   const byExp = rows.filter((c) => c.blocked && c.blocked_by === "expire").length;
   const byMeta = rows.filter((c) => c.blocked && c.blocked_by === "meta").length;
@@ -2225,7 +2581,10 @@ route(/^\/$/, async (ctx) => {
   const lims = rows.filter((c) => c.limit).map((c) => [c, Math.min(999, Math.round((c.used || 0) * 100 / c.limit))]).sort((a, b) => b[1] - a[1]);
   const nowS = Date.now() / 1000, D30 = 30 * 86400;
   const exps = rows.filter((c) => expLive(c) && c.expires - nowS < D30).sort((a, b) => a.expires - b.expires);
-  const events = parseEvents(evlog && evlog.log);
+  // В обзоре — события только нынешних клиентов: удалённый (или прежний сервер)
+  // остаётся в журнале, но не висит тут. Клиенты не загрузились — без отбора
+  const names = new Set(rows.map((c) => c.name));
+  const events = parseEvents(evlog && evlog.log).filter((e) => clErr || !cl || !e.name || /\s/.test(e.name) || names.has(e.name));
   // Маршруты трафика: схема (по умолчанию) или список — выбор запоминается на устройстве.
   // Есть клиенты WG + обфускатора — в блоке два окна, AWG и Phobos: листаются
   // свайпом и вкладками, открытое окно тоже запоминается
@@ -2290,6 +2649,7 @@ route(/^\/$/, async (ctx) => {
   ctx.put(
     head(eyebrow, !s.up ? "awg0 не поднят" : alerts.length ? "Нужно внимание" : "Всё работает", sub, [
       btn("🩺 Проверить", () => go("/diag")), btn("➕ Новый клиент", () => go("/add"), "btn-primary")]),
+    nyCard(),
     alertCard(alerts),
     clErr ? clFail() : null,
     h("div", { class: "kpis" },
@@ -2866,38 +3226,6 @@ route(/^\/client\/([^/]+)$/, async (ctx, name) => {
       haptic(); toast(v === "off" ? "Скорость без ограничения" : `Скорость ${v} Мбит/с`); render();
     });
   }
-  // Маршрут клиента — выбор прямо в карточке: варианты работающего туннеля
-  function routeCard() {
-    const kind = r.kind;
-    const pick = (opts, cur, apply) => h("div", { class: "chips rchips" }, opts.map(([v, l]) => h("button", {
-      class: v === cur ? "on" : null, "data-v": v, title: l, onclick: (ev) => (v === cur ? null : busy(ev.currentTarget, async () => {
-        await apply(v); haptic(); toast(`Маршрут ${name}: ${l}`); render();
-      })) }, l)));
-    let body;
-    if (!kind) body = h("div", { class: "muted small" }, "Туннели выключены — клиент идёт напрямую через сервер. ", linkTo("Туннели →", "/tunnels"));
-    else if (kind === "tun2socks") body = h("div", { class: "muted small" }, "Через tun2socks идут все клиенты — выбирать нечего.");
-    else if (kind === "exits") {
-      body = [pick([["off", "Напрямую"], ["shared", "Общий выход"], ...(r.nodes || []).map((n) => [n, "Нода " + n])], c.exit_choice || "shared",
-        (v) => call("exits", "client", name, v)),
-      r.mode !== "peers" ? hint("Сейчас через exit-ноды идут все клиенты. Выбор переведёт их в режим «выбранные» — остальные останутся на общем выходе.") : null];
-    } else if (kind === "xray" && r.per_client && (r.tags || []).length >= 2) {
-      // Свой выход Xray клиенту; «по умолчанию» — общий выход или балансировщик
-      const main = r.main === "balancer" ? "балансировщик" : r.main;
-      body = pick([["default", "По умолчанию" + (main ? ` (${main})` : "")], ...r.tags.map((t) => ["x:" + t, t]), ["off", "Напрямую"]],
-        c.xray === false ? "off" : c.xray_out ? "x:" + c.xray_out : "default",
-        (v) => {
-          if (v === "off") return call("tunnels", "client", "xray", name, "off");
-          toast("Перенастраиваю Xray…", 4000);
-          return call("xray", "client", name, v === "default" ? "default" : v.slice(2));
-        });
-    } else {
-      const t = kind === "warp" ? "WARP" : "Xray";
-      body = pick([["on", "Через " + t], ["off", "Напрямую"]], c[kind] !== false ? "on" : "off", (v) => call("tunnels", "client", kind, name, v));
-    }
-    return h("div", { class: "card rcard" }, h("div", { class: "eyebrow" }, "маршрут"), body,
-      h("div", { class: "small", style: "margin-top:6px" }, linkTo("🧭 Куда идёт адрес →", `/diag/route/${enc}`)));
-  }
-
   const area = (a, ...el) => h("div", { class: "a-" + a }, el);
   ctx.put(
     ctx.drawer ? null : title(name, statusPill(c)),
@@ -2913,7 +3241,7 @@ route(/^\/client\/([^/]+)$/, async (ctx, name) => {
       c.endpoint ? kv("Адрес клиента", h("span", { class: "mono" }, c.endpoint.replace(/:\d+$/, ""))) : null,
       c.amnezia ? kv("Из Amnezia", (c.amnezia !== name ? `«${c.amnezia}» · ` : "") + "конфиг есть только у клиента")
         : kv("Мимикрия", h("span", { class: "mono" }, !c.mimicry || c.mimicry === "none" ? "без I1-I5" : c.mimicry)),
-      c.note ? kv("Заметка", c.note) : null), routeCard(), entryBox),
+      c.note ? kv("Заметка", c.note) : null), routeCard(c, r, render), entryBox),
     area("traf", h("div", { class: "card" },
       kv("За месяц", fmtBytes(c.month)), kv("Сегодня", fmtBytes(c.today)),
       kv("Лимит", badMeta(c, "limit") ? "метка повреждена — клиент заблокирован, задай лимит заново"
@@ -2962,6 +3290,39 @@ function reissue(btn, name) {
   () => { S.clients = null; replace(`/client/${encodeURIComponent(name)}/qr`); });
 }
 
+// Маршрут клиента: варианты работающего туннеля. В карточке и под QR (done —
+// что сделать после выбора; diag — ссылка «Куда идёт адрес»)
+function routeCard(c, r, done, diag = true) {
+  const kind = r.kind, name = c.name;
+  const pick = (opts, cur, apply) => h("div", { class: "chips rchips" }, opts.map(([v, l]) => h("button", {
+    class: v === cur ? "on" : null, "data-v": v, title: l, onclick: (ev) => (v === cur ? null : busy(ev.currentTarget, async () => {
+      await apply(v); haptic(); toast(`Маршрут ${name}: ${l}`); await done();
+    })) }, l)));
+  let body;
+  if (!kind) body = h("div", { class: "muted small" }, "Туннели выключены — клиент идёт напрямую через сервер. ", linkTo("Туннели →", "/tunnels"));
+  else if (kind === "tun2socks") body = h("div", { class: "muted small" }, "Через tun2socks идут все клиенты — выбирать нечего.");
+  else if (kind === "exits") {
+    body = [pick([["off", "Напрямую"], ["shared", "Общий выход"], ...(r.nodes || []).map((n) => [n, "Нода " + n])], c.exit_choice || "shared",
+      (v) => call("exits", "client", name, v)),
+    r.mode !== "peers" ? hint("Сейчас через exit-ноды идут все клиенты. Выбор переведёт их в режим «выбранные» — остальные останутся на общем выходе.") : null];
+  } else if (kind === "xray" && r.per_client && (r.tags || []).length >= 2) {
+    // Свой выход Xray клиенту; «по умолчанию» — общий выход или балансировщик
+    const main = r.main === "balancer" ? "балансировщик" : r.main;
+    body = pick([["default", "По умолчанию" + (main ? ` (${main})` : "")], ...r.tags.map((t) => ["x:" + t, t]), ["off", "Напрямую"]],
+      c.xray === false ? "off" : c.xray_out ? "x:" + c.xray_out : "default",
+      (v) => {
+        if (v === "off") return call("tunnels", "client", "xray", name, "off");
+        toast("Перенастраиваю Xray…", 4000);
+        return call("xray", "client", name, v === "default" ? "default" : v.slice(2));
+      });
+  } else {
+    const t = kind === "warp" ? "WARP" : "Xray";
+    body = pick([["on", "Через " + t], ["off", "Напрямую"]], c[kind] !== false ? "on" : "off", (v) => call("tunnels", "client", kind, name, v));
+  }
+  return h("div", { class: "card rcard" }, h("div", { class: "eyebrow" }, "маршрут"), body,
+    diag ? h("div", { class: "small", style: "margin-top:6px" }, linkTo("🧭 Куда идёт адрес →", `/diag/route/${encodeURIComponent(name)}`)) : null);
+}
+
 route(/^\/client\/([^/]+)\/qr$/, async (ctx, name) => {
   const c = await loadClients().then(() => byName(name)).catch(() => null);
   if (c && c.amnezia) {
@@ -2973,11 +3334,21 @@ route(/^\/client\/([^/]+)\/qr$/, async (ctx, name) => {
       h("button", { class: "btn-primary btn-block", onclick: (ev) => reissue(ev.currentTarget, name) }, "🔁 Перевыпустить конфиг"));
   }
   const d = await post("/api/client/qr", { name });
+  // Маршрут — тут же, под QR: новый клиент при туннеле «для выбранных» идёт напрямую,
+  // выход выбирается сразу, без поиска в списке. Конфиг от маршрута не зависит — QR тот же
+  const rbox = h("div", { "data-name": "route" });
+  const drawRoute = () => {
+    const cc = byName(name), r = (S.clients && S.clients.route) || {};
+    rbox.replaceChildren(...(cc && r.kind && r.kind !== "tun2socks"
+      ? [routeCard(cc, r, async () => { await loadClients(); if (rbox.isConnected) drawRoute(); }, false)] : []));
+  };
+  if (c) drawRoute();
   ctx.put(
     title("📄 " + name),
     d.png ? h("img", { class: "qr", src: "data:image/png;base64," + d.png, alt: "QR" })
       : h("div", { class: "card muted" }, "Конфиг длинный — в читаемый QR не влезает. Импортируй файлом."),
     h("div", { class: "muted small", style: "text-align:center;margin:6px 0 10px" }, "AmneziaVPN / AmneziaWG → добавить → QR или файл"),
+    rbox,
     confBtns(name),
     copyBtn("Скопировать конфиг", d.text),
     shareBox(name),
@@ -3125,27 +3496,33 @@ route(/^\/client\/([^/]+)\/date$/, async (ctx, name) => {
 });
 
 // Мимикрия: профиль и уровень; новый конфиг — сразу на экран QR
+// Сколько пакетов профиля войдёт в цепочку: у крупного QUIC под предел длины
+// I1-I5 — один, и «цепочка» из него — тот же I1
+const chainWord = (n) => !n || n >= 5 ? "" : n === 1 ? "в цепочку влезает только I1: пакет крупный" : `в цепочке ${n} пакета из 5`;
 async function mimicryPicker(onPick) {
   const [profiles, srv] = await Promise.all([call("mimicry").then((x) => x || []), call("server", "info").catch(() => ({}))]);
   const srvMim = (srv && srv.mimicry) || "none", srvLevel = String((srv && srv.obf_level) || "1");
-  const srvLabel = (profiles.find((p) => p.id === srvMim) || {}).label || srvMim;
+  const srvProf = profiles.find((p) => p.id === srvMim) || {};
+  const srvLabel = srvProf.label || srvMim;
   // По умолчанию — уровень сервера; выбранный уровень действует и на «Как у сервера»
   let level = srvLevel === "2" ? "2" : "3";
   const lv = h("div", { class: "chips" });
+  const list = h("div", { class: "card list" });
+  const sub = (text, n) => [text, level === "3" && chainWord(n) ? h("div", { class: "sub warn" }, chainWord(n)) : null];
+  const drawList = () => list.replaceChildren(
+    h("div", { class: "item", onclick: () => onPick(srvMim === "none" || srvLevel === "1" ? "server" : `server:${level}`) },
+      h("div", { class: "main" }, h("div", { class: "title" }, "Как у сервера"),
+        srvMim === "none" || srvLevel === "1" ? h("div", { class: "sub" }, "у сервера без I1-I5")
+          : sub(h("div", { class: "sub" }, `${srvLabel} — у сервера ${srvLevel === "2" ? "только I1" : "цепочка"}, уровень — выбранный выше`), srvProf.chain))),
+    h("div", { class: "item", onclick: () => onPick("none") }, h("div", { class: "main" }, h("div", { class: "title" }, "Без I1-I5"))),
+    ...profiles.map((p) => h("div", { class: "item", "data-name": "mim-" + p.id, onclick: () => onPick(`${p.id}:${level}`) },
+      h("div", { class: "main" }, h("div", { class: "title" }, p.label), sub(h("div", { class: "sub" }, p.hint), p.chain)))));
   const drawLv = () => lv.replaceChildren(...[["3", "Цепочка I1-I5"], ["2", "Только I1"]].map(([v, l]) =>
-    h("button", { class: "chip" + (level === v ? " on" : ""), onclick: () => { level = v; drawLv(); } }, l)));
-  drawLv();
+    h("button", { class: "chip" + (level === v ? " on" : ""), onclick: () => { level = v; drawLv(); drawList(); } }, l)));
+  drawLv(); drawList();
   return [
     h("div", { class: "muted small", style: "margin:0 4px 6px" }, "Пакеты I1-I5 перед рукопожатием — под какой протокол маскироваться. Keenetic читает только I1, WireSock — ни одного."),
-    h("label", {}, "Уровень"), lv,
-    h("div", { class: "card list" },
-      h("div", { class: "item", onclick: () => onPick(srvMim === "none" || srvLevel === "1" ? "server" : `server:${level}`) },
-        h("div", { class: "main" }, h("div", { class: "title" }, "Как у сервера"),
-          h("div", { class: "sub" }, srvMim === "none" || srvLevel === "1" ? "у сервера без I1-I5"
-            : `${srvLabel} — у сервера ${srvLevel === "2" ? "только I1" : "цепочка"}, уровень — выбранный выше`))),
-      h("div", { class: "item", onclick: () => onPick("none") }, h("div", { class: "main" }, h("div", { class: "title" }, "Без I1-I5"))),
-      profiles.map((p) => h("div", { class: "item", onclick: () => onPick(`${p.id}:${level}`) },
-        h("div", { class: "main" }, h("div", { class: "title" }, p.label), h("div", { class: "sub" }, p.hint))))),
+    h("label", {}, "Уровень"), lv, list,
   ];
 }
 
@@ -3162,8 +3539,9 @@ route(/^\/client\/([^/]+)\/mimicry$/, async (ctx, name) => {
       box.classList.add("reloading");
       await busy(null, async () => {
         toast("Генерирую мимикрию…", 4000);
-        await call("client", "mimicry", name, spec);
-        haptic(); toast("Мимикрия обновлена — старый конфиг больше не подключится", 3500);
+        const r = await call("client", "mimicry", name, spec) || {};
+        const n = Number(r.packets) || 0;
+        haptic(); toast(`Мимикрия обновлена${n ? (n === 1 ? ": только I1" : `: I1-I${n}`) : ""} — старый конфиг больше не подключится`, 3500);
         replace(`/client/${encodeURIComponent(name)}/qr`);
       });
     } finally { running = false; box.classList.remove("reloading"); }
@@ -3273,8 +3651,10 @@ route(/^\/bulk$/, async (ctx) => {
 
 // ── Сервер ────────────────────────────────────────────────
 const PROFILES = { lite: "AmneziaVPN", pro: "Мощный", standard: "Standard" };
-const DNS = [["Cloudflare", "1.1.1.1, 1.0.0.1"], ["Google", "8.8.8.8, 8.8.4.4"],
-  ["Quad9", "9.9.9.9, 149.112.112.112"], ["Яндекс", "77.88.8.8, 77.88.8.1"]];
+// DNS в конфигах клиентов — тот же список, что CLIENT_DNS в awg2 и в боте; первый — по умолчанию
+const DNS = [["Cloudflare", "1.1.1.1, 1.0.0.1"], ["Google", "8.8.8.8, 8.8.4.4"], ["Quad9", "9.9.9.9, 149.112.112.112"],
+  ["DNS4EU", "86.54.11.1, 86.54.11.13"], ["OpenDNS", "208.67.222.222, 208.67.220.220"],
+  ["AdGuard", "94.140.14.14, 94.140.15.15"], ["Control D", "76.76.2.0, 76.76.10.0"]];
 
 route(/^\/server$/, async (ctx) => {
   const [r, amz] = await Promise.all([callR(["server", "info"]), call("amnezia", "status").catch(() => null)]);
@@ -3360,7 +3740,7 @@ route(/^\/server\/antiscan$/, async (ctx) => {
       on ? kv("Отбито", num(d.dropped) + " подключений") : null,
       d.updated ? kv("Списки", fmtTime(d.updated)) : null,
       d.error ? h("div", { class: "small warn" }, "▲ " + d.error) : null),
-    h("div", { class: "actions", style: "margin-top:8px" },
+    h("div", { class: "actions" },
       on ? btn("⏹ Выключить", (b) => quickAsk(b, "Выключить антисканер? Правило и наборы снимаются, сканеры снова "
         + "увидят порты сервера.", "Антисканер выключен", ["antiscan", "off"]))
         : btn("✅ Включить", (b) => quickAsk(b, "Включить антисканер? Новые подключения из сетей списков не пройдут — "
@@ -3401,7 +3781,7 @@ route(/^\/server\/vkblock$/, async (ctx) => {
       on ? kv("Отбито", num(d.dropped) + " пакетов") : null,
       d.updated ? kv("Список", fmtTime(d.updated)) : null,
       d.error ? h("div", { class: "small warn" }, "▲ " + d.error) : null),
-    h("div", { class: "actions", style: "margin-top:8px" },
+    h("div", { class: "actions" },
       on ? btn("⏹ Выключить", (b) => quickAsk(b, "Выключить? Правило и наборы снимаются — клиенты VPN снова пойдут "
         + "в VK через сервер.", "VK и Max снова через VPN", ["vkblock", "off"]))
         : btn("✅ Включить", (b) => quickAsk(b, "Включить? ВКонтакте, Max и другие сервисы VK у клиентов через VPN "
@@ -3432,7 +3812,7 @@ route(/^\/server\/rublock$/, async (ctx) => {
         + "«РФ мимо VPN» нужен зарубежному серверу; серверу в России — «РФ напрямую» (Туннели).") : null,
       !on && d.rudirect ? h("div", { class: "small muted" }, "Сейчас включено «РФ напрямую» (Туннели) — противоположный "
         + "режим. Сначала выключи его.") : null),
-    h("div", { class: "actions", style: "margin-top:8px" },
+    h("div", { class: "actions" },
       on ? btn("⏹ Выключить", (b) => quickAsk(b, "Выключить? Правило и набор снимаются — клиенты VPN снова пойдут "
         + "в сети России через сервер.", "РФ мимо VPN выключено", ["rublock", "off"]))
         : btn("✅ Включить", (b) => quickAsk(b, "Включить? Российские сайты и приложения у клиентов через VPN перестанут "
@@ -3456,7 +3836,7 @@ route(/^\/server\/smtp$/, async (ctx) => {
       kv("Порт 25", !on ? h("span", { class: "muted" }, "○ открыт") : d.active ? h("span", { class: "ok" }, "● закрыт для клиентов")
         : h("span", { class: "warn" }, "▲ правила не на месте")),
       on ? kv("Отбито", num(d.dropped) + " попыток") : null),
-    h("div", { class: "actions", style: "margin-top:8px" },
+    h("div", { class: "actions" },
       on ? btn("🔓 Открыть порт 25", (b) => quickAsk(b, "Открыть порт 25? Клиенты VPN снова смогут слать почту через "
         + "сервер напрямую почтовым серверам — и спам тоже.", "Порт 25 открыт", ["smtpblock", "off"]))
         : btn("🔒 Закрыть порт 25", (b) => quick(b, "Порт 25 закрыт", ["smtpblock", "on"]), "btn-primary")),
@@ -4224,7 +4604,12 @@ route(/^\/tunnels\/warp$/, async (ctx) => {
   }
   ctx.put(title("☁️ WARP"), logCard(r.log),
     conf ? switchRow("🩺 Health-check", "WARP не отвечает — клиенты напрямую, а WARP он вернёт сам", d.health,
-      (on) => call("warp", "health", on ? "on" : "off")) : null,
+      async (on) => { await call("warp", "health", on ? "on" : "off"); if (!on && d.autopilot) render(); }) : null,
+    // Автопилот живёт в health-check: включение тянет его за собой, выключение health-check гасит автопилот
+    wg && conf ? h("div", { "data-name": "warp-autopilot" }, switchRow("🛩 Автопилот",
+      "WARP замолчал — клиенты напрямую, а он ищет другой узел" + (d.country ? ` в стране ${countryName(d.country)}` : "")
+        + " и возвращает WARP. Включает и health-check", d.autopilot,
+      async (on) => { await call("warp", "autopilot", on ? "on" : "off"); if (on && !d.health) render(); })) : null,
     h("div", { class: "actions" },
       conf && !d.up ? btn("▶️ Включить", () => runJob(ctx, "Включение WARP", ["warp", "up"]), "btn-primary") : null,
       d.up ? btn("⏹ Выключить", (b) => quickAsk(b, tunnelDown("WARP"), "WARP выключен", ["warp", "down"])) : null,
@@ -4233,7 +4618,7 @@ route(/^\/tunnels\/warp$/, async (ctx) => {
         conf ? null : "btn-primary"),
       wg && conf ? btn("🔑 Ключ Warp+", () => go("/tunnels/warp/key")) : null,
       wg ? btn("📥 Импорт", () => go("/tunnels/warp/import")) : null,
-      wg && conf ? btn("🔎 Поиск endpoint", () => go("/tunnels/warp/endpoint")) : null,
+      wg && conf ? btn("🔎 Endpoint и обфускация", () => go("/tunnels/warp/endpoint")) : null,
       btn("🔀 Бэкенд", backend),
       btn("📜 Журнал", () => go(d.backend === "usque" ? "/log/usque" : "/log/warp")),
       conf ? btn("🗑 Удалить", (b) => quickAsk(b, "Удалить WARP: аккаунт, профиль, службы?", "WARP удалён", ["warp", "remove"]), "btn-danger") : null,
@@ -4272,18 +4657,85 @@ route(/^\/tunnels\/warp\/import$/, async (ctx) => {
     }, "btn-primary btn-block"));
 });
 
+// Страны с дата-центрами Cloudflare (awg2: warp countries) — один раз за сессию
+async function cfCountries() {
+  if (!S.cfCountries) S.cfCountries = (await call("warp", "countries")) || [];
+  return S.cfCountries;
+}
+// Поиск как в awg2 (colo-find): код целиком — только эта страна; иначе начало слова в
+// названии или городе; регистр, ё/е и диакритика не важны, кириллица — ещё и транслитом
+// (города латиницей: «франкф» → Frankfurt)
+const RU_LAT = Object.fromEntries([..."абвгдежзиклмнопрстуфхцчшщъыьэюя"].map((ch, i) => [ch,
+  ["a", "b", "v", "g", "d", "e", "zh", "z", "i", "k", "l", "m", "n", "o", "p", "r", "s", "t", "u", "f", "h", "ts", "ch", "sh",
+    "sch", "", "y", "", "e", "yu", "ya"][i]]));
+const foldText = (t) => String(t).toLowerCase().replace(/ё/g, "е").normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+function cfSearch(rows, query) {
+  const q = foldText(query).trim();
+  if (!q) return rows;
+  const exact = rows.filter((r) => r.cc.toLowerCase() === q);
+  if (exact.length) return exact;
+  const qs = [q, [...q].map((ch) => (ch in RU_LAT ? RU_LAT[ch] : ch)).join("")];
+  const words = (t) => foldText(t).split(/[\s\-'.]+/);
+  return rows.filter((r) => [r.name, ...r.cities].some((t) => words(t).some((w) => qs.some((x) => w.startsWith(x)))));
+}
+// Страна поиска узла WARP: лист с поиском по названию, коду и городам дата-центров.
+// Итог — код страны или null (закрыли)
+function pickCfCountry(cur) {
+  return new Promise((done) => {
+    let close = null, rows = [];
+    const list = h("div", { class: "cpick" }, h("div", { class: "muted small", style: "padding:8px 4px" }, "Загружаю страны…"));
+    const q = h("input", { type: "search", placeholder: "Страна, город или код: Германия, Frankfurt, DE", autocomplete: "off",
+      "aria-label": "Поиск страны" });
+    const draw = () => {
+      const hits = cfSearch(rows, q.value);
+      list.replaceChildren(...hits.map((r) => h("button", { class: "cpi" + (r.cc === cur ? " on" : ""), "data-cc": r.cc,
+        onclick: () => { done(r.cc); close(); } },
+      flagEl(r.cc, 24) || icon("globe"),
+      h("span", {}, h("b", {}, r.name), h("small", { class: "muted" }, " · " + r.cities.slice(0, 4).join(", ")
+        + (r.cities.length > 4 ? ` и ещё ${r.cities.length - 4}` : ""))),
+      r.cc === cur ? icon("check") : null)),
+      ...(hits.length ? [] : [h("div", { class: "muted small", style: "padding:8px 4px" }, "Ничего не нашлось")]));
+    };
+    q.oninput = draw;
+    const box = h("div", { class: "sheet cpicker", "aria-label": "Страна WARP", "data-name": "cf-country-pick" },
+      h("h3", {}, "Страна выхода WARP"),
+      h("div", { class: "muted small", style: "margin:0 4px 10px" }, "Страны, где у Cloudflare есть дата-центры"),
+      q, list, h("button", { class: "muted", onclick: () => close() }, "Отмена"));
+    close = sheetOpen(box, () => done(null));
+    cfCountries().then((r) => { rows = r; if (box.isConnected) draw(); })
+      .catch((e) => { list.replaceChildren(h("div", { class: "bad small", style: "padding:8px 4px" }, "❌ " + e.message)); });
+    if (WEB) q.focus();
+  });
+}
+
 route(/^\/tunnels\/warp\/endpoint$/, async (ctx) => {
-  const cc = h("input", { placeholder: "DE", maxlength: 2, autocapitalize: "characters", autocomplete: "off" });
-  const find = (code) => runJob(ctx, `Поиск endpoint WARP${code ? ` (${code})` : ""}`, ["warp", "endpoint", ...(code ? [code] : [])],
+  const find = (code) => runJob(ctx, `Поиск endpoint WARP${code ? ` (${countryName(code)})` : ""}`, ["warp", "endpoint", ...(code ? [code] : [])],
     null, { onBack: back });
-  ctx.put(title("🔎 Endpoint WARP"), hint("Перебирает адреса Cloudflare и ставит тот, что отвечает быстрее всех."),
+  const st = (await call("warp", "status").catch(() => null)) || {};
+  // Страна — та, что в прошлый раз (её держит и автопилот); выбирается из списка
+  let sel = /^[A-Z]{2}$/.test(st.country || "") ? st.country : "";
+  const selBtn = h("button", { class: "btn-block cfsel", "data-name": "warp-country", "aria-haspopup": "dialog" });
+  const drawSel = () => selBtn.replaceChildren(...(sel ? [flagEl(sel, 22) || icon("globe"), h("span", {}, countryName(sel))]
+    : [icon("globe"), h("span", {}, "Выбрать страну")]), icon("chevron-down"));
+  selBtn.onclick = async () => {
+    const v = await pickCfCountry(sel);
+    if (v && ctx.live()) { sel = v; drawSel(); }
+  };
+  drawSel();
+  // Подбор обфускации: выбранная страна, иначе та, что в прошлый раз (auto)
+  const obfs = () => runJob(ctx, `Подбор обфускации WARP${sel ? ` (${countryName(sel)})` : ""}`, ["warp", "obfs", sel || "auto"], null,
+    { onBack: back });
+  ctx.put(title("🔎 Endpoint WARP"),
+    h("div", { class: "card small", "data-name": "warp-obfs" }, st.obfs ? `Обфускация AmneziaWG: ${st.obfs}` : "Обфускации нет — чистый WireGuard"),
+    hint("Перебирает адреса Cloudflare и ставит тот, что отвечает быстрее всех, вместе с обфускацией AmneziaWG, "
+      + "с которой он прошёл. Узлы, которые DPI рвёт посреди сессии, отсеиваются."),
     btn("🌍 Любая страна", () => find(""), "btn-primary btn-block"),
-    h("label", {}, "Или страна выхода — две буквы (DE, NL, FI…)"), cc,
-    btn("🔎 Искать в этой стране", () => {
-      const v = cc.value.trim().toUpperCase();
-      if (!/^[A-Z]{2}$/.test(v)) return fail(new Error("Две латинские буквы, например DE"));
-      return find(v);
-    }, "btn-block"));
+    h("label", {}, "Или страна выхода"), selBtn,
+    btn("🔎 Искать в этой стране", () => (sel ? find(sel) : selBtn.click()), "btn-block"),
+    h("h2", {}, "WARP режут"),
+    hint("Подбирает первый пакет (QUIC, DNS, STUN, SIP) и, если не прошёл ни один, — мусорные пакеты перебором. "
+      + "До 15 минут; найденное — в профиль сразу."),
+    btn("🎭 Подобрать обфускацию", obfs, "btn-block"));
 });
 
 // Xray
@@ -4451,7 +4903,7 @@ route(/^\/tunnels\/xray\/sub$/, async (ctx) => {
         new Date(s.expire * 1000).toLocaleDateString("ru-RU") + (left <= 0 ? " — истекла" : ""))) : null,
       s.set && s.insecure ? h("div", { class: "small warn" }, "▲ По http — подписку могут подменить по дороге") : null,
       s.error ? h("div", { class: "small warn" }, "▲ " + s.error) : null),
-    s.set ? h("div", { class: "actions", style: "margin-top:8px" },
+    s.set ? h("div", { class: "actions" },
       btn("🔄 Обновить сейчас", () => runJob(ctx, "Обновление подписки", ["xray", "sub", "update"], null, here)),
       btn("🗑 Убрать", () => jobAsk(ctx, "Убрать подписку? Её серверы уйдут из выходов Xray, клиенты, закреплённые за ними, — "
         + "на выход по умолчанию. Свои выходы останутся.", "Подписка убирается", ["xray", "sub", "off"]), "btn-danger")) : null,
@@ -4474,7 +4926,7 @@ route(/^\/tunnels\/tun2socks$/, async (ctx) => {
         if (!/^[A-Za-z0-9._-]+:\d{1,5}$/.test(v)) return fail(new Error("Нужен адрес вида IP:ПОРТ"));
         return runJob(ctx, "Включение tun2socks", ["t2s", "up", v]);
       }, "btn-primary btn-block")],
-    h("div", { class: "actions", style: "margin-top:8px" },
+    h("div", { class: "actions" },
       d.up ? btn("⏹ Выключить", (b) => quickAsk(b, tunnelDown("tun2socks"), "tun2socks выключен", ["t2s", "down"])) : null,
       btn("📜 Журнал", () => go("/log/tun2socks")),
       d.proxy ? btn("🗑 Удалить", (b) => quickAsk(b, "Удалить tun2socks (служба, бинарь, адрес прокси)?", "tun2socks удалён",
@@ -4563,13 +5015,22 @@ route(/^\/tunnels\/exits$/, async (ctx) => {
     }) : [h("div", { class: "empty" }, q ? "Никого не нашлось" : "Клиентов нет")]));
   }
   draw();
+  // Выход новых клиентов в режиме «выбранные»: напрямую (как раньше) или сразу на общий выход —
+  // без поиска каждого нового в списке
+  const exNew = switchRow("Новых клиентов — сразу на общий выход", "выключено — новые идут напрямую, их отмечают в списке",
+    d.new === "shared", async (on) => {
+      await call("exits", "new", on ? "shared" : "off");
+      toast(on ? "Новые клиенты — через общий выход" : "Новые клиенты — напрямую");
+    });
+  exNew.dataset.name = "ex-new";
+  exNew.style.marginTop = "12px";
   const seg = h("div", { class: "seg exmode" }, [["all", "Все клиенты"], ["peers", "Выбранные"]].map(([k, t]) =>
     h("button", { class: mode === k ? "on" : null, onclick: (ev) => (mode === k ? null
       : quick(ev.currentTarget, k === "all" ? "Через ноды — все клиенты" : "Через ноды — выбранные", ["exits", "mode", k])) }, t)));
   ctx.put(title("🚪 Exit-ноды WG"), hint("Клиенты выходят в интернет через другие AWG/WG-серверы."),
     tunnel,
     nodes.length ? [h("h2", {}, "Кого вести через ноды"), seg,
-      mode === "peers" ? [
+      mode === "peers" ? [exNew,
         h("div", { class: "ctools", style: "margin-top:12px" }, h("div", { class: "search" }, icon("search"), search),
           btn("✅ Все", bulk(true)), btn("➖ Никого", bulk(false))),
         h("div", { class: "row", style: "margin:0 4px 8px" }, count), list,
@@ -4593,7 +5054,7 @@ route(/^\/tunnels\/exits$/, async (ctx) => {
         quickAsk(null, `Удалить ноду ${n.name}? Её клиенты перейдут на общий выход.`, `Нода ${n.name} удалена`, ["exits", "del", n.name]) },
       icon("trash-2")))) : h("div", { class: "empty" }, "Нод нет")),
     btn("➕ Добавить ноду", () => go("/tunnels/exits/add"), "btn-block" + (nodes.length ? "" : " btn-primary")),
-    h("div", { class: "actions", style: "margin-top:8px" },
+    h("div", { class: "actions" },
       nodes.length ? btn("⚖️ Балансировка", balance) : null,
       btn("📜 Журнал", () => go("/log/exits"))),
     logBox);
@@ -4628,7 +5089,7 @@ route(/^\/tunnels\/cascade$/, async (ctx) => {
       h("div", { class: "sub" }, [x.applied ? "применено" : "записано, но в iptables нет", x.comment].filter(Boolean).join(" · "))),
     h("div", { class: "side bad" }, icon("trash-2")))) : h("div", { class: "empty" }, "Правил нет")),
     btn("➕ Добавить правило", () => go("/tunnels/cascade/add"), "btn-primary btn-block"),
-    h("div", { class: "actions", style: "margin-top:8px" },
+    h("div", { class: "actions" },
       rows.length ? btn("🔁 Переприменить", (b) => quick(b, "Правила переприменены", ["cascade", "reapply"])) : null,
       btn("🩺 Диагностика", (b) => busy(b, async () => logSheet("🩺 Каскад", (await callR(["cascade", "diag"])).log))),
       btn("📜 Журнал", () => go("/log/cascade")),
@@ -4683,7 +5144,7 @@ route(/^\/tunnels\/dns$/, async (ctx) => {
       h("div", { class: "item", onclick: () => go("/tunnels/dns/manual") }, h("div", { class: "radio" + (manual ? " on" : "") }),
         h("div", { class: "main" }, h("div", { class: "title" }, "✏️ Вручную…"),
           h("div", { class: "sub" }, manual ? cur : "имена из public-resolvers"))))] : null,
-    h("div", { class: "actions", style: "margin-top:8px" },
+    h("div", { class: "actions" },
       !inst ? btn("▶️ Включить", () => runJob(ctx, "Шифрованный DNS", ["dns", "install"]), "btn-primary") : null,
       !inst ? btn("⚠️ Принудительно", () => jobAsk(ctx, "Если на сервере работает свой DNS (Pi-hole, Unbound, bind), "
         + "перехват уведёт клиентов мимо него. Включить всё равно?", "Шифрованный DNS", ["dns", "install", "force"])) : null,
@@ -4755,7 +5216,7 @@ route(/^\/tunnels\/rudirect$/, async (ctx) => {
         quickAsk(ev.currentTarget, `Убрать ${a} из списка «${name}»?`, "Убрано", ["rudirect", "del", kind, a]) },
       h("div", { class: "main" }, h("div", { class: "title mono wrap" }, a)), h("div", { class: "side bad" }, icon("x"))))) : null,
       h("div", { class: "row", style: "gap:8px;margin-top:8px" }, inp, enterTo(add, inp)),
-      items.length > 1 ? h("div", { class: "actions", style: "margin-top:8px" }, btn("🧹 Очистить", (b) => quickAsk(b,
+      items.length > 1 ? h("div", { class: "actions" }, btn("🧹 Очистить", (b) => quickAsk(b,
         `Очистить список «${name}»?`, "Список очищен", ["rudirect", "del", kind, "all"]))) : null];
   }
   ctx.put(title("РФ напрямую"),
@@ -4772,7 +5233,7 @@ route(/^\/tunnels\/rudirect$/, async (ctx) => {
       d.xray_ru ? h("div", { class: "small muted" }, "У Xray своё «РФ напрямую» (по доменам) — работает вместе с этим.") : null,
       on && d.abroad ? h("div", { class: "small warn", "data-name": "rud-abroad", style: "padding-top:6px" }, "▲ " + rudAbroad(d.abroad)
         + " Страна определена неверно — выбери её флагом в шапке.") : null),
-    h("div", { class: "actions", style: "margin-top:8px" },
+    h("div", { class: "actions" },
       on ? btn("⏹ Выключить", (b) => quickAsk(b, "Выключить? Правило снимается — клиенты в туннеле снова пойдут через него ко всем "
         + "сайтам. Свои списки сохранятся.", "РФ напрямую выключено", ["rudirect", "off"]))
         : btn("✅ Включить", (b) => quickAsk(b, (d.abroad ? "⚠️ " + rudAbroad(d.abroad) + "\n\n" : "")
@@ -4825,7 +5286,7 @@ route(/^\/tunnels\/fail$/, async (ctx) => {
           h("button", { class: x.mode === v ? "on" : null, "data-v": v,
             onclick: (ev) => (x.mode === v ? null : set(ev.currentTarget, x, v)) }, l))));
     }),
-    h("div", { class: "actions", style: "margin-top:8px" },
+    h("div", { class: "actions" },
       rows.some((x) => x.mode === "block") ? btn("↪️ Всем напрямую", (b) => quickAsk(b, "Всем туннелям — «напрямую», как было? "
         + "Удержанные клиенты сразу пойдут с адреса сервера.", "Все туннели: напрямую", ["tunnels", "fail", "set", "all", "direct"])) : null,
       btn("📜 Журнал", () => go("/log/tunfail"))),
@@ -4863,7 +5324,7 @@ route(/^\/diag\/route(?:\/([^/]+))?$/, async (ctx, who) => {
           return h("div", { style: "padding:6px 0", "data-kind": x.kind }, h("div", { class: cls }, m + " ", h("span", { class: "mono" }, x.ip)),
             h("div", { class: "small muted wrap" }, x.note)); })),
       ...tips.map((t) => hint(t)),
-      h("div", { class: "actions", style: "margin-top:8px" },
+      h("div", { class: "actions" },
         kinds.includes("held") ? btn("🪂 Если туннель упал", () => go("/tunnels/fail")) : null,
         kinds.includes("rudirect") ? btn("🇷🇺 РФ напрямую", () => go("/tunnels/rudirect")) : null,
         btn("👤 Карточка клиента", () => go("/client/" + encodeURIComponent(d.client || sel.value))))]);
@@ -4878,6 +5339,84 @@ route(/^\/diag\/route(?:\/([^/]+))?$/, async (ctx, who) => {
   if (!who) sel.focus(); else inp.focus();
 });
 
+// ── Скорость панели ───────────────────────────────────────
+const msFmt = (ms) => (ms >= 1000 ? (ms / 1000).toFixed(ms >= 10000 ? 0 : 1).replace(".", ",") + " с" : Math.round(ms) + " мс");
+const msCls = (ms) => (ms >= 2000 ? "bad" : ms >= 700 ? "warn" : "ok");
+const msSpan = (ms) => h("span", { class: "mono " + msCls(ms) }, msFmt(ms));
+function perfVerdict(one, wall) {
+  if (one >= 800) return "Каждый вызов awg2 обходится дорого: сервер медленно запускает скрипт. Поможет меньше вызовов на экран (пакетный вызов).";
+  if (wall >= one * 3 && wall >= 1500) return "Вызовы мешают друг другу: на сервере мало ядер или он занят. Поможет меньше одновременных вызовов.";
+  if (wall >= 1500) return "Обзор открывается заметно долго — поможет показ прошлых данных сразу.";
+  return "Сервер отвечает быстро.";
+}
+function perfReport(d, run) {
+  const s = d.sys || {}, out = [];
+  out.push(`AWG Toolza ${S.version || "?"} · ядер ${s.cpus || "?"} · нагрузка ${(s.load || []).join(" / ") || "?"} · память ${s.mem_free || "?"}/${s.mem_total || "?"} МБ`);
+  if (run) {
+    out.push(`Один вызов awg2: ${run.one} мс · обзор разом (${run.rows.length} вызовов, мимо кэша): ${run.wall} мс`);
+    out.push("  " + run.rows.map((r) => `${r.cmd} ${r.ms}`).join(" · "));
+  }
+  const ea = PERF.each;
+  if (ea) {
+    out.push(`По одному (сумма ${ea.sum} мс): ` + ea.rows.map((r) => `${r.cmd} ${r.ms}`).join(" · "));
+    if (ea.prof) {
+      out.push(`  ${ea.prof.cmd} по трассировке ${ea.prof.total} мс: ` + ea.prof.funcs.slice(0, 10).map((f) => `${f.fn} ${f.ms}`).join(" · "));
+      out.push("  шаги: " + ea.prof.steps.slice(0, 8).map((s) => `${s.cmd}@${s.fn} ${s.ms}`).join(" · "));
+    }
+  }
+  if (PERF.nav.length) out.push("Экраны: " + PERF.nav.slice(0, 10).map((n) => `${n.what} ${n.first}/${n.full} мс (${n.calls})`).join(" · "));
+  if ((d.stats || []).length) out.push("awg2 с запуска бота: " + d.stats.slice(0, 10).map((r) => `${r.cmd} ${r.n}×${r.avg} (макс ${r.max})`).join(" · "));
+  return out.join("\n");
+}
+route(/^\/diag\/perf$/, async (ctx) => {
+  const d = await post("/api/perf");
+  const s = d.sys || {};
+  let run = null;
+  const res = h("div", { "data-name": "perf-run" });
+  const drawRun = () => res.replaceChildren(...(run ? [
+    h("div", { class: "card" },
+      kv("Один вызов awg2", msSpan(run.one)),
+      kv(`Обзор разом · ${run.rows.length} вызовов`, msSpan(run.wall)),
+      h("div", { class: "muted small", style: "margin-top:8px" }, perfVerdict(run.one, run.wall))),
+    h("div", { class: "card" }, run.rows.map((r) => kv(r.cmd, r.ok ? msSpan(r.ms) : h("span", { class: "muted" }, msFmt(r.ms) + " · ошибка"))))] : []));
+  const go2 = btn("▶️ Замерить", (b) => busy(b, async () => {
+    run = (await post("/api/perf/run", {}, false, 200000)); drawRun(); haptic();
+  }), "btn-primary btn-block");
+  // По одному: сколько стоит каждая команда сама и где время у самой долгой
+  const each = h("div", { "data-name": "perf-each" });
+  const drawEach = () => { const e = PERF.each; each.replaceChildren(...(e ? [
+    h("h2", {}, `По одному · всего ${msFmt(e.sum)}`),
+    h("div", { class: "card" }, e.rows.map((r) => kv(r.cmd, r.ok ? msSpan(r.ms) : h("span", { class: "muted" }, msFmt(r.ms) + " · ошибка")))),
+    e.prof ? h("div", { class: "card", "data-name": "perf-prof" },
+      h("b", {}, `Где время у ${e.prof.cmd}`),
+      h("div", { class: "muted small", style: "margin:4px 0 6px" }, "По трассировке: она сама замедляет в 1,5–2 раза, важен порядок. Функции — вместе с тем, что они вызывают."),
+      e.prof.funcs.slice(0, 10).map((f) => kv(f.fn, msSpan(f.ms))),
+      h("div", { class: "muted small", style: "margin:8px 0 4px" }, "Самые долгие шаги"),
+      e.prof.steps.slice(0, 8).map((s) => kv(`${s.cmd} · ${s.fn}`, msSpan(s.ms)))) : null] : [])); };
+  drawEach();
+  const go3 = btn("🔬 По одному", (b) => busy(b, async () => {
+    PERF.each = await post("/api/perf/run", { mode: "each" }, false, 300000); drawEach(); haptic();
+  }), "btn-block");
+  const mins = Math.floor((s.up || 0) / 60);
+  ctx.put(title("⚡ Скорость панели"),
+    h("div", { class: "muted small", style: "margin:0 4px 6px" }, "Сколько думает сервер и сколько ждёт экран. «Замерить» вызывает то же, что обзор при открытии, разом и мимо кэша."),
+    h("div", { class: "card", "data-name": "perf-sys" },
+      kv("Ядер процессора", String(s.cpus || "?")),
+      kv("Нагрузка за 1 / 5 / 15 мин", (s.load || []).join(" / ") || "?"),
+      kv("Память свободно / всего", s.mem_total ? `${s.mem_free} / ${s.mem_total} МБ` : "?"),
+      kv("Бот работает", mins >= 60 ? `${Math.floor(mins / 60)} ч ${mins % 60} мин` : `${mins} мин`)),
+    res, go2, each, go3,
+    h("h2", {}, "Экраны на этом устройстве"),
+    PERF.nav.length ? h("div", { class: "card", "data-name": "perf-nav" }, PERF.nav.map((n) =>
+      kv(`${n.what}${n.snap ? " · снимок" : ""}`, h("span", {}, msSpan(n.first), h("span", { class: "muted" }, ` · всё ${msFmt(n.full)} · ${n.calls} запр.`)))))
+      : h("div", { class: "card empty" }, "Открой несколько экранов — здесь появится, сколько каждый ждал данные."),
+    h("h2", {}, "Вызовы awg2 с запуска бота"),
+    (d.stats || []).length ? h("div", { class: "card", "data-name": "perf-stats" }, d.stats.slice(0, 15).map((r) =>
+      kv(r.cmd, h("span", {}, msSpan(r.avg), h("span", { class: "muted" }, ` · ${r.n}× · макс ${msFmt(r.max)}${r.hits ? ` · кэш ${r.hits}` : ""}`)))))
+      : h("div", { class: "card empty" }, "Вызовов ещё не было."),
+    h("button", { class: "btn-block", "data-name": "perf-copy", onclick: () => copy(perfReport(d, run)) }, icon("copy"), "Скопировать отчёт"));
+});
+
 route(/^\/diag$/, async (ctx) => {
   const r = await callR(["diag", "status"]);
   ctx.put(title("🩺 Диагностика"), logCard(r.log),
@@ -4888,7 +5427,8 @@ route(/^\/diag$/, async (ctx) => {
       menuItem("📍 Домены мимикрии: Россия", "пул для серверов в РФ", () => runJob(ctx, "Домены мимикрии (Россия)", ["diag", "domains", "ru"])),
       menuItem("🎯 Тест мимикрии", "захват первых пакетов клиента", () => go("/diag/sniff")),
       menuItem("🔍 DPI у клиента", "проверка со стороны клиента", () => go("/diag/dpi")),
-      menuItem("🧭 Куда идёт адрес", "через какой туннель клиент ходит на сайт", () => go("/diag/route"))),
+      menuItem("🧭 Куда идёт адрес", "через какой туннель клиент ходит на сайт", () => go("/diag/route")),
+      menuItem("⚡ Скорость панели", "сколько думает сервер и сколько ждёт экран", () => go("/diag/perf"))),
     h("h2", {}, "Ещё"),
     h("div", { class: "card list" },
       menuItem("📜 Журналы служб", "последние строки журнала", () => go("/diag/logs")),
@@ -5022,7 +5562,7 @@ function autoBackupCard(a, redraw) {
 route(/^\/backup$/, async (ctx) => {
   // S.me — после главной; открыли «Бэкапы» сразу — спросить, владелец ли
   const [rowsAll, alertsInfo, key, me] = await Promise.all([call("backup", "list"), post("/api/alerts").catch(() => null),
-    call("backup", "key", "status").catch(() => null), S.me || post("/api/me").catch(() => null)]);
+    call("backup", "key", "status").catch(() => null), S.me || post("/api/me", ME_BODY).catch(() => null)]);
   const rows = (rowsAll || []).slice(0, 30);
   const autoBox = h("div");
   const drawAuto = (a) => a && autoBox.replaceChildren(autoBackupCard(a, drawAuto));
@@ -5172,22 +5712,29 @@ const setVersion = (v) => {
 const setUpdate = (v) => { v = v || ""; if (v !== (S.update || "")) { S.update = v; drawTop(); } };
 
 route(/^\/update$/, async (ctx) => {
-  const [d, me] = await Promise.all([call("update", "status"), post("/api/me")]);
-  const beta = d.channel === "beta";
+  const [d, me] = await Promise.all([call("update", "status"), post("/api/me", ME_BODY)]);
+  const beta = d.channel === "beta", code = d.code || "";
   setVersion(d.version);
-  // Итог проверки меняет на месте только «Доступна» и кнопку обновления —
-  // экран не перерисовывается целиком и не моргает
-  const avail = h("span"), updBox = h("div");
-  const applyLatest = (v) => {
-    setUpdate(v);
-    avail.replaceChildren(v ? h("b", { class: "ok" }, v) : h("span", { class: "muted" }, "новее нет"));
-    updBox.replaceChildren(...(v ? [btn(`⬆️ Обновить до ${v}`, () => runJob(ctx, "Обновление awg2", ["update", "install"], (res) => [
-      setVersion((res && res.version) || v),
-      h("div", { class: "card" }, kv("Установлена", (res && res.version) || v)),
-      hint("Бот обновляется отдельно — из того же канала."),
-      btn("🤖 Обновить бота", () => updateBot(ctx), "btn-primary btn-block")]), "btn-ok btn-block")] : []));
+  // Одна кнопка «Обновить»: awg2, затем бот и панель — по порядку, одной задачей.
+  // Итог проверки меняет на месте только версии и кнопку — экран не моргает
+  const avail = h("span"), botAvail = h("span"), updBox = h("div");
+  let latest = d.available || "", botNew = d.bot_available || "";
+  const upd = () => runJob(ctx, "Обновление AWG Toolza", ["update", "install"], (res) => [
+    setVersion((res && res.version) || latest || d.version),
+    h("div", { class: "card" }, kv("awg2", (res && res.version) || latest || d.version),
+      code ? kv(code === "bot" ? "Бот и панель" : "Панель", (res && res.bot) || botNew || d.bot || "?") : null),
+    code ? hint("Эта страница — ещё прежней версии: открой панель заново, чтобы загрузилась новая.") : null,
+    code ? btn("🔄 Открыть панель заново", () => location.reload(), "btn-primary btn-block") : null]);
+  const applyLatest = (v, b) => {
+    latest = v || ""; botNew = b || "";
+    setUpdate(latest);
+    avail.replaceChildren(latest ? h("b", { class: "ok" }, "→ " + latest) : h("span", { class: "muted" }, "новее нет"));
+    botAvail.replaceChildren(botNew ? h("b", { class: "ok" }, "→ " + botNew) : h("span", { class: "muted" }, "новее нет"));
+    const go = btn("⬆️ Обновить", upd, "btn-ok btn-block");
+    go.dataset.name = "update-go";
+    updBox.replaceChildren(...(latest || botNew ? [go] : []));
   };
-  applyLatest(d.available || "");
+  applyLatest(latest, botNew);
   const notes = h("div", { class: "card" }, h("div", { class: "muted small" }, "Загружаю список изменений…"));
   const loadNotes = () => call("update", "changelog").then((c) => {
     if (!ctx.live()) return;
@@ -5195,10 +5742,10 @@ route(/^\/update$/, async (ctx) => {
     // awg2 сверил CHANGELOG с кэшем проверки и, если тот отстал, спросил канал
     // заново: «Доступна» и кнопка — та же версия, что в списке и что поставится
     if (c && typeof c.available === "string") {
-      if (c.available !== (S.update || "")) applyLatest(c.available);
-    } else if (c && c.newer && !S.update) {
+      if (c.available !== latest) applyLatest(c.available, botNew);
+    } else if (c && c.newer && !latest) {
       // awg2 старее: в канале новее, а кэш не знает — проверить сейчас
-      call("update", "check").then((r) => { if (ctx.live() && r) applyLatest(r.newer ? r.latest : ""); }).catch(() => {});
+      call("update", "check").then((r) => { if (ctx.live() && r) applyLatest(r.newer ? r.latest : "", r.bot_available); }).catch(() => {});
     }
   })
     .catch(() => { if (ctx.live()) notes.replaceChildren(h("div", { class: "muted small" }, "Список изменений недоступен — нет связи с GitHub")); });
@@ -5206,9 +5753,10 @@ route(/^\/update$/, async (ctx) => {
   async function check(b) {
     await busy(b, async () => {
       const r = await call("update", "check");
-      applyLatest(r.newer ? r.latest : "");
+      applyLatest(r.newer ? r.latest : "", r.bot_available);
       haptic();
-      toast(r.newer ? `⬆️ Доступна ${r.latest}` : `Обновлений нет — в канале ${r.latest}`, 3000);
+      const what = [r.newer ? `awg2 ${r.latest}` : "", r.bot_available ? `бот ${r.bot_available}` : ""].filter(Boolean).join(" и ");
+      toast(what ? `⬆️ Доступно: ${what}` : `Обновлений нет — в канале ${r.latest}`, 3000);
       loadNotes();
     });
   }
@@ -5225,25 +5773,24 @@ route(/^\/update$/, async (ctx) => {
     });
   }
   ctx.put(title("⬆️ Обновление"),
-    h("div", { class: "card" },
-      kv("awg2", d.version || "?"),
+    h("div", { class: "card", "data-name": "versions" },
+      kv("awg2", h("span", {}, d.version || "?", " ", avail)),
+      code ? kv(code === "bot" ? "Бот и панель" : "Панель", h("span", {}, d.bot || me.bot || "?", " ", botAvail)) : null,
       kv("Канал", beta ? "🧪 бета — ранние сборки" : "стабильный"),
-      kv("Доступна", avail),
-      kv("Бот", me.bot || "?"),
       h("div", { class: "muted small" }, d.repo || "")),
     updBox,
-    h("div", { class: "actions", style: "margin-top:8px" },
+    h("div", { class: "actions" },
       btn("🔎 Проверить", check),
-      btn("🤖 Обновить бота", () => updateBot(ctx)),
-      btn("♻️ Переустановить", () => jobAsk(ctx, "Поставить версию из канала поверх текущей? Если в канале версия старше — это откат.",
-        "Переустановка awg2", ["update", "install", "force"], (res) => [setVersion(res && res.version)])),
+      btn("♻️ Переустановить", () => jobAsk(ctx, "Поставить awg2, бота и панель из канала поверх текущих? Если в канале версия старше — это откат.",
+        "Переустановка AWG Toolza", ["update", "install", "force"], (res) => [setVersion(res && res.version),
+          code ? btn("🔄 Открыть панель заново", () => location.reload(), "btn-primary btn-block") : null])),
       btn(beta ? "🔀 На стабильный" : "🧪 Бета-канал", channel)),
-    hint("«Переустановить» — заново из текущего канала, даже без новой версии."),
+    hint("«Обновить» — awg2, затем бот и панель, по порядку; панель перезапустится и покажет итог. "
+      + "«Переустановить» — всё заново из текущего канала, даже без новой версии."),
     notes);
 });
 
 // ── WG + обфускатор ───────────────────────────────────────
-const WGOBF_DNS = [["Cloudflare", "1.1.1.1, 1.0.0.1"], ["Google", "8.8.8.8, 8.8.4.4"], ["Quad9", "9.9.9.9, 149.112.112.112"]];
 const wgobfOnline = (c) => c.ago != null && c.ago < 180;
 const wgobfPresetLabel = (p) => (p === "main" ? "основной" : p);
 const WGOBF_MASKS = [["MEDIA", "MEDIA · видеопоток"], ["STUN", "STUN · звонок"], ["NONE", "NONE · XOR"]];
@@ -5256,12 +5803,15 @@ function wgobfInstall(ctx, d) {
   const f = { masking: "STUN", clean: false, dns: 0 };
   const port = h("input", { type: "number", min: 443, max: 65535, placeholder: "случайный" });
   const name = h("input", { placeholder: "client1", maxlength: 32, autocapitalize: "off", autocomplete: "off" });
+  // DNS — списком: вариантов больше, чем влезает переключателем
+  const dnsSel = h("select", { "aria-label": "DNS клиентов", "data-name": "wgobf-dns", onchange: () => { f.dns = +dnsSel.value; } },
+    DNS.map(([l, ips], i) => h("option", { value: i }, `${l} — ${ips}`)));
   const box = h("div");
   const draw = () => box.replaceChildren(
     h("label", {}, "Маскировка у клиентов"),
     segText([["STUN", "STUN · видеозвонок"], ["NONE", "NONE · только XOR"]], f.masking, (v) => { f.masking = v; draw(); }),
     h("label", {}, "DNS клиентов"),
-    segText(WGOBF_DNS.map(([l], i) => [i, l]), f.dns, (v) => { f.dns = v; draw(); }),
+    dnsSel,
     h("label", {}, "UDP-порт обфускатора — 443 или 1024-65535"), port,
     h("label", {}, "Имя первого клиента"), name,
     h("div", { style: "margin-top:10px" }, switchRow("Чистый WG", "пускать и обычный WireGuard без обфускатора (iOS) — его DPI видит",
@@ -5278,17 +5828,18 @@ function wgobfInstall(ctx, d) {
       if (p && !awgPortOk(p)) return fail(new Error("Порт — 443 или число 1024-65535"));
       if (!/^[A-Za-z0-9_-]{1,32}$/.test(n)) return fail(new Error("Имя: латиница, цифры, _ и -, до 32"));
       const args = ["wgobf", "install", `masking=${f.masking}`, `clean=${f.clean ? 1 : 0}`, `client=${n}`,
-        `dns=${WGOBF_DNS[f.dns][1]}`, ...(p ? [`port=${+p}`] : [])];
+        `dns=${DNS[f.dns][1]}`, ...(p ? [`port=${+p}`] : [])];
       return runJob(ctx, "Установка WG + обфускатор", args, () =>
         btn(`📄 Комплект ${n}`, () => go(`/wgobf/client/${encodeURIComponent(n)}`), "btn-primary btn-block"));
     }, "btn-primary btn-block"));
 }
 
 route(/^\/wgobf$/, async (ctx) => {
-  const r = await callR(["wgobf", "status"]);
+  // Разом — бот отправит оба одним запуском awg2 (без обфускатора клиентов просто нет)
+  const [r, list] = await Promise.all([callR(["wgobf", "status"]), call("wgobf", "clients").catch(() => [])]);
   const d = r.data || {};
   if (!d.installed) return wgobfInstall(ctx, d);
-  const rows = (await call("wgobf", "clients")) || [];
+  const rows = list || [];
   const online = rows.filter(wgobfOnline).length;
   const mask = (v) => quick(null, "Маскировка " + v, ["wgobf", "masking", v]);
   const route = d.route || "direct", rk = wgobfSplit(route)[0], idle = wgobfIdle(route, d);
@@ -5546,7 +6097,7 @@ async function botRestarting(started, what, running = true) {
   while (!back && Date.now() < until) {
     await new Promise((ok) => setTimeout(ok, WEB ? 3000 : 2000));
     try {
-      back = WEB ? !!((await call("bot", "status")) || {}).active : (await post("/api/me")).started !== started;
+      back = WEB ? !!((await call("bot", "status")) || {}).active : (await post("/api/me", ME_BODY)).started !== started;
     } catch (_) { /* ещё не поднялся */ }
   }
   toast(back ? "✅ Бот снова на связи" : "Бот не ответил за 2 минуты — открой панель заново", 4000);
@@ -5567,7 +6118,7 @@ route(/^\/bot$/, async (ctx) => {
       hint("Бот — те же разделы кнопками в Telegram, уведомления о сервере и автобэкапы в чат. "
         + "Поставить: sudo awg2 → Telegram-бот → Установить."));
   }
-  const [d, me] = await Promise.all([post("/api/bot/info"), post("/api/me")]);
+  const [d, me] = await Promise.all([post("/api/bot/info"), post("/api/me", ME_BODY)]);
   const w = d.webapp || {}, ic = d.icons || {};
   ctx.put(title("Бот"),
     ecard({ state: d.active === false ? "bad" : "on", name: "Telegram-бот", attrs: { "data-name": "bot" },
@@ -5612,6 +6163,7 @@ const ALERT_HINTS = {
   cert: "сертификат панели скоро истечёт — продление не сработало",
   disk: "место на диске почти кончилось",
   support: "по пятницам, раз в неделю — ссылка, чтобы поддержать проект; только владельцу",
+  newyear: "владельцам и админам, по их времени — пояс из Mini App или веб-панели (не открывали — Москва)",
 };
 route(/^\/bot\/alerts$/, async (ctx) => {
   const a = await post("/api/alerts");
@@ -5625,7 +6177,7 @@ route(/^\/bot\/alerts$/, async (ctx) => {
 });
 
 route(/^\/bot\/proxy$/, async (ctx) => {
-  const [d, me] = await Promise.all([post("/api/bot/info"), post("/api/me")]);
+  const [d, me] = await Promise.all([post("/api/bot/info"), post("/api/me", ME_BODY)]);
   const url = h("input", { placeholder: "socks5://логин:пароль@1.2.3.4:1080", autocapitalize: "off", autocomplete: "off" });
   const cands = h("div");
   // Проверка не прошла — спросить, сохранить ли всё равно
@@ -5903,6 +6455,7 @@ function showLogin(err = "") {
 }
 
 async function logout() {
+  homeSnapDrop();
   try { await post("/api/logout"); } catch (_) { /* уже вышли */ }
   showLogin();
 }
@@ -5914,7 +6467,7 @@ function refreshStatus() {
 }
 
 async function webStart() {
-  try { S.me = await post("/api/me"); } catch (e) {
+  try { S.me = await post("/api/me", ME_BODY); } catch (e) {
     if (!e.login) showLogin(e.message);       // сбой сети/API не должен оставлять вечную «Загрузку…»
     return;                                   // 401 — экран входа уже показан в post()
   }

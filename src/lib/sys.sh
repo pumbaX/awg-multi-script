@@ -114,13 +114,58 @@ secure_boot_on() {
 }
 
 # ── systemd ───────────────────────────────────────────────
-unit_active()  { systemctl is-active --quiet "$1" 2>/dev/null; }
+# В читающем вызове API (API_RO) состояния служб опрошены заранее, все разом
+# (_ua_prefetch): сводки спрашивают одни и те же службы по нескольку раз и в
+# подпроцессах $(…), где запомненное не возвращается, — а каждый systemctl на
+# слабом VPS стоит десятки миллисекунд
+declare -gA _UA_MEMO=()
+unit_active() {
+  if [[ -n "${API_RO:-}" && -n "${_UA_MEMO[$1]:-}" ]]; then [[ "${_UA_MEMO[$1]}" == active ]]; return; fi
+  systemctl is-active --quiet "$1" 2>/dev/null
+}
+# Читающий вызов: что сводки спрашивают по многу раз — один раз заранее, в этой
+# оболочке (подпроцессы $(…) получают готовое). Только нужное команде:
+# units — службы, markers — метки awg0.conf, kernel — ядро и модуль,
+# clients — имена и адреса клиентов, wgobf — настройки обфускатора и службы
+# его профилей (после units)
+_api_ro_prefetch() {  # units|markers|kernel|clients|wgobf...
+  local w
+  [[ -n "${API_RO:-}" ]] || return 0
+  for w in "$@"; do
+    case "$w" in
+      units) _ua_prefetch ;; markers) _conf_markers_load ;; kernel) _kfacts_load ;; clients) _cni_load ;;
+      wgobf) _wgobf_prefetch ;;
+    esac
+  done
+  return 0
+}
+
+_ua_prefetch() {  # → _UA_MEMO по службам awg2 (один systemctl)
+  local i units=() states=()
+  [[ -n "${API_RO:-}" ]] || return 0
+  (( ${#_UA_MEMO[@]} )) && return 0
+  units=("$BOT_UNIT" "$WEB_UNIT" "$XRAY_UNIT" "$XRAY_ROUTING_UNIT" "$XRAY_TUN_UNIT" "$T2S_UNIT" "$EXITS_UNIT"
+         "$EXITS_HEALTH_UNIT" "$EXITS_HEALTH_TIMER" "$DNS_UNIT" "$DNS_SOCKET" "$WGOBF_UNIT" awg-warp-healthcheck.timer
+         awg-dns-healthcheck.timer "$ANTISCAN_UNIT" "$VKBLOCK_UNIT" "$RUBLOCK_UNIT" "$SMTPBLOCK_UNIT"
+         "$RUDIRECT_UNIT" "$TUNFAIL_UNIT")
+  mapfile -t states < <(systemctl is-active "${units[@]}" 2>/dev/null)
+  (( ${#states[@]} == ${#units[@]} )) || return 0
+  for i in "${!units[@]}"; do _UA_MEMO[${units[$i]}]="${states[$i]}"; done
+}
+_ua_more() {  # служба... → в _UA_MEMO одним systemctl (службы профилей обфускатора)
+  local i states=() units=("$@")
+  [[ -n "${API_RO:-}" ]] && (( ${#units[@]} )) || return 0
+  mapfile -t states < <(systemctl is-active "${units[@]}" 2>/dev/null)
+  (( ${#states[@]} == ${#units[@]} )) || return 0
+  for i in "${!units[@]}"; do _UA_MEMO[${units[$i]}]="${states[$i]}"; done
+}
 unit_enabled() { systemctl is-enabled --quiet "$1" 2>/dev/null; }
 
 # write_unit ИМЯ < содержимое — пишет /etc/systemd/system/ИМЯ и перечитывает.
 write_unit() {
   write_file "/etc/systemd/system/$1" 644 && systemctl daemon-reload
 }
+unit_file_exists() { [[ -f "/etc/systemd/system/$1" ]]; }
 
 # Таймер в состоянии «active (elapsed)» больше не сработает никогда, хотя
 # is-active отвечает «active». Так глох таймер сроков и лимитов (v1.2.0-1.2.2):
@@ -235,7 +280,15 @@ ufw_port_state() {  # порт/протокол, как пишет ufw status: 5
   if grep -qE "^$1[[:space:]]+ALLOW" <<< "$out"; then echo open; else echo closed; fi
 }
 
-ufw_status_text() { command -v ufw &>/dev/null && LC_ALL=C ufw status 2>/dev/null; return 0; }
+# В читающем вызове API — с диска, пока те же настройки и правила UFW: их ufw
+# status и показывает (включён ли — ENABLED в ufw.conf, правила — user*.rules)
+UFW_FILES="/etc/ufw/ufw.conf /etc/ufw/user.rules /etc/ufw/user6.rules /etc/default/ufw"
+ufw_status_text() {
+  command -v ufw &>/dev/null || return 0
+  fcache ufw "$UFW_FILES" _ufw_status 2>/dev/null
+  return 0
+}
+_ufw_status() { LC_ALL=C ufw status; }
 
 # Открыть порт службы с сообщением; UFW выключен — молча ничего.
 ufw_open() {  # порт/протокол комментарий

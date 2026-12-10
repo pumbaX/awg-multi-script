@@ -116,6 +116,7 @@ async def main() -> None:
         await restore(bot)
         tasks.append(asyncio.create_task(monitor.loop(bot), name="monitor"))
         tasks.append(asyncio.create_task(alerts.loop(bot), name="alerts"))
+        tasks.append(asyncio.create_task(alerts.newyear_loop(bot), name="newyear"))
         try:
             await webapp.SERVER.start(bot)
         except Exception:                                   # noqa: BLE001

@@ -15,6 +15,7 @@ import base64
 import json
 import os
 import re
+import time
 from typing import Any, Callable
 
 from aiogram.types import BufferedInputFile, FSInputFile
@@ -100,6 +101,17 @@ async def _body(request: web.Request) -> dict:
     return body
 
 
+async def remember_tz(request: web.Request, uid: int) -> None:
+    """/api/me несёт часовой пояс браузера ({"tz": "Europe/Moscow"}) — для
+    поздравления с Новым годом в 00:01 по времени человека. Тело не обязательно."""
+    try:
+        body = await request.json()
+    except ValueError:
+        return
+    if isinstance(body, dict):
+        alerts.remember_tz(uid, body.get("tz"))
+
+
 def _name(body: dict, key: str = "name") -> str:
     name = str(body.get(key) or "")
     if not NAME_RE.match(name):
@@ -128,8 +140,58 @@ def _result(r: api.Result) -> web.Response:
                               "error": "" if r.ok else r.message})
 
 
+# ── Замер скорости ────────────────────────────────────────
+# Набор вызовов, как при открытии обзора: «всё вместе» — сколько ждёт человек
+PERF_SET = (("status",), ("clients", "list"), ("server", "info"), ("tunnels", "status"), ("log", "expire", "80"),
+            ("traffic", "daily", "all", "14"), ("wgobf", "clients"), ("traffic", "now"))
+_perf_lock = asyncio.Lock()
+
+
+def _sysinfo() -> dict:
+    """Ядра, нагрузка и память сервера — от них зависит, как быстро awg2 отвечает."""
+    try:
+        load = [round(x, 2) for x in os.getloadavg()]
+    except OSError:
+        load = []
+    mem: dict[str, int] = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, _, v = line.partition(":")
+                if k in ("MemTotal", "MemAvailable"):
+                    mem[k] = int(v.split()[0]) // 1024
+    except (OSError, ValueError):
+        pass
+    return {"cpus": os.cpu_count() or 0, "load": load, "mem_total": mem.get("MemTotal", 0),
+            "mem_free": mem.get("MemAvailable", 0), "up": int(time.time() - api.STARTED)}
+
+
+@web.middleware
+async def _timing_mw(request: web.Request, handler: Any) -> web.StreamResponse:
+    """Server-Timing у ответов API: сколько думал каждый вызов awg2 этого
+    запроса (и был ли он из кэша) и весь ответ бота. Панель показывает это в
+    «Скорости панели» — видно, где ждёт человек: в awg2, в боте или в сети."""
+    if "/api/" not in request.path:
+        return await handler(request)
+    took: list = []
+    token = api.REQ_TIMINGS.set(took)
+    t0 = time.monotonic()
+    try:
+        resp = await handler(request)
+    finally:
+        api.REQ_TIMINGS.reset(token)
+    if isinstance(resp, web.Response) and not resp.prepared:
+        # Второе слово команды приходит от панели как есть: в заголовок — только безопасные символы
+        parts = [f'a{i};dur={ms:.0f};desc="{re.sub(r"[^A-Za-z0-9 _.-]", "", key)[:40]}{" " + how if how else ""}"'
+                 for i, (key, ms, how) in enumerate(took[:12])]
+        parts.append(f"bot;dur={(time.monotonic() - t0) * 1000:.0f}")
+        resp.headers["Server-Timing"] = ", ".join(parts)
+    return resp
+
+
 def setup(app: web.Application, user_of: UserOf) -> None:
     """Маршруты панели. user_of(request) — пользователь или 401/403."""
+    app.middlewares.append(_timing_mw)
 
     def route(path: str):  # type: ignore[no-untyped-def]
         def deco(fn: Callable[[web.Request, dict, dict], Any]):  # type: ignore[no-untyped-def]
@@ -167,12 +229,59 @@ def setup(app: web.Application, user_of: UserOf) -> None:
                else None)
         return _result(await api.call(*args, stdin=stdin if isinstance(stdin, str) else None, timeout=timeout, env=env))
 
+    @route("/api/perf")
+    async def _perf(request: web.Request, user: dict, body: dict) -> web.Response:
+        return web.json_response({"ok": True, "sys": _sysinfo(), "stats": api.perf_stats(), "recent": api.perf_recent()})
+
+    @route("/api/perf/run")
+    async def _perf_run(request: web.Request, user: dict, body: dict) -> web.Response:
+        """Замер: один вызов awg2 (version) — во что обходится сам запуск, потом
+        набор обзора разом и мимо кэша — сколько ждёт человек при открытии."""
+        if _perf_lock.locked():
+            return web.json_response({"error": "Замер уже идёт"}, status=409)
+        if body.get("mode") == "each":
+            # По одному: каждая команда — своим запуском, мимо пакета и кэша, —
+            # сколько стоит сама; самая долгая — под трассировкой: где в ней время
+            async with _perf_lock:
+                rows = []
+                for args in PERF_SET:
+                    s = time.monotonic()
+                    r = await api.direct(*args)
+                    rows.append({"cmd": api.perf_key(args), "ms": round((time.monotonic() - s) * 1000), "ok": r.ok, "args": args})
+                slow = max(rows, key=lambda x: x["ms"])
+                p = await api.direct("profile", *slow["args"], timeout=120)
+            for x in rows:
+                x.pop("args")
+            prof = dict(p.data, cmd=slow["cmd"]) if p.ok and isinstance(p.data, dict) else None
+            return web.json_response({"ok": True, "mode": "each", "rows": sorted(rows, key=lambda x: -x["ms"]),
+                                      "sum": sum(x["ms"] for x in rows), "prof": prof, "sys": _sysinfo()})
+        async with _perf_lock:
+            t0 = time.monotonic()
+            await api.call("version", fresh=True)
+            one = (time.monotonic() - t0) * 1000
+
+            async def timed(args: tuple) -> dict:
+                s = time.monotonic()
+                r = await api.call(*args, fresh=True)
+                return {"cmd": api.perf_key(args), "ms": round((time.monotonic() - s) * 1000), "ok": r.ok}
+            t1 = time.monotonic()
+            rows = await asyncio.gather(*(timed(a) for a in PERF_SET))
+            wall = (time.monotonic() - t1) * 1000
+        return web.json_response({"ok": True, "one": round(one), "wall": round(wall), "rows": rows, "sys": _sysinfo()})
+
     @route("/api/job")
     async def _job(request: web.Request, user: dict, body: dict) -> web.Response:
         args = _args(body)
         _check(user, args)
         stdin = body.get("stdin")
         return _result(await api.job_start(*args, stdin=stdin if isinstance(stdin, str) else None))
+
+    @route("/api/job/stop")
+    async def _job_stop(request: web.Request, user: dict, body: dict) -> web.Response:
+        job_id = str(body.get("id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", job_id):
+            raise _bad("id задачи")
+        return _result(await api.job_stop(job_id))
 
     @route("/api/job/status")
     async def _job_status(request: web.Request, user: dict, body: dict) -> web.Response:

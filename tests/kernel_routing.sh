@@ -170,6 +170,13 @@ echo "── напрямую (по умолчанию) ──"
 mkwarp; rt_up warp0 200 "$WARP_PEERS"
 ok "клиент WARP — в warp0" '[[ "$(rg 1.1.1.1 10.23.45.2)" == *"dev warp0"* ]]'
 ok "клиент без туннеля — eth0" '[[ "$(rg 1.1.1.1 10.23.45.3)" == *"dev eth0"* ]]'
+ok "клиент WARP → сосед по VPN — по awg0, мимо туннеля" '[[ "$(rg 10.23.45.3 10.23.45.2)" == *"dev awg0"* ]]'
+ok "сосед → клиент WARP — по awg0" '[[ "$(rg 10.23.45.2 10.23.45.3)" == *"dev awg0"* ]]'
+ok "правило «к клиентам — по main» одно и после повторного подъёма" \
+  'rt_fw_up warp0; [[ "$(ip rule show | grep -c "to 10.23.45.0/24 lookup main suppress_prefixlength 0")" == 1 ]]'
+echo "NET=10.24.0.0/24" > "$WGOBF_STATE"; rt_fw_up warp0; rm -f "$WGOBF_STATE"
+ok "подсети обфускатора без маршрута в main — правило есть, но пропускает дальше (в туннель)" \
+  'grep -q "to 10.24.0.0/24 lookup main" <<< "$(ip rule show)" && [[ "$(rg 10.24.0.5 10.23.45.2)" == *"dev warp0"* ]]'
 ok "rt_table_live видит живой маршрут" 'rt_table_live 200'
 ok "_tunfail_rule_tables читает таблицу из ip rule show" '[[ "$(_tunfail_rule_tables)" == 200 ]]'
 ok "ip rule show: «lookup 200» в конце строки (на этом держатся проверки)" 'grep -qE "lookup 200$" <<< "$(ip rule show)"'

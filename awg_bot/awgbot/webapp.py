@@ -268,6 +268,7 @@ class MiniApp:
 
     async def _me(self, request: web.Request) -> web.Response:
         user = self._user(request)
+        await panel.remember_tz(request, int(user["id"]))
         return web.json_response({"id": user["id"], "name": user.get("first_name") or "",
                                   "owner": access.is_owner(int(user["id"])), "bot": __version__, "started": STARTED})
 

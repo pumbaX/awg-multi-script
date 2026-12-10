@@ -25,7 +25,36 @@
 # через любой профиль, смена профиля старый комплект не ломает.
 
 wgobf_installed() { [[ -f "$WGOBF_STATE" && -f "$WGOBF_WG_CONF" ]]; }
-wgobf_get() { sed -n "s/^$1=//p" "$WGOBF_STATE" 2>/dev/null | head -1; }
+# Читающий вызов API (API_RO): настройки — из памяти, state читается раз на
+# вызов. Статус спрашивал их по сотне раз — и каждый раз это sed и head
+wgobf_get() {
+  if [[ -n "${API_RO:-}" ]]; then
+    [[ "${_WGS_ON:-0}" == 1 ]] || _wgobf_state_load
+    [[ -n "$1" && -n "${_WGS[$1]+x}" ]] && printf '%s\n' "${_WGS[$1]}"
+    return 0
+  fi
+  sed -n "s/^$1=//p" "$WGOBF_STATE" 2>/dev/null | head -1
+}
+_WGS_ON=0
+declare -gA _WGS=()
+_wgobf_state_load() {  # как wgobf_get: у повторного ключа — первое значение
+  local l k
+  _WGS=(); _WGS_ON=1
+  [[ -r "$WGOBF_STATE" ]] || return 0
+  while IFS= read -r l || [[ -n "$l" ]]; do
+    [[ "$l" == *=* ]] || continue
+    k=${l%%=*}
+    [[ -n "$k" && -z "${_WGS[$k]+x}" ]] && _WGS[$k]=${l#*=}
+  done < "$WGOBF_STATE"
+  return 0
+}
+# Для статуса: настройки в память этой оболочки, службы профилей — одним systemctl
+_wgobf_prefetch() {
+  local p units=()
+  _wgobf_state_load
+  while IFS= read -r p; do units+=("$(_wgobf_preset_unit "$p")"); done < <(wgobf_presets)
+  _ua_more "${units[@]}"
+}
 
 wgobf_set() {
   mkdir -p "$WGOBF_DIR" && chmod 700 "$WGOBF_DIR"
@@ -133,6 +162,17 @@ wgobf_owns_port() {
 
 wgobf_clients() { sed -n 's/^# client=//p' "$WGOBF_WG_CONF" 2>/dev/null || true; }
 wgobf_bin_version() { "$WGOBF_BIN" --help 2>&1 | grep -oE 'Obfuscator v[0-9.]+' | head -1 | awk '{print $2}' || true; }
+# Для статуса: в читающем вызове — запомненная до смены бинаря (установка
+# сверяет настоящую)
+_wgobf_bin_version_ro() {
+  local key k v cache="$STATE_DIR/wgobf_ver"
+  [[ -n "${API_RO:-}" ]] || { wgobf_bin_version; return 0; }
+  key=$(stat -c '%Y:%s:%i' "$WGOBF_BIN" 2>/dev/null) || return 0
+  if read -r k v 2>/dev/null < "$cache" && [[ "$k" == "$key" && -n "$v" ]]; then echo "$v"; return 0; fi
+  v=$(wgobf_bin_version)
+  [[ -n "$v" ]] && mkdir -p "$STATE_DIR" && echo "$key $v" > "$cache" 2>/dev/null
+  echo "$v"
+}
 # Форк собран из закреплённого коммита — метка рядом с программой
 wgobf_ph_ready() { [[ -x "$WGOBF_PH_BIN" && "$(cat "$WGOBF_PH_BIN.commit" 2>/dev/null)" == "$WGOBF_PH_COMMIT" ]]; }
 wgobf_running() { unit_active "$WGOBF_UNIT" && ip link show "$WGOBF_IF" &>/dev/null; }
@@ -853,18 +893,52 @@ _wgobf_route_file() {  # warp|xray|exits → список
 }
 
 wgobf_client_ip() {  # ИМЯ → IPv4 без /32 (с IPv6 в строке AllowedIPs — через запятую)
-  local a
-  a=$(_wgobf_peer_allowed "$1")
-  a="${a%%,*}"; a="${a%%[[:space:]]*}"
-  echo "${a%/32}"
+  _wgobf_ips "$(_wgobf_peer_allowed "$1")"; echo "$_WIP4"
 }
 
 wgobf_client_ip6() {  # ИМЯ → IPv6 без /128, если есть
-  local a
-  a=$(_wgobf_peer_allowed "$1")
+  _wgobf_ips "$(_wgobf_peer_allowed "$1")"; [[ -z "$_WIP6" ]] || echo "$_WIP6"
+}
+
+# Строка AllowedIPs → _WIP4 (IPv4 без /32) и _WIP6 (IPv6 без /128 или пусто)
+_wgobf_ips() {
+  local a="$1" b
+  b="${a%%,*}"; b="${b%%[[:space:]]*}"; _WIP4="${b%/32}"; _WIP6=""
   [[ "$a" == *,* ]] || return 0
-  a="${a#*,}"; a="${a//[[:space:]]/}"; a="${a%%,*}"
-  [[ "$a" == *:* ]] && echo "${a%/128}"
+  b="${a#*,}"; b="${b//[[:space:]]/}"; b="${b%%,*}"
+  [[ "$b" == *:* ]] && _WIP6="${b%/128}"
+  return 0
+}
+
+# Для списка клиентов — всё одним проходом, без программ на клиента:
+# _WPP / _WPA — ключ и AllowedIPs по имени (как wgobf_client_pub и
+# _wgobf_peer_allowed: первый блок с «# client=имя»), _WRT — маршрут по
+# адресу (как wgobf_route_of: warp, затем xray, затем exits; первая строка)
+_wgobf_peers_load() {
+  local n p a
+  declare -gA _WPP=() _WPA=()
+  while IFS=$'\x1f' read -r n p a; do   # не табуляция: пустой ключ схлопнул бы поля
+    [[ -n "$n" && -z "${_WPP[$n]+x}" ]] || continue
+    _WPP[$n]=$p; _WPA[$n]=$a
+  done < <(awk '/^# client=/ {n = substr($0, 10); c = (n in seen) ? "" : n; if (c != "") {seen[n] = 1; o[++k] = n}; next}
+      /^\[/ {c = ""; next}
+      c != "" && !(c in gp) && /^PublicKey[ \t]*=/ {s = $0; sub(/^PublicKey[ \t]*=[ \t]*/, "", s); p[c] = s; gp[c] = 1}
+      c != "" && !(c in ga) && /^AllowedIPs[ \t]*=/ {s = $0; sub(/^AllowedIPs[ \t]*=[ \t]*/, "", s); a[c] = s; ga[c] = 1}
+      END {for (i = 1; i <= k; i++) printf "%s\037%s\037%s\n", o[i], p[o[i]], a[o[i]]}' "$WGOBF_WG_CONF" 2>/dev/null)
+  return 0
+}
+_wgobf_routes_load() {
+  local k f line ip
+  declare -gA _WRT=()
+  for k in warp xray exits; do
+    case "$k" in warp) f="$WARP_PEERS.wgobf" ;; xray) f="$XRAY_PEERS.wgobf" ;; *) f="$EXITS_PEERS.wgobf" ;; esac
+    [[ -r "$f" ]] || continue
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      ip=${line%%|*}
+      [[ -n "$ip" && -z "${_WRT[$ip]+x}" ]] || continue
+      if [[ "$line" == *"|"* ]]; then _WRT[$ip]="$k:${line#*|}"; else _WRT[$ip]=$k; fi
+    done < "$f"
+  done
   return 0
 }
 
@@ -1234,6 +1308,26 @@ _wgobf_preset_clients() {  # профиль
   return 0
 }
 
+# Профили всех клиентов одним проходом: _WCP[имя] — как wgobf_client_preset,
+# _WPC[профиль] — сколько клиентов (статус считал по проходу на профиль)
+_wgobf_client_presets() {
+  local name p
+  local -A ok=([main]=1)
+  declare -gA _WCP=() _WPC=()
+  [[ -z "${API_RO:-}" || "${_WGS_ON:-0}" == 1 ]] || _wgobf_state_load
+  while IFS= read -r p; do ok[$p]=1; done < <(wgobf_presets)
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    p=""
+    if [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; then
+      if [[ -n "${API_RO:-}" && "${_WGS_ON:-0}" == 1 ]]; then p=${_WGS[C_$name]:-}; else p=$(wgobf_get "C_$name"); fi
+    fi
+    [[ -n "$p" && -n "${ok[$p]:-}" ]] || p=main
+    _WCP[$name]=$p; _WPC[$p]=$(( ${_WPC[$p]:-0} + 1 ))
+  done < <(wgobf_clients)
+  return 0
+}
+
 # Ключ обфускатора — общий для профиля: после смены его клиенты отключаются,
 # пока не получат новый комплект. Ключи WireGuard не меняются.
 wgobf_rotate_key() {  # [профиль]
@@ -1526,11 +1620,7 @@ wgobf_install() {
   echo -e "  ${D}Клиенты без обфускатора (iOS) могут подключаться обычным WireGuard —${N}"
   echo -e "  ${D}но такой трафик DPI видит как WireGuard.${N}"
   clean=0; ask_yes "  Пускать клиентов без обфускатора? [y/N]: " n && clean=1
-  echo -e "  ${C}1)${N} Cloudflare"
-  echo -e "  ${C}2)${N} Google"
-  echo -e "  ${C}3)${N} Quad9"
-  read_choice c "${C}  DNS клиентов [1-3] (Enter = 1): ${N}" 1 3 1
-  case "$c" in 2) dns="8.8.8.8, 8.8.4.4" ;; 3) dns="9.9.9.9, 149.112.112.112" ;; *) dns="1.1.1.1, 1.0.0.1" ;; esac
+  _pick_client_dns dns
   read_line first "${C}  Имя первого клиента (Enter = client1): ${N}"
   first="${first// /}"
   wgobf_install_opts "endpoint=$ep" ${port:+"port=$port"} "masking=$mask" "clean=$clean" "dns=$dns" "client=${first:-client1}" \
@@ -1699,7 +1789,7 @@ wgobf_status() {  # [состояние порта в UFW и вывод ufw stat
   if ip link show "$WGOBF_IF" &>/dev/null; then s="${G}● поднят${N}"; else s="${R}○ лежит${N}"; fi
   echo -e "  $WGOBF_IF         : $s"
   if unit_active "$WGOBF_UNIT"; then s="${G}● работает${N}"; else s="${R}○ не работает${N}"; fi
-  echo -e "  wg-obfuscator  : $s ${D}($(wgobf_bin_version))${N}"
+  echo -e "  wg-obfuscator  : $s ${D}($(_wgobf_bin_version_ro))${N}"
   echo -e "  Вход           : ${W}$(wgobf_get ENDPOINT):$(wgobf_get PORT)/udp${N}"
   _wgobf_preset main
   echo -e "  Маскировка     : ${W}$PP_MASK${N} ${D}(у клиентов; сервер понимает любую), max-dummy $PP_DUMMY, idle-timeout $PP_IDLE${N}"
@@ -1709,6 +1799,7 @@ wgobf_status() {  # [состояние порта в UFW и вывод ufw stat
   else echo -e "  IPv6 в туннеле : нет"; fi
   echo -e "  Клиентов       : $(wgobf_clients | grep -c . || true)"
   [[ -n "$u" ]] || u=$(ufw_port_state "$(wgobf_get PORT)/udp" "$uout")
+  _wgobf_client_presets
   case "$u" in
     open) echo -e "  UFW            : ${G}● порт открыт${N}" ;;
     closed) echo -e "  UFW            : ${R}▲ порт $(wgobf_get PORT)/udp закрыт${N} ${D}— Сервер → Проверить и починить${N}" ;;
@@ -1719,7 +1810,7 @@ wgobf_status() {  # [состояние порта в UFW и вывод ufw stat
     port="$PP_PORT/udp"
     [[ "$(ufw_port_state "$port" "$uout")" == closed ]] && port+=" ${R}закрыт в UFW${N}"
     echo -e "  Профиль $p: $s ${W}$port${N} $PP_MASK$( (( PP_EOBFB )) && echo ", obfuscate-bytes $PP_EOBFB")" \
-      "${D}— клиентов: $(_wgobf_preset_clients "$p" | grep -c . || true)${N}"
+      "${D}— клиентов: ${_WPC[$p]:-0}${N}"
   done < <(wgobf_presets)
   return 0
 }

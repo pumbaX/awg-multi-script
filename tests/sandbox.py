@@ -174,6 +174,8 @@ USQUE_DIR="{ROOT}/etc/usque"; USQUE_CONF="$USQUE_DIR/config.json"
 ANTISCAN_DIR="$STATE_DIR/antiscan"; ANTISCAN_CONF="$ANTISCAN_DIR/antiscan.conf"; ANTISCAN_ALLOW="$ANTISCAN_DIR/allow"
 ANTISCAN_LOG="{ROOT}/antiscan.log"
 WARP_HEALTH_FAILS="{ROOT}/warp-fails"; WARP_HEALTH_RETRY="{ROOT}/warp-retry"; WARP_HEALTH_LOG="{ROOT}/warp-health.log"
+WARP_SCOUT_COUNTRY="$WARP_DIR/scout-country"; WARP_AUTOPILOT="$WARP_DIR/autopilot"; WARP_AUTOPILOT_LAST="{ROOT}/warp-autopilot"
+WARPSCOUT_DIR="{ROOT}/etc/warpscout"; WARPSCOUT_ACCOUNT="$WARPSCOUT_DIR/warpscout-account.json"; WARPSCOUT_FOUND="$WARPSCOUT_DIR/found.conf"
 VKBLOCK_DIR="$STATE_DIR/vkblock"; VKBLOCK_CONF="$VKBLOCK_DIR/vkblock.conf"; VKBLOCK_LOG="{ROOT}/vkblock.log"
 RUBLOCK_DIR="$STATE_DIR/rublock"; RUBLOCK_CONF="$RUBLOCK_DIR/rublock.conf"; RUBLOCK_LOG="{ROOT}/rublock.log"
 SMTPBLOCK_FLAG="$STATE_DIR/smtpblock"
@@ -187,6 +189,7 @@ AUTOSTART_DROPIN="{ROOT}/etc/systemd/system/awg-quick@awg0.service.d"
 WEB_CONF="${{AWG_WEB_CONF:-{ROOT}/etc/awg-web.conf}}"; WEB_DIR="{ROOT}/etc/awg-web"; WEB_LOG="{ROOT}/awg-web.log"
 WEB_NETS_FILE="${{AWG_WEB_NETS:-$WEB_DIR/access.nets}}"
 write_unit() {{ mkdir -p "{ROOT}/units"; cat > "{ROOT}/units/$1"; }}
+unit_file_exists() {{ [[ -f "{ROOT}/units/$1" ]]; }}
 remove_unit() {{ :; }}
 mkdir -p "$AWG_DIR" "$CLIENT_DIR" "$STATE_DIR" "{ROOT}/scripts"
 '''

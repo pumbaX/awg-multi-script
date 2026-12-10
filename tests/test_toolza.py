@@ -211,6 +211,21 @@ chk("do_install определяет ОС до проверки", out.find("os_d
 # Мастер создания сервера: регион — выбором 1/2, Enter и Ctrl+D — Европа / мир
 picked = [bash('_choose_region; echo "R=$S_REGION"', stdin=s)[1].strip().splitlines()[-1] for s in ("2\n", "\n", "")]
 chk("регион сервера: 2 — Россия, Enter и Ctrl+D — мир", picked == ["R=ru", "R=world", "R=world"], picked)
+# DNS клиентов: без Яндекса; DNS4EU и OpenDNS — номером, Enter — Cloudflare, последний пункт — вручную
+menu = bash("_choose_dns", stdin="\n")[1]
+got = [bash('_choose_dns; echo "D=$S_DNS"', stdin=s)[1].strip().splitlines()[-1]
+       for s in ("\n", "4\n", "5\n", "8\n9.9.9.9, 1.1.1.1\n", "8\n\n")]
+chk("DNS клиентов: без Яндекса; Enter — Cloudflare, 4 — DNS4EU, 5 — OpenDNS, 8 — вручную (пусто — Cloudflare)",
+    "Яндекс" not in menu and "77.88" not in menu and "DNS4EU" in menu and "AdGuard" in menu
+    and got == ["D=1.1.1.1, 1.0.0.1", "D=86.54.11.1, 86.54.11.13", "D=208.67.222.222, 208.67.220.220",
+                "D=9.9.9.9, 1.1.1.1", "D=1.1.1.1, 1.0.0.1"], [menu, got])
+JSDNS = open(os.path.join(HERE, "..", "awg_bot", "awgbot", "webapp", "app.js"), encoding="utf-8").read()
+PYDNS = open(os.path.join(HERE, "..", "awg_bot", "awgbot", "ui.py"), encoding="utf-8").read()
+sh_dns = [x.split("|", 1)[1] for x in bash('printf "%s\\n" "${CLIENT_DNS[@]}"')[1].strip().splitlines()]
+js_dns = re.findall(r'\["[^"]+", "([0-9., ]+)"\]', JSDNS[JSDNS.index("const DNS = "):JSDNS.index("];", JSDNS.index("const DNS = "))])
+py_dns = re.findall(r'\("[^"]+", "([0-9., ]+)"\)', PYDNS[PYDNS.index("CLIENT_DNS = "):PYDNS.index("]", PYDNS.index("CLIENT_DNS = "))])
+chk("DNS клиентов: один и тот же список в awg2, боте и панели", sh_dns == js_dns == py_dns and len(sh_dns) == 7,
+    [sh_dns, js_dns, py_dns])
 rc, out, _ = bash('S_NET=""; _choose_net; echo "N=$S_NET"', stdin="2\n\n")
 chk("подсеть вручную: пустой ввод — случайная, мастер не обрывается",
     rc == 0 and re.search(r"N=10\.\d+\.\d+\.0/24$", out.strip()), out)
@@ -417,7 +432,7 @@ os.chmod(os.path.join(XSBIN, "systemctl"), 0o755)
 with open(ACTIVE) as f:
     act_before = f.read()
 XUP = (f'export PATH="{XSBIN}:$PATH" XRAY_CONF; server_exists() {{ return 0; }}; peers_sync() {{ :; }}; peers_seed() {{ :; }}; ')
-rc, out, err = bash(XRAY_ENV + XUP + 'py xray-tun-probe /dev/null 2>/dev/null; '
+rc, out, err = bash(XRAY_ENV + XUP + f'py xray-tun-probe "{TMP}/tun-probe.json" 2>/dev/null; '
                     'python3 - "$XRAY_CONF" <<"EOF"\nimport json, sys\nc = json.load(open(sys.argv[1]))\n'
                     'for i in c.get("inbounds", []):\n    if i.get("protocol") == "tun": i.get("settings", {}).pop("name", None)\n'
                     'json.dump(c, open(sys.argv[1], "w"))\nEOF\n'
@@ -743,8 +758,8 @@ chk("DNS и UFW: вход к dnscrypt разрешён и с wgobf0, при вы
 run_and_check("Каскад: только адреса сервера, туда и обратно", "CASCADE_SCRIPT",
               must=[r"-t nat -A PREROUTING -p udp --dport 443 -m addrtype --dst-type LOCAL -j DNAT --to-destination 5\.6\.7\.8:443 -m comment --comment awg-cascade:udp-443",
                     r"-I FORWARD 1 -p tcp -s 5\.6\.7\.8 --sport 443 -j ACCEPT -m comment --comment awg-cascade:tcp-8443"])
-run_and_check("tun2socks: вся подсеть в таблицу 100", "T2S_ROUTING_SCRIPT", "start",
-              must=[r"ip rule add from 10\.23\.45\.0/24 lookup 100 priority 100", r"MASQUERADE -m comment --comment awg2-tun-tun0"])
+run_and_check("tun2socks: вся подсеть в таблицу 100, к самим клиентам — по main (соседи видят друг друга)", "T2S_ROUTING_SCRIPT", "start",
+              must=[r"ip rule add from 10\.23\.45\.0/24 lookup 100 priority 100", r"ip rule add to 10\.23\.45\.0/24 lookup main suppress_prefixlength 0 priority 80", r"MASQUERADE -m comment --comment awg2-tun-tun0"])
 os.makedirs(os.path.join(ROOT, "etc/xray"), exist_ok=True)
 with open(os.path.join(ROOT, "etc/xray/state"), "w") as f:
     f.write("active\ntun_mode=tun2socks\n")
@@ -759,6 +774,7 @@ with open(os.path.join(ROOT, "etc/xray/state"), "w") as f:
     f.write("active\ntun_mode=native\n")
 run_and_check("Xray с inbound tun: без NAT — Xray видит адрес клиента (и клиента обфускатора)", "XRAY_ROUTING_SCRIPT", "start",
               must=[r"ip route replace default dev xray0 table 201", r"-D POSTROUTING .* -o xray0 -j MASQUERADE",
+                    r"ip rule add to 10\.23\.45\.0/24 lookup main suppress_prefixlength 0 priority 80", r"ip rule add to 10\.77\.1\.0/24 lookup main suppress_prefixlength 0 priority 80",
                     r"ip rule add from 10\.77\.1\.6 lookup 201 priority 201",
                     r"-t nat -I POSTROUTING 1 -s 10\.77\.1\.0/24 -o xray0 -j RETURN -m comment --comment awg2-tun-xray0"],
               must_not=[r"-A POSTROUTING .* -o xray0 -j MASQUERADE"])
@@ -767,7 +783,8 @@ os.remove(os.path.join(ROOT, "xray.peers.wgobf"))
 with open(os.path.join(ROOT, "etc/amnezia/amneziawg/exits_peers.list.wgobf"), "w") as f:
     f.write("10.77.1.7|nl\n10.77.1.8\n10.77.1.9|gone\n")
 run_and_check("Exit-ноды: ECMP и персональная нода (и у клиентов обфускатора)", "EXITS_SCRIPT", "start",
-              must=[r"nexthop dev awg-exit-de weight 1 nexthop dev awg-exit-nl weight 1",
+              must=[r"ip rule add to 10\.23\.45\.0/24 lookup main suppress_prefixlength 0 priority 80",
+                    r"nexthop dev awg-exit-de weight 1 nexthop dev awg-exit-nl weight 1",
                     r"ip route replace default dev awg-exit-nl table 211",
                     r"ip rule add from 10\.23\.45\.2 lookup 211 priority 202",
                     r"ip rule add from 10\.23\.45\.3 lookup 202 priority 202",
@@ -795,7 +812,7 @@ chk("сторож exit-нод: таймер раз в 30 с, служба зов
 rc, out, _ = bash('echo 10.23.45.2 > "$WARP_PEERS"; printf "10.77.1.5\\n" > "$WARP_PEERS.wgobf"; echo "$WARP_PEERS"')
 run_and_check("WARP (хук usque): клиенты AWG и обфускатора — в таблицу 200, MSS и для wgobf0", "USQUE_UP_HOOK",
               must=[r"ip rule add from 10\.23\.45\.2 lookup 200 priority 200",
-                    r"ip rule add from 10\.77\.1\.5 lookup 200 priority 200",
+                    r"ip rule add from 10\.77\.1\.5 lookup 200 priority 200", r"ip rule add to 10\.23\.45\.0/24 lookup main suppress_prefixlength 0 priority 80",
                     r"-i warp0 -o wgobf0 -p tcp .*TCPMSS"])
 bash('rm -f "$WARP_PEERS" "$WARP_PEERS.wgobf"')
 run_and_check("WG+обфускатор: правила по метке", "WGOBF_FW", "up",
@@ -1072,6 +1089,10 @@ rows = api("tunnels", "clients", "warp").get("data") or []
 chk("выбор клиентов туннеля", [c["name"] for c in rows if c["on"]] == ["alice"], rows)
 r = api("mimicry")
 chk("api mimicry", r.get("ok") and len(r["data"]) == 9 and r["data"][0]["id"] == "quic" and r["data"][0]["domain"], r)
+chain = {p["id"]: p.get("chain") for p in r.get("data") or []}
+chk("api mimicry: сколько пакетов войдёт в цепочку — у QUIC один, у DNS пять",
+    chain.get("quic") == 1 and chain.get("curl_quic") == 1 and chain.get("dns") == 5 and chain.get("ntp") == 5
+    and all(isinstance(v, int) and 1 <= v <= 5 for v in chain.values()), chain)
 r = api("cascade", "add", "udp", "4443", "5.6.7.8", "443", "тест")
 rule = next((x for x in api("cascade", "list").get("data") or [] if x["in"] == 4443), {})
 chk("api cascade add/list", r.get("ok") and rule.get("out") == 443 and rule.get("proto") == "udp"
@@ -1131,6 +1152,36 @@ api("exits", "client", "bob", "shared")
 api("exits", "mode", "all")
 api("exits", "mode", "peers")
 chk("exits mode peers возвращает прежний выбор", peers() == [ips["bob"]], peers())
+# Выход новых клиентов при «выбранных»: по умолчанию напрямую; «exits new shared» — новый
+# клиент сразу на общем выходе, без поиска в списке
+newbie_ip = lambda: next((c["ip"] for c in api("clients", "list").get("data") or [] if c["name"] == "newbie"), None)
+chk("exits status: выход новых — по умолчанию напрямую", (api("exits", "status").get("data") or {}).get("new") == "off")
+r = api("client", "add", "newbie", "mimicry=none")
+chk("«выбранные», выход новых не задан — новый клиент напрямую", r.get("ok") and newbie_ip() not in peers(), [r, peers()])
+api("client", "del", "newbie")
+r = api("exits", "new", "shared")
+st = open(EX_STATE).read()
+chk("exits new shared — в состоянии и статусе, прочие настройки на месте",
+    r.get("ok") and "new=shared" in st and "mode=peers" in st and "balancer=ecmp" in st
+    and (api("exits", "status").get("data") or {}).get("new") == "shared", [r, st])
+r = api("client", "add", "newbie", "mimicry=none")
+rows = {c["name"]: c.get("exit") for c in api("clients", "list").get("data") or []}
+nb = newbie_ip()
+chk("new shared: новый клиент сразу на общем выходе, остальные как были",
+    r.get("ok") and nb in peers() and rows.get("newbie") == "shared" and ips["bob"] in peers()
+    and rows.get("alice") == "off", [r, peers(), rows])
+api("client", "del", "newbie")
+chk("удалённый клиент уходит из списка exit-нод", nb not in peers(), peers())
+api("exits", "mode", "all")
+before = peers()
+api("client", "add", "newbie", "mimicry=none")
+chk("режим «все»: новый клиент список выбранных не трогает", peers() == before and "new=shared" in open(EX_STATE).read(),
+    [before, peers()])
+api("client", "del", "newbie")
+r = api("exits", "new", "x")
+chk("exits new — только off|shared", r.get("ok") is False and "new=shared" in open(EX_STATE).read(), r)
+r = api("exits", "new", "off")
+chk("exits new off", r.get("ok") and "new=off" in open(EX_STATE).read(), r)
 with open(EX_PEERS, "w") as f:
     f.write(saved[0])
 with open(EX_STATE, "w") as f:
@@ -1665,12 +1716,41 @@ open(ACTIVE, "w").close()
 
 # Очередь: пока занят замок, изменяющая команда отказывает, чтение — нет
 lock = os.path.join(ROOT, "var/lib/awg2/api.lock")
-holder = subprocess.Popen(["flock", lock, "sleep", "8"])
+holder = subprocess.Popen(["flock", lock, "sleep", "30"])
 time.sleep(0.5)
 r = api("client", "del", "t-001", env={"API_LOCK_WAIT": "1"})
 chk("занятая очередь — rc 75", r.get("ok") is False and r["rc"] == 75 and "другая операция" in r["error"], r)
+with open(lock + ".info", "w") as f:
+    f.write("warp endpoint CZ\n")
+r = api("client", "del", "t-001", env={"API_LOCK_WAIT": "6"})
+chk("ждёт очередь дольше пары секунд — в журнале, чего ждёт (задача не стоит молча на «запускаю…»)",
+    r.get("rc") == 75 and "Жду, пока закончится другая операция: warp endpoint CZ" in r.get("log", ""), r)
 r = api("clients", "list")
 chk("чтение мимо очереди", r.get("ok") is True, r)
+# Пакет: несколько чтений за один запуск awg2 — тоже мимо очереди; запись в пакете — отказ
+r = api("batch", "status", "--", "clients", "list", "--", "server", "info", env={"API_LOCK_WAIT": "1"})
+d = r.get("data") or []
+chk("api batch: чтения одним запуском (и мимо занятой очереди), ответ каждой — как у отдельного вызова",
+    r.get("ok") and len(d) == 3 and all(x.get("ok") for x in d) and isinstance(d[1].get("data"), list)
+    and d[2]["data"].get("proto") == api("server", "info")["data"].get("proto"), r)
+r = api("batch", "status", "--", "client", "del", "t-001", env={"API_LOCK_WAIT": "1"})
+chk("api batch с записью — не мимо очереди (очередь занята — ждёт её, как запись)", r.get("rc") == 75, r)
+r = api("batch", "--", "--", env={"API_LOCK_WAIT": "1"})
+chk("api batch без команд — подсказка сразу, без очереди", r.get("ok") is False and "batch КОМАНДА" in r["error"], r)
+# Где время у команды: profile — под трассировкой, без аргументов в шагах; только чтение
+r = api("profile", "status", env={"API_LOCK_WAIT": "1"})
+pd = r.get("data") or {}
+fn = {f["fn"] for f in pd.get("funcs", [])}
+chk("api profile status: всё время, функции (с вложенными) и шаги — имя программы без аргументов",
+    r.get("ok") and pd.get("total", 0) > 0 and "_api_status" in fn and pd.get("steps")
+    and all(" " not in s["cmd"] and "/" not in s["cmd"] for s in pd["steps"]), r)
+r = api("profile", "client", "del", "t-001", env={"API_LOCK_WAIT": "1"})
+r2 = api("profile", "batch", "status", env={"API_LOCK_WAIT": "1"})
+chk("api profile: запись и пакет — отказ", r.get("rc") in (2, 75) and r2.get("ok") is False, [r, r2])
+r = api("batch", "status", "--", "client", "conf", "nobody", env={"API_LOCK_WAIT": "1"})
+d = r.get("data") or []
+chk("api batch: ошибка одной команды — в её ответе, остальные целы",
+    r.get("ok") is True and len(d) == 2 and d[0].get("ok") and d[1].get("ok") is False and "nobody" in d[1].get("error", ""), r)
 r = api("traffic", "now", env={"API_LOCK_WAIT": "1"})
 chk("живая скорость (traffic now) — мимо очереди", r.get("ok") is True, r)
 # Чтение — только точные команды по словам: хвост «info» или слово с пробелом
@@ -1685,6 +1765,10 @@ rr = {" ".join(a): api(*a, env={"API_LOCK_WAIT": "1"}).get("rc") for a in (
 chk("чтения бота и панели — по-прежнему мимо очереди", all(v != 75 for v in rr.values()), rr)
 holder.kill()
 holder.wait()
+r = api("batch", "status", "--", "client", "del", "t-001")
+names = [c["name"] for c in api("clients", "list").get("data") or []]
+chk("api batch: с записью — отказ целиком, ничего не выполнено", r.get("ok") is False and r["rc"] == 2
+    and "только читающие" in r["error"] and "t-001" in names, [r, names])
 
 # Фоновая задача: старт, опрос журнала по смещению, итог
 r = api("job", "start", "diag", "dpi-hint")
@@ -1710,6 +1794,89 @@ for _ in range(60):
         break
     time.sleep(0.5)
 chk("ошибка задачи в итоге", st.get("state") == "done" and st.get("ok") is False and st.get("rc") == 2, st)
+chk("задача диагностики DPI — не прерываемая (cancel=false в ответе старта)", r["data"].get("cancel") is False, r)
+rc, out, _ = bash('for c in "warp obfs EE" "warp endpoint" "diag sniff alice" "update install" "module build" "warp"; do '
+                  '_api_job_cancellable $c && echo "$c=1" || echo "$c=0"; done')
+chk("прерывать можно только поиск и диагностику", out.split("\n")[:6] == [
+    "warp obfs EE=1", "warp endpoint=1", "diag sniff alice=1", "update install=0", "module build=0", "warp=0"], out)
+# Отмена: прерываемая задача — весь её процесс с детьми, итог «Отменено»; установка — нет
+SD = bash('echo "$STATE_DIR"')[1].strip()
+
+
+def fake_job(jid, *cmd):
+    d = os.path.join(SD, "jobs", jid)
+    os.makedirs(d)
+    with open(os.path.join(d, "cmd"), "wb") as f:
+        f.write(b"".join(c.encode() + b"\0" for c in cmd))
+    open(os.path.join(d, "log"), "w").close()
+    p = subprocess.Popen(["bash", "-c", f'sleep 61 & echo $! > "{d}/child"; exec -a "awg2 api job run {jid}" sleep 60'],
+                         start_new_session=True)
+    with open(os.path.join(d, "pid"), "w") as f:
+        f.write(str(p.pid))
+    for _ in range(50):
+        if os.path.exists(os.path.join(d, "child")) and "job run" in open(f"/proc/{p.pid}/cmdline").read():
+            break
+        time.sleep(0.1)
+    return p, d
+
+
+p, d = fake_job("20261204-120000-0a0a", "warp", "obfs", "EE")
+child = int(open(os.path.join(d, "child")).read())
+r = api("job", "stop", "20261204-120000-0a0a")
+gone = p.wait(timeout=10) is not None
+
+
+def dead(pid):
+    # Убитый внук без родителя в контейнере остаётся зомби, пока его не приберут
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] in ("Z", "X")
+    except OSError:
+        return True
+
+
+for _ in range(20):
+    if dead(child):
+        break
+    time.sleep(0.1)
+st = api("job", "status", "20261204-120000-0a0a").get("data") or {}
+chk("job stop: поиск WARP прерван вместе с детьми, итог — «Отменено», в журнале — тоже",
+    r.get("ok") and gone and dead(child) and st.get("state") == "done" and st.get("ok") is False
+    and st.get("error") == "Отменено" and "Отменено" in st.get("log", ""), [r, st])
+p, d = fake_job("20261204-120001-0b0b", "update", "install")
+r = api("job", "stop", "20261204-120001-0b0b")
+alive = p.poll() is None
+os.killpg(p.pid, 9)
+p.wait()
+chk("job stop: обновление не прерывается — отказ, процесс жив", r.get("ok") is False and "не прервать" in r.get("error", "")
+    and alive, r)
+r = api("job", "stop", "20261204-120000-0a0a")
+chk("job stop закончившейся — не ошибка, итог прежний", r.get("ok") and "уже закончилась" in r.get("log", ""), r)
+# Опрос задачи — без обслуживания: сразу после обновления awg2 (другая отметка версии)
+# он не перегенерирует служебные скрипты, а обычный вызов — перегенерирует
+MARK = os.path.join(SD, "version")
+was_mark = open(MARK).read() if os.path.exists(MARK) else ""
+with open(MARK, "w") as f:
+    f.write("v0.0.1 old\n")
+r = api("job", "status", "20261204-120000-0a0a")
+after_poll = open(MARK).read()
+api("version")
+after_call = open(MARK).read()
+chk("опрос задачи (job status) — без перегенерации скриптов; обычный вызов API — с ней",
+    r.get("ok") and after_poll == "v0.0.1 old\n" and after_call != "v0.0.1 old\n", [after_poll, after_call])
+# Перегенерация — одна за раз: занято другим вызовом — этот не ждёт и не трогает
+with open(MARK, "w") as f:
+    f.write("v0.0.1 old\n")
+hl = subprocess.Popen(["flock", os.path.join(SD, "helpers.lock"), "sleep", "5"])
+time.sleep(0.4)
+t0 = time.time()
+rc, out, _ = bash('helpers_refresh; echo "rc=$?"; cat "$STATE_DIR/version"')
+busy_s = time.time() - t0
+hl.kill()
+hl.wait()
+chk("служебные скрипты: перегенерацию держит другой вызов — не ждёт и не трогает отметку",
+    "rc=0" in out and "v0.0.1 old" in out and busy_s < 4, [out, busy_s])
+with open(MARK, "w") as f:
+    f.write(was_mark or after_call)
 
 print("Бэкап")
 r = api("backup", "create")
@@ -2320,6 +2487,303 @@ chk("кэш свежий — второй раз канал не спрашив�
 for name in ("update_check", "update_check.beta"):
     os.remove(os.path.join(ROOT, "var/lib/awg2", name))
 
+# Одна кнопка «Обновить»: бот и панель — из канала по версии (не из архива на диске);
+# при одной веб-панели — установщик с --web-only; ни того ни другого — ничего
+UCB = os.path.join(TMP, "ucbin")
+os.makedirs(UCB, exist_ok=True)
+with open(os.path.join(UCB, "curl"), "w") as f:
+    f.write("""#!/usr/bin/env bash
+url="" out=""
+while (( $# )); do case "$1" in -o) out="$2"; shift ;; http*) url="$1" ;; esac; shift; done
+echo "curl $url" >> "$CALLS"
+case "$url" in
+  *awgbot/__init__.py*) printf '__version__ = "%s"\\n' "${CH_BOT:-3.9.0}" ;;
+  *awg2.sh*) printf '#!/bin/bash\\nVERSION="v9.1.0"\\n' ;;
+  *awg-bot-install.sh*) printf '#!/bin/bash\\n# --web-only\\necho "installer $*" >> "$CALLS"\\necho "Бот перезапущен на новом коде"\\n' > "$out" ;;
+  *) exit 22 ;;
+esac
+""")
+os.chmod(os.path.join(UCB, "curl"), 0o755)
+UC = f'export PATH="{UCB}:$PATH"; update_channel_init; bot_version() {{ echo 3.4.65; }}; '
+BOT_ON, WEB_ON = "bot_installed() { return 0; }; ", "bot_installed() { return 1; }; web_installed() { return 0; }; "
+inst = lambda: [ln for ln in calls().splitlines() if ln.startswith("installer")]
+reset_calls()
+rc, out, _ = bash(UC + BOT_ON + 'CH_BOT=3.4.65 update_code; echo "rc=$?"')
+chk("бот: в канале та же версия — не трогает", "rc=0" in out and "уже последние (3.4.65)" in out and not inst(), [out, calls()])
+reset_calls()
+rc, out, _ = bash(UC + BOT_ON + 'CH_BOT=3.4.66 update_code; echo "rc=$?"')
+chk("бот: в канале новее — установщик из канала, бот перезапущен; без --web-only",
+    "rc=0" in out and "Бот и панель: 3.4.65 → 3.4.66" in out and "Бот перезапущен" in out
+    and inst() == ["installer "] and "raw.githubusercontent.com" in calls(), [out, calls()])
+reset_calls()
+rc, out, _ = bash(UC + BOT_ON + 'CH_BOT=3.4.60 update_code; echo "rc=$?"')
+chk("бот: в канале старее установленного — не откатывает", "rc=0" in out and "новее канала" in out and not inst(), out)
+reset_calls()
+rc, out, _ = bash(UC + BOT_ON + 'CH_BOT=3.4.65 update_code force; echo "rc=$?"')
+chk("бот: «Переустановить» (force) — ставит и ту же версию", "rc=0" in out and inst() == ["installer "], [out, calls()])
+reset_calls()
+rc, out, _ = bash(UC + WEB_ON + 'CH_BOT=3.4.66 update_code; echo "rc=$?"')
+chk("только веб-панель: установщик с --web-only", "rc=0" in out and inst() == ["installer --web-only"], [out, calls()])
+reset_calls()
+rc, out, _ = bash(UC + 'bot_installed() { return 1; }; web_installed() { return 1; }; update_code; echo "rc=$?"; '
+                  'update_bot_available || echo NONE')
+chk("ни бота, ни панели — ничего не качает", "rc=0" in out and "NONE" in out and "curl" not in calls(), [out, calls()])
+rc, out, _ = bash(UC + BOT_ON + 'echo "3.4.66 $(date +%s)" > "$UPDATE_CACHE.bot"; update_bot_available; echo "|"; '
+                  'echo "3.4.65 $(date +%s)" > "$UPDATE_CACHE.bot"; update_bot_available || echo SAME; rm -f "$UPDATE_CACHE.bot"')
+chk("update_bot_available: по кэшу, без сети — новее установленного или ничего", out.split() == ["3.4.66", "|", "SAME"], out)
+reset_calls()
+rc, out, _ = bash(UC + BOT_ON + 'CH_BOT=3.4.70 update_peek >/dev/null; cat "$UPDATE_CACHE.bot" 2>/dev/null; rm -f "$UPDATE_CACHE.bot"')
+chk("проверка канала (update_peek) заодно узнаёт версию бота", out.startswith("3.4.70 "), [out, calls()])
+
+rc, out, _ = bash('update_channel_init; curl() { echo "curl $*" >> "$CALLS"; : > "${@: -1}"; }; '
+                  ': > "$CALLS"; _update_download "$STATE_DIR/dl.sh"; echo "rc=$?"; cat "$CALLS"')
+chk("скачивание обновления вне терминала (задача бота и панели) — без шкалы curl «####»",
+    "rc=0" in out and "curl -fL" in out and "--progress-bar" not in out and " -sS " in out, out)
+
+# Службы в читающем вызове — одним systemctl на все, дальше из памяти (и в подпроцессах)
+UA = ('systemctl() { echo "systemctl $*" >> "$CALLS"; if [[ $1 == is-active && $2 != --quiet ]]; then shift; '
+      'for u; do [[ $u == awg-bot.service ]] && echo active || echo inactive; done; fi; '
+      '[[ $1 == is-active && $3 == awg-bot.service ]]; }; : > "$CALLS"; ')
+rc, out, _ = bash(UA + 'API_RO=1 _ua_prefetch; API_RO=1; unit_active awg-bot.service && echo BOT; '
+                  'x=$(unit_active awg-xray.service || echo NOXRAY); echo "$x"; grep -c systemctl "$CALLS"')
+chk("службы в читающем вызове: один systemctl на все, ответы — из памяти, в том числе в $(…)",
+    out.split() == ["BOT", "NOXRAY", "1"], out)
+rc, out, _ = bash(UA + 'unit_active awg-bot.service && echo BOT; unit_active awg-bot.service && echo BOT; grep -c systemctl "$CALLS"')
+chk("вне читающего вызова — systemctl каждый раз (после изменений состояние свежее)", out.split() == ["BOT", "BOT", "2"], out)
+
+# Читающий вызов: метки awg0.conf — раз на вызов, как у awk (первое значение, до первой секции)
+rc, out, _ = bash('a=$(conf_marker AWG_MIMICRY); p=$(conf_marker AWG_PROFILE); API_RO=1; _conf_markers_load; '
+                  'b=$(conf_marker AWG_MIMICRY); q=$(conf_marker AWG_PROFILE); c=$(conf_marker NOPE); echo "$a|$b|$p|$q|[$c]"')
+o = out.strip().split("|")
+chk("метки awg0.conf из памяти читающего вызова — те же, что awk; нет метки — пусто",
+    len(o) == 5 and o[0] == o[1] and o[0] and o[2] == o[3] and o[4] == "[]", out)
+# Ядро и модуль — раз на вызов: дальше из памяти (и в подпроцессах)
+rc, out, _ = bash('mod_loaded() { echo L >> "$CALLS"; return 1; }; mod_built_for() { return 1; }; : > "$CALLS"; '
+                  'API_RO=1; _kfacts_load; n1=$(grep -c L "$CALLS"); a=$(reboot_reason); b=$(reboot_reason); '
+                  'n2=$(grep -c L "$CALLS"); echo "$n1 $n2"; echo "$a"')
+o = out.splitlines()
+chk("ядро и модуль в читающем вызове — один раз, дальше из памяти", len(o) >= 2 and o[0].split()[0] == o[0].split()[1]
+    and int(o[0].split()[0]) >= 1 and "модуль" in o[1], out)
+# Сравнение версий без awk — те же числа, что давал awk -F'[.-]' '%d%03d%03d'
+VN = {"v1.2.79": "1002079", "1.2.0c": "1002000", "v2.10.3-beta": "2010003", "v1": "1000000", "v1.2": "1002000", "v10.0.123": "10000123"}
+rc, out, _ = bash("; ".join(f'echo "{v}=$(ver_num {v})"' for v in VN))
+got = dict(x.split("=", 1) for x in out.split())
+chk("ver_num без awk — те же числа", got == VN, got)
+# Пустой список тегов модуля — ошибка (данные — с заголовком, а не «[]»)
+rc, out, _ = bash('API_DATA=$(mktemp); upstream_tags() { :; }; api_dispatch module tags; echo "rc=$?"; '
+                  'upstream_tags() { echo v1.0; }; api_dispatch module tags; echo "rc=$?"')
+chk("module tags: пусто — ошибка, есть теги — успех", "Список тегов не получен" in out and "rc=1" in out
+    and out.strip().endswith("rc=0"), out)
+
+# WARP: ответ cdn-cgi/trace в читающем вызове — из памяти 2 минуты (тот же узел), без ответа — 30 с
+WT = (f'WARP_CONF="{TMP}/wt.conf"; printf "[Peer]\\nEndpoint = 1.2.3.4:2408\\n" > "$WARP_CONF"; warp_backend() {{ echo wg; }}; '
+      'rm -f "$STATE_DIR/warp-trace"; : > "$CALLS"; curl() { echo C >> "$CALLS"; printf "colo=FRA\\nwarp=on\\n"; }; ')
+rc, out, _ = bash(WT + 'API_RO=1; a=$(warp_trace); b=$(warp_trace); n1=$(grep -c C "$CALLS"); '
+                  'sed -i "s/1.2.3.4/5.6.7.8/" "$WARP_CONF"; c=$(warp_trace); n2=$(grep -c C "$CALLS"); '
+                  'sed -i "1s/.*/$(( $(date +%s) - 200 ))/" "$STATE_DIR/warp-trace"; d=$(warp_trace); n3=$(grep -c C "$CALLS"); '
+                  'echo "$n1 $n2 $n3"; echo "$b" | grep -c colo=FRA')
+chk("WARP trace в читающем вызове: повтор — из памяти, другой узел или 2 минуты прошли — заново",
+    out.split()[:4] == ["1", "2", "3", "1"], out)
+rc, out, _ = bash(WT + 'warp_trace >/dev/null; warp_trace >/dev/null; grep -c C "$CALLS"')
+chk("WARP trace вне читающего вызова (меню) — каждый раз заново", out.strip() == "2", out)
+rc, out, _ = bash(WT + 'curl() { echo C >> "$CALLS"; }; API_RO=1; warp_trace >/dev/null; warp_trace >/dev/null; '
+                  'sed -i "1s/.*/$(( $(date +%s) - 40 ))/" "$STATE_DIR/warp-trace"; warp_trace >/dev/null; grep -c C "$CALLS"')
+chk("WARP trace без ответа — помнится только 30 с", out.strip() == "2", out)
+
+# Списки и таблицы в ответе — без отдельного Python (_kvl, _kvr): тот же JSON, что py json-list / json-rows
+rc, out, _ = bash('{ printf "a\\n\\nb c\\r\\n" | _kvl l; printf "x\\t1\\t0\\n\\nz\\t\\t1\\n" | _kvr r name n:n ok:b; '
+                  '_kvl e < /dev/null; _kvr t name < /dev/null; printf "a\\x1fb\\n" | _kvl s; } | py json-kv; '
+                  'printf "x\\t1\\t0\\n\\nz\\t\\t1\\n" | py json-rows name n:n ok:b; printf "a\\n\\nb c\\r\\n" | py json-list')
+lines = out.strip().splitlines()
+try:
+    got, rows, lst = (json.loads(x) for x in lines[:3])
+except ValueError:
+    got, rows, lst = {}, None, None
+chk("_kvl и _kvr: списки и таблицы — те же, что py json-list и json-rows; пустые — []",
+    got.get("l") == lst == ["a", "b c"] and got.get("r") == rows == [{"name": "x", "n": 1, "ok": False}, {"name": "z", "n": None, "ok": True}]
+    and got.get("e") == [] and got.get("t") == [] and got.get("s") == ["ab"], out)
+
+# Статус Xray: конфиг — одним запуском Python (xray-facts) на ответ и текстовый журнал
+XF = os.path.join(TMP, "xf.json")
+with open(XF, "w") as f:
+    json.dump({"inbounds": [{"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": 10808}],
+               "outbounds": [
+                   {"tag": "vl1", "protocol": "vless", "settings": {"vnext": [{"address": "a.example.com", "port": 443}]},
+                    "streamSettings": {"security": "reality", "network": "tcp"}},
+                   {"tag": "sub_2", "protocol": "trojan", "settings": {"servers": [{"address": "b.example.net", "port": 8443}]},
+                    "streamSettings": {"security": "tls", "network": "ws"}},
+                   {"tag": "direct", "protocol": "freedom"}],
+               "routing": {"balancers": [{"tag": "bal", "selector": ["vl1", "sub_2"], "strategy": {"type": "leastPing"}}],
+                           "rules": [{"inboundTag": ["socks-in"], "balancerTag": "bal"}]},
+               "observatory": {"subjectSelector": ["vl1"], "probeUrl": "https://www.google.com/generate_204",
+                               "probeInterval": "30s", "enableConcurrency": True}}, f)
+with open(os.path.join(TMP, "xf.list"), "w") as f:
+    f.write("sub_2\tNL 1\n")
+rc, out, _ = bash(f'C="{XF}"; py xray-facts "$C" "{TMP}/xf.list"; echo ---; py xray-balancer-get "$C"; py xray-main-get "$C"; '
+                  'py xray-observatory-get "$C"; py xray-observatory-get "$C" line; py xray-tags "$C"; echo ---; '
+                  f'py xray-outs "$C" "{TMP}/xf.list"; echo ---; py xray-facts /nonexistent; echo "rc=$?"')
+fa, one, outs, tail = (out.split("---\n") + ["", "", "", ""])[:4]
+fk = [l.split("\t", 1) for l in fa.splitlines()]
+one = one.splitlines()
+chk("xray-facts — то же, что балансировщик, выход по умолчанию, observatory, теги и карточки по отдельности",
+    len(one) >= 6 and fk[:4] == [["bal", one[0]], ["main", one[1]], ["obs", one[2]], ["line", one[3]]]
+    and [v for k, v in fk if k == "tag"] == one[4:] == ["vl1", "sub_2"]
+    and [v for k, v in fk if k == "out"] == outs.splitlines() and len(outs.splitlines()) == 2
+    and tail.strip() == "rc=1", out)
+XS = (f'XRAY_CONF="{XF}"; XRAY_SUB_LIST="{TMP}/xf.list"; XRAY_PEERS="{TMP}/xf.peers"; XRAY_STATE="{TMP}/xf.state"; '
+      f'XRAY_BIN="{fake_xray()}"; echo active > "$XRAY_STATE"; printf "10.23.45.2|sub_2\\n10.23.45.3|gone\\n" > "$XRAY_PEERS"; '
+      'ip() { [[ "$*" == "link show xray0" ]] && return 0; command ip "$@"; }; '
+      f'PYC="{TMP}/pyc"; _clients_name_ip() {{ echo N >> "$PYC"; printf "alice|10.23.45.2\\nbob|10.23.45.3\\n"; }}; '
+      'eval "$(declare -f py | sed "1s/^py/_py0/")"; py() { echo "$1" >> "$PYC"; _py0 "$@"; }; xray_tun_supported >/dev/null; : > "$PYC"; ')
+rc, out, _ = bash(XS + 'API_RO=1; API_DATA=$(mktemp); _api_xray status > "$API_DATA.log"; sort "$PYC" | uniq -c | tr -s " " | paste -sd, -; '
+                  'py api-data "$API_DATA"; cat "$API_DATA.log"')
+lines = out.splitlines()
+cnt = dict((p.split()[1], int(p.split()[0])) for p in lines[0].split(",") if p.strip()) if lines else {}
+try:
+    d = json.loads(lines[1])
+except (ValueError, IndexError):
+    d = {}
+log = re.sub(r"\x1b\[[0-9;]*m", "", "\n".join(lines[2:]))
+chk("api xray status: конфиг — один xray-facts, клиенты — один раз, без отдельных Python на пункты и списки",
+    cnt == {"N": 1, "xray-facts": 1}, lines[:1])
+chk("api xray status: клиенты со своим выходом — имя, адрес и выход по полям (не одной строкой)",
+    d.get("clients") == [{"name": "alice", "ip": "10.23.45.2", "out": "sub_2"}, {"name": "bob", "ip": "10.23.45.3", "out": "gone"}], d)
+chk("api xray status: балансировщик, выход по умолчанию, observatory, теги и карточки выходов",
+    d.get("balancer") == "leastPing" and d.get("main") == "balancer" and (d.get("obs") or {}).get("on") is True
+    and d.get("tags") == ["vl1", "sub_2"] and [o.get("tag") for o in d.get("outs") or []] == ["vl1", "sub_2"]
+    and d["outs"][1].get("name") == "NL 1" and d["outs"][0].get("port") == 443 and d.get("version") == "26.3.27", d)
+chk("статус Xray текстом — на тех же данных: выходы, балансировщик, проверка, выход по умолчанию, свои выходы клиентов",
+    "Выходы    : vl1 sub_2" in log and "Балансир  : leastPing" in log and "Проверка  : 30s · www.google.com/generate_204" in log
+    and "По умолч. : балансировщик" in log and "alice → sub_2" in log and "alice → sub_2 (" not in log
+    and "bob → gone (выхода нет — по умолчанию)" in log and "Клиентов  : 2 из 2" in log, log)
+rc, out, _ = bash(XS + 'xray_status >/dev/null; sort "$PYC" | uniq -c | tr -s " " | paste -sd, -')
+chk("статус Xray в меню — конфиг одним xray-facts", "1 xray-facts" in out and "xray-tags" not in out
+    and "balancer-get" not in out and "main-get" not in out, out)
+# Версии Xray и warpscout — из памяти до смены бинаря
+VB = os.path.join(TMP, "vbin")
+with open(VB, "w") as f:
+    f.write('#!/bin/bash\necho V >> "$CALLS"; echo "Xray 9.8.7 (stub) warpscout v9.8.7"\n')
+os.chmod(VB, 0o755)
+rc, out, _ = bash(f'XRAY_BIN="{VB}"; WARPSCOUT_BIN="{VB}"; rm -f "$STATE_DIR/xray_ver" "$STATE_DIR/warpscout_ver"; : > "$CALLS"; '
+                  'a=$(xray_version); b=$(xray_version); s=$(_warpscout_version); t=$(_warpscout_version); n1=$(grep -c V "$CALLS"); '
+                  f'cp "{VB}" "{VB}.new"; mv -f "{VB}.new" "{VB}"; c=$(xray_version); n2=$(grep -c V "$CALLS"); '
+                  'echo "$a $b $s $t $c $n1 $n2"')
+chk("версии Xray и warpscout — из памяти; новый бинарь — спросить заново",
+    out.split() == ["9.8.7", "9.8.7", "9.8.7", "9.8.7", "9.8.7", "2", "3"], out)
+PC = f'PYC="{TMP}/pyc"; : > "$PYC"; eval "$(declare -f py | sed "1s/^py/_py0/")"; py() {{ echo "$1" >> "$PYC"; _py0 "$@"; }}; '
+rc, out, _ = bash(PC + '_py_mod && rm -f "$_PY_MOD"/cc-*.cache; '
+                  'cc_label DE >/dev/null; a=$(cc_label DE); b=$(cc_label DE); c=$(cc_label ZZ); n1=$(grep -c colo-find "$PYC"); '
+                  '_CC_LABEL=(); d=$(cc_label DE); echo "$a|$b|$c|$n1|$d|$(grep -c colo-find "$PYC")"')
+chk("подпись страны — из памяти, в другом запуске — с диска: Python один раз на код",
+    out.strip() == "Германия (DE)|Германия (DE)|ZZ|2|Германия (DE)|2", out)
+# Вывод Python — с диска, пока файлы те же (pyc); по файлам — только в читающем вызове API
+PCF = os.path.join(TMP, "pc.conf")
+with open(PCF, "w") as f:
+    f.write("[Interface]\nPrivateKey = X\n\n[Peer]\n# alice\nPublicKey = A=\nAllowedIPs = 10.9.0.2/32\n")
+rc, out, _ = bash(PC + f'F="{PCF}"; _py_mod && rm -f "$_PY_MOD"/pct*.cache; '
+                  'a=$(pyc pct "$F" peers "$F"); a2=$(pyc pct "$F" peers "$F"); n0=$(grep -c peers "$PYC"); '
+                  'API_RO=1; b=$(pyc pct "$F" peers "$F"); b2=$(pyc pct "$F" peers "$F"); n1=$(grep -c peers "$PYC"); '
+                  'printf "\n[Peer]\n# zed\nPublicKey = Z=\nAllowedIPs = 10.9.0.9/32\n" >> "$F"; '
+                  'c=$(pyc pct "$F" peers "$F"); c2=$(pyc pct "$F" peers "$F"); n2=$(grep -c peers "$PYC"); '
+                  'pyc pctx "$F" xray-facts /nonexistent; r1=$?; pyc pctx "$F" xray-facts /nonexistent; r2=$?; n3=$(grep -c xray-facts "$PYC"); '
+                  'e=$(pyc pcte "$F" colo-find QQ); e2=$(pyc pcte "$F" colo-find QQ); n4=$(grep -c colo-find "$PYC"); '
+                  'echo "$n0 $n1 $n2 $r1 $r2 $n3 $n4 $(stat -c %a "$_PY_MOD")"; '
+                  '[[ "$a" == "$a2" && "$a" == "$b" && "$b" == "$b2" ]] && echo same; [[ "$c" == "$c2" && "$c" != "$b" ]] && echo changed; '
+                  '[[ -z "$e$e2" ]] && echo empty; printf "%s\n" "$c" | cut -f1 | paste -sd, -')
+o = out.split("\n")
+chk("pyc: без API_RO — Python каждый раз; в читающем вызове — раз, пока файл тот же; файл поменялся — заново; "
+    "сбой не запоминается; пустой ответ — тоже ответ; кэш — в закрытой папке помощника",
+    o[0].split() == ["2", "3", "4", "1", "1", "2", "1", "700"] and o[1:5] == ["same", "changed", "empty", "alice,zed"], out)
+WS = (f'WARP_CONF="{TMP}/ws.conf"; printf "[Interface]\\nJc = 3\\n" > "$WARP_CONF"; WARP_AUTOPILOT="{TMP}/ws.ap"; touch "$WARP_AUTOPILOT"; '
+      f'WARP_SCOUT_COUNTRY="{TMP}/ws.cc"; warp_backend() {{ echo wg; }}; warp_is_up() {{ return 1; }}; ')
+rc, out, _ = bash(WS + 'echo DE > "$WARP_SCOUT_COUNTRY"; warp_status | grep Автопилот; rm -f "$WARP_SCOUT_COUNTRY"; warp_status | grep Автопилот')
+chk("статус WARP: автопилот — страна без лишнего кода в конце или «любая страна»",
+    re.sub(r"\x1b\[[0-9;]*m", "", out).split("\n")[:2] == ["  Автопилот : ● вкл страна Германия (DE)", "  Автопилот : ● вкл любая страна"], out)
+# Пакет «Туннелей» вместе с WARP: службы и клиенты — раз на всех, ответ — одним Python
+rc, out, _ = bash(XS + WS + 'echo DE > "$WARP_SCOUT_COUNTRY"; API_RO=1; API_DATA=$(mktemp); _api_batch xray status -- warp status -- exits status > /dev/null; '
+                  'n=$(grep -c "^N$" "$PYC"); : > "$PYC"; API_DATA=$(mktemp); _api_batch xray status -- warp status -- exits status > /dev/null; '
+                  'echo "N=$n $(sort "$PYC" | uniq -c | tr -s " " | paste -sd, -)"; head -c 21 "$API_DATA"; echo; py api-data "$API_DATA"')
+lines = out.splitlines()
+try:
+    bl = json.loads(lines[2])
+except (ValueError, IndexError):
+    bl = None
+chk("пакет xray, warp и exits status: клиенты — раз на всех, повторно — ни одного Python; список ответов — тем же Python, что и ответ",
+    lines[:2] == ["N=1 ", "#awg2-defer\tbatch-env"], lines[:2])
+chk("пакет: ответы по порядку, у каждого свои данные и журнал",
+    isinstance(bl, list) and len(bl) == 3 and all(x.get("ok") for x in bl)
+    and bl[0]["data"].get("tags") == ["vl1", "sub_2"] and bl[1]["data"].get("country_label") == "Германия (DE)"
+    and "Автопилот" in bl[1].get("log", "") and "nodes" in (bl[2].get("data") or {}), out[-1500:])
+
+# Обфускатор в читающем вызове: настройки — из памяти, профили и список клиентов —
+# одним проходом; ответы — те же, что у функций по одному
+WGT = os.path.join(TMP, "wgt")
+os.makedirs(WGT, exist_ok=True)
+with open(os.path.join(WGT, "state"), "w") as f:
+    f.write("PORT=41000\nKEY=k=1\nEMPTY=\nC_wa=fast\nC_wb=bad\nC_wc=two\nC_wd=missing\nC_wa=two\nC_w.e=two\nPORT=1\n"
+            "P_fast=41001|abcdefghijklmnop1234|MEDIA|0|4|300\nP_bad=notaport|x|STUN|0|4|300\n"
+            "P_two=41002|abcdefghijklmnop5678|NONE|64|10|120\n")
+with open(os.path.join(WGT, "wg.conf"), "w") as f:
+    f.write("[Interface]\nPrivateKey = X\n\n[Peer]\n# client=wa\nPublicKey = WAPUB=\nAllowedIPs = 10.66.66.2/32, fd66::2/128\n\n"
+            "[Peer]\n# client=wb\nPublicKey = WBPUB=\nAllowedIPs = 10.66.66.3/32\n\n[Peer]\n# client=wc\nPublicKey = WCPUB=\n\n"
+            "[Peer]\n# client=wd\nAllowedIPs=10.66.66.5/32,fd66::5/128\nPublicKey=WDPUB=\n\n"
+            "[Peer]\n# client=wa\nPublicKey = WA2PUB=\nAllowedIPs = 10.66.66.9/32\n\n"
+            "[Peer]\n# client=w.e\nPublicKey = WEPUB=\nAllowedIPs = 10.66.66.4/32\n\n"
+            "[Peer]\n# client=wf\nAllowedIPs = 10.66.66.6/32\n")
+for n, body in (("w", "10.66.66.3\n10.66.66.2|x\n"), ("x", "10.66.66.2|vl1\n10.66.66.4\n10.66.66.3|zz\n"), ("e", "10.66.66.5|n1\n")):
+    with open(os.path.join(WGT, n + ".wgobf"), "w") as f:
+        f.write(body)
+WGP = (f'WGOBF_STATE="{WGT}/state"; WGOBF_WG_CONF="{WGT}/wg.conf"; WARP_PEERS="{WGT}/w"; XRAY_PEERS="{WGT}/x"; '
+       f'EXITS_PEERS="{WGT}/e"; PYC="{TMP}/pyc"; : > "$PYC"; ')
+ONE = ('one() { local n; for k in PORT KEY EMPTY NOPE C_wa; do printf "%s=[%s] " "$k" "$(wgobf_get "$k")"; done; echo; '
+       'while IFS= read -r n; do printf "%s|%s|%s|%s|%s|%s\\n" "$n" "$(wgobf_client_preset "$n")" "$(wgobf_client_pub "$n")" '
+       '"$(wgobf_client_ip "$n")" "$(wgobf_client_ip6 "$n")" "$(wgobf_route_of "$(wgobf_client_ip "$n")")"; done < <(wgobf_clients); '
+       'for p in main fast two; do printf "%s=%s " "$p" "$(_wgobf_preset_clients "$p" | grep -c .)"; done; echo; }; ')
+FAST = ('fast() { local n; for k in PORT KEY EMPTY NOPE C_wa; do printf "%s=[%s] " "$k" "$(wgobf_get "$k")"; done; echo; '
+        '_wgobf_peers_load; _wgobf_routes_load; _wgobf_client_presets; '
+        'while IFS= read -r n; do _wgobf_ips "${_WPA[$n]:-}"; printf "%s|%s|%s|%s|%s|%s\\n" "$n" "${_WCP[$n]}" "${_WPP[$n]}" '
+        '"$_WIP4" "$_WIP6" "$(if [[ -n "$_WIP4" ]]; then echo "${_WRT[$_WIP4]:-direct}"; else wgobf_route_of ""; fi)"; '
+        'done < <(wgobf_clients); '
+        'for p in main fast two; do printf "%s=%s " "$p" "${_WPC[$p]:-0}"; done; echo; }; ')
+rc, out, _ = bash(WGP + ONE + FAST + 'a=$(one); API_RO=1; sed() { echo SED >> "$PYC"; command sed "$@"; }; '
+                  'b=$(fast); echo "$a"; echo ---; echo "$b"; echo "sed=$(grep -c SED "$PYC")"')
+a, _, rest = out.partition("---\n")
+b, _, tail = rest.rpartition("sed=")
+chk("обфускатор из памяти: настройки, профили клиентов, ключи, адреса и маршруты — как у функций по одному; "
+    "sed — только на списки клиентов и профилей, не на каждый ключ",
+    a.strip() == b.strip() and tail.strip() == "3" and "PORT=[41000] KEY=[k=1] EMPTY=[] NOPE=[] C_wa=[fast]" in a
+    and "wa|fast|WAPUB=|10.66.66.2|fd66::2|warp:x" in a and "w.e|main|WEPUB=|10.66.66.4||xray" in a
+    and "wb|main|WBPUB=|10.66.66.3||warp" in a and "wf|main||10.66.66.6||direct" in a and "wc|two|WCPUB=|||direct" in a and "wd|main|WDPUB=|10.66.66.5|fd66::5|exits:n1" in a
+    and "main=4 fast=2 two=1" in a, out)
+# Службы профилей — одним systemctl к службам awg2; ufw status — с диска, пока правила те же
+rc, out, _ = bash(WGP + 'systemctl() { echo SC >> "$PYC"; [[ "$1" == is-active ]] || return 0; shift; '
+                  'for u; do [[ "$u" == *-p-fast* ]] && echo active || echo inactive; done; }; API_RO=1; '
+                  '_api_ro_prefetch units wgobf; unit_active awg-wgobf-p-fast.service && echo A; '
+                  'unit_active awg-wgobf-p-two.service || echo B; echo "sc=$(grep -c SC "$PYC")"')
+chk("службы профилей обфускатора — тем же разом, что службы awg2: два systemctl на всё",
+    out.split() == ["A", "B", "sc=2"], out)
+UF = os.path.join(TMP, "ufwc")
+os.makedirs(UF, exist_ok=True)
+rc, out, _ = bash(f'PYC="{TMP}/pyc"; : > "$PYC"; UFW_FILES="{UF}/ufw.conf {UF}/user.rules"; '
+                  f'echo ENABLED=yes > "{UF}/ufw.conf"; echo "41000/udp ALLOW Anywhere" > "{UF}/user.rules"; '
+                  f'ufw() {{ echo U >> "$PYC"; echo "Status: active"; cat "{UF}/user.rules"; }}; _py_mod && rm -f "$_PY_MOD"/ufw.cache; '
+                  'a=$(ufw_status_text); b=$(ufw_status_text); n0=$(grep -c U "$PYC"); API_RO=1; c=$(ufw_status_text); '
+                  f'd=$(ufw_status_text); n1=$(grep -c U "$PYC"); echo "41001/udp ALLOW Anywhere" >> "{UF}/user.rules"; '
+                  'e=$(ufw_status_text); n2=$(grep -c U "$PYC"); echo "$n0 $n1 $n2 $(ufw_port_state 41001/udp "$e") $(ufw_port_state 41001/udp "$d")"; '
+                  '[[ "$a" == "$d" ]] && echo same')
+chk("ufw status: в читающем вызове — раз, пока правила те же; правило добавилось — спросить заново",
+    out.split() == ["2", "3", "4", "open", "closed", "same"], out)
+VW = os.path.join(TMP, "wgobf-bin")
+with open(VW, "w") as f:
+    f.write('#!/bin/bash\necho V >> "$CALLS"; echo "WireGuard Obfuscator v1.6 (stub)"\n')
+os.chmod(VW, 0o755)
+rc, out, _ = bash(f'WGOBF_BIN="{VW}"; rm -f "$STATE_DIR/wgobf_ver"; : > "$CALLS"; a=$(_wgobf_bin_version_ro); '
+                  'b=$(_wgobf_bin_version_ro); n0=$(grep -c V "$CALLS"); API_RO=1; c=$(_wgobf_bin_version_ro); d=$(_wgobf_bin_version_ro); '
+                  f'n1=$(grep -c V "$CALLS"); cp "{VW}" "{VW}.n"; mv -f "{VW}.n" "{VW}"; e=$(_wgobf_bin_version_ro); '
+                  'echo "$a $b $c $d $e $n0 $n1 $(grep -c V "$CALLS")"')
+chk("версия обфускатора для статуса — запомнена до смены бинаря (вне API — каждый раз)",
+    out.split() == ["v1.6", "v1.6", "v1.6", "v1.6", "v1.6", "2", "3", "4"], out)
+
 print("Мимикрия как у сервера")
 with open(conf, "w") as f:
     f.write(OLD20.replace("# AWG_MIMICRY=quic", "# AWG_MIMICRY=dns\n# AWG_MIMICRY_DOMAIN=example.com\n# AWG_OBF_LEVEL=2"))
@@ -2331,6 +2795,12 @@ api("client", "add", "m_srv3", "mimicry=server:3")
 chk("«как у сервера» — уровень сервера (только I1)", i_lines("m_srv") == ["I1"], i_lines("m_srv"))
 chk("«как у сервера» с уровнем 3 — цепочка того же профиля", i_lines("m_srv3") == ["I1", "I2", "I3", "I4", "I5"],
     i_lines("m_srv3"))
+r = api("client", "mimicry", "m_srv", "server:3")
+chk("смена мимикрии клиента на цепочку: пять пакетов, профиль и число — в ответе",
+    r.get("ok") and i_lines("m_srv") == ["I1", "I2", "I3", "I4", "I5"] and r["data"].get("packets") == 5
+    and r["data"].get("mimicry") == "dns", [r, i_lines("m_srv")])
+r = api("client", "mimicry", "m_srv", "server:2")
+chk("и обратно на только I1", r.get("ok") and i_lines("m_srv") == ["I1"] and r["data"].get("packets") == 1, r)
 
 print("Ядро без модуля")
 KG = ('MOD_SRC_DIR="$STATE_DIR/modsrc"; mkdir -p "$MOD_SRC_DIR"; dkms() { :; }; uname() { echo 6.8.0-100-generic; }; '
@@ -2678,6 +3148,57 @@ mark, _, rest = out.strip().partition("\n--")
 bsum, _, ver = rest.partition("--")
 chk("служебные скрипты пересобираются и для новой сборки той же версии",
     len(bsum) == 16 and ver.startswith("v1.") and mark == f"{ver} {bsum}", out)
+
+# Маршруты Xray и его tun2socks — с условием самого Xray: без него при выключенном
+# Xray (юниты включены, состояния нет) загрузка ждала xray0 ~20 с и юнит падал.
+# Обновление awg2 перегенерирует юниты прежних версий.
+UD = os.path.join(ROOT, "units")
+XST = os.path.join(ROOT, "etc/xray/state")
+os.makedirs(UD, exist_ok=True)
+for u in ("awg-xray.service", "awg-xray-routing.service", "awg-xray-tun.service"):
+    if os.path.exists(os.path.join(UD, u)):
+        os.remove(os.path.join(UD, u))
+with open(os.path.join(UD, "awg-xray-routing.service"), "w") as f:
+    f.write("[Unit]\nDescription=AWG Toolza — маршруты клиентов в Xray\nAfter=awg-xray.service awg-quick@awg0.service\n"
+            "PartOf=awg-xray.service\n\n[Service]\nType=oneshot\n")
+had_xst = os.path.exists(XST)
+if had_xst:
+    os.rename(XST, XST + ".keep")
+REFRESH = ('server_exists() { return 1; }; cascade_count() { echo 0; }; wgobf_installed() { return 1; }; '
+           'MOD_SRC_DIR=/nonexistent; echo old > "$STATE_DIR/version"; ')
+reset_calls()
+rc, out, err = bash(REFRESH + 'helpers_refresh')
+uread = lambda u: open(os.path.join(UD, u)).read() if os.path.exists(os.path.join(UD, u)) else ""
+cond = f"ConditionPathExists={XST}\n"
+ru, xu = uread("awg-xray-routing.service"), uread("awg-xray.service")
+chk("обновление awg2: юнит маршрутов Xray прежней версии — с условием Xray; без Xray — не «failed»",
+    cond in ru and "PartOf=awg-xray.service" in ru and "WantedBy=multi-user.target" in ru and cond in xu
+    and "After=awg-xray.service awg-quick@awg0.service" in ru and not uread("awg-xray-tun.service")
+    and "systemctl reset-failed awg-xray-routing.service" in calls(), [ru, calls()[-600:], err[-300:]])
+first = ru
+reset_calls()
+bash(REFRESH + 'helpers_refresh')
+chk("перегенерация идемпотентна: тот же юнит", uread("awg-xray-routing.service") == first, uread("awg-xray-routing.service"))
+# Режим tun2socks (есть его юнит), Xray включён: оба юнита с условием, «failed» не трогаем
+os.makedirs(os.path.dirname(XST), exist_ok=True)
+with open(XST, "w") as f:
+    f.write("active\ntun_mode=tun2socks\n")
+with open(os.path.join(UD, "awg-xray-tun.service"), "w") as f:
+    f.write("[Unit]\nDescription=old\n")
+reset_calls()
+bash(REFRESH + 'helpers_refresh')
+ru, tu = uread("awg-xray-routing.service"), uread("awg-xray-tun.service")
+chk("tun2socks: юнит xray0 и маршрутов — с условием, порядок после tun2socks; Xray включён — reset-failed не нужен",
+    cond in tu and "PartOf=awg-xray.service" in tu and cond in ru
+    and "After=awg-xray.service awg-xray-tun.service awg-quick@awg0.service" in ru and "reset-failed" not in calls(),
+    [ru, tu, calls()[-400:]])
+for u in ("awg-xray.service", "awg-xray-routing.service", "awg-xray-tun.service"):
+    if os.path.exists(os.path.join(UD, u)):
+        os.remove(os.path.join(UD, u))
+if os.path.exists(XST):
+    os.remove(XST)
+if had_xst:
+    os.rename(XST + ".keep", XST)
 
 # Xray 26.7+ без имени у входа tun поднимает utunN: обновление awg2 сразу
 # ставит имя xray0 в готовый конфиг — служба переживёт перезапуск на новом Xray
@@ -3527,6 +4048,18 @@ def rt_table(t):
         return []
 
 
+# Обновление awg2: туннель уже работает — правило «к клиентам — по main» ставится
+# сразу и одно; без туннелей — не нужно
+rc, out, _ = rbash(REFRESH + 'rm -rf "$RT_DIR"; helpers_refresh; ip rule show; echo ===; '
+                   'ip rule add from 10.23.45.2 lookup 200 priority 200; echo old > "$STATE_DIR/version"; helpers_refresh; '
+                   'echo old > "$STATE_DIR/version"; helpers_refresh; ip rule show; '
+                   'ip route get 10.23.45.3 from 10.23.45.2; rm -rf "$RT_DIR"')
+before, _, after = out.partition("===")
+chk("обновление awg2: туннель работает — клиенты в нём сразу видят соседей (к подсети — по main, правило одно); без туннеля — не нужно",
+    "suppress_prefixlength" not in before and after.count("from all to 10.23.45.0/24 lookup main suppress_prefixlength 0") == 1
+    and "10.23.45.3 from 10.23.45.2 dev awg0" in after and "lookup 200" in after, out)
+
+
 def rt_reset():
     shutil.rmtree(RT_DIR, ignore_errors=True)
     os.makedirs(RT_DIR)
@@ -3907,6 +4440,37 @@ chk("exit-ноды выключены руками — отпущены, сос�
     not any(x["lookup"] in ("202", "210") for x in rt_rules()) and rt_table(202) == [] and rt_table(210) == []
     and open(EXST).read().startswith("inactive"), [rt_rules(), rt_table(202)])
 
+# Выход новых «общий выход»: новый клиент получает правило сразу, без перезапуска маршрутов;
+# живых нод нет и «напрямую» — правила нет ни у кого, и у нового тоже
+rt_reset()
+EXPL = os.path.join(ROOT, "etc/amnezia/amneziawg/exits_peers.list")
+saved_expl = open(EXPL).read() if os.path.exists(EXPL) else None
+open(EXST, "w").write("active\nmode=peers\nbalancer=single\nsingle_exit=\norder=\nnew=shared\n")
+EXUP = 'exits_is_up() { return 0; }; exits_live_nodes() { echo n1; }; '
+rbash(EXUP + "exits_new_client 10.23.45.77; exits_new_client 10.23.45.77")
+r77 = [x for x in rt_rules() if x.get("from") == "10.23.45.77"]
+chk("новый клиент при «общий выход» — сразу правило в таблицу 202, одно, и он в списке",
+    len(r77) == 1 and r77[0]["lookup"] == "202" and r77[0]["prio"] == 202
+    and "10.23.45.77" in open(EXPL).read().split(), [rt_rules(), open(EXPL).read()])
+rt_reset()
+rbash('exits_is_up() { return 0; }; exits_live_nodes() { :; }; rt_fail_mode() { echo direct; }; exits_new_client 10.23.45.78')
+chk("живых нод нет, «напрямую» — правила нет, но в списке (поднимется нода — сторож поставит)",
+    not rt_rules() and "10.23.45.78" in open(EXPL).read().split(), [rt_rules(), open(EXPL).read()])
+open(EXST, "w").write("active\nmode=all\nbalancer=single\nsingle_exit=\norder=\nnew=shared\n")
+rbash(EXUP + "exits_new_client 10.23.45.79")
+chk("режим «все» — новый клиент ни в список, ни в правила (его ведёт правило подсети)",
+    not rt_rules() and "10.23.45.79" not in open(EXPL).read().split(), [rt_rules(), open(EXPL).read()])
+open(EXST, "w").write("active\nmode=peers\nbalancer=single\nsingle_exit=\norder=\nnew=off\n")
+rbash(EXUP + "exits_new_client 10.23.45.80")
+chk("выход новых «напрямую» — ни списка, ни правила",
+    not rt_rules() and "10.23.45.80" not in open(EXPL).read().split(), [rt_rules(), open(EXPL).read()])
+if saved_expl is None:
+    os.remove(EXPL)
+else:
+    open(EXPL, "w").write(saved_expl)
+open(EXST, "w").write("inactive\nmode=all\nbalancer=single\nsingle_exit=\n")
+rt_reset()
+
 # Аварийный сброс — все напрямую, режимы ни при чём
 open(WSTATE, "w").write("on\n")
 links("warp0")
@@ -4205,6 +4769,21 @@ chk("сервер сброшен, других VPN нет, доступ «тол
     out.split()[-2:] == ["vpn", "198.51.100.0/24"] and "снаружи она закрыта" in out
     and open(WNETS).read().split() == [] and ipset_set("awg2-web") == [] and len(webacl()) == 1,
     [out, err, open(WNETS).read()])
+# Журнал сроков прежнего сервера — в .prev, пометки «предупреждён за час» — прочь:
+# в «Сроках клиентов» и событиях обзора нового сервера старых клиентов нет
+shutil.copy(os.path.join(ROOT, "etc/amnezia/amneziawg/awg0.conf"), os.path.join(SRV, "awg0.conf"))
+os.makedirs(os.path.join(SRV, "exp"), exist_ok=True)
+open(os.path.join(SRV, "exp", "warn1h_OLD_"), "w").close()
+with open(os.path.join(SRV, "exp.log"), "w") as f:
+    f.write("2026-01-01 10:00:00 expired: oldone (было 2025-12-31)\n")
+rc, out, err = bash(WACC + SRVPRE + f'EXPIRE_LOG="{SRV}/exp.log"; server_reset >/dev/null; '
+                    'ls "$EXPIRE_STATE_DIR"; echo "[$(cat "$EXPIRE_LOG" 2>/dev/null)]"; cat "$EXPIRE_LOG.prev"')
+chk("сброс сервера: журнал сроков — в .prev, пометки предупреждений — прочь",
+    out.splitlines() == ["[]", "2026-01-01 10:00:00 expired: oldone (было 2025-12-31)"], [out, err])
+rc, out, err = bash(f'EXPIRE_LOG="{SRV}/exp.log"; echo "2026-02-01 10:00:00 limit: x (y)" > "$EXPIRE_LOG"; '
+                    'server_write() { return 1; }; server_create; echo "[$(cat "$EXPIRE_LOG" 2>/dev/null)]"; cat "$EXPIRE_LOG.prev"')
+chk("создание сервера тоже начинает журнал сроков заново", out.splitlines() == ["[]", "2026-02-01 10:00:00 limit: x (y)"],
+    [out, err])
 rc, out, err = bash(WACC + 'web_vpn_changed; web_conf_get WEB_ACCESS')
 chk("VPN снова есть (новый сервер) — «только через VPN» открывается через него сам, без предупреждения",
     out.split()[-1:] == ["vpn"] and "закрыта" not in out and open(WNETS).read().split() == VPN
@@ -4538,7 +5117,7 @@ chk("установка обфускатора при включённом UFW �
     rc == 0 and "40555/udp" in ufw_rules() and "# awg-wgobf" in ufw_rules() and "UFW: открыт 40555/udp" in out
     and 'DEFAULT_FORWARD_POLICY="ACCEPT"' in open(UFWD).read() and "ufw reload" in calls(), [out[-500:], err[-300:], ufw_rules()])
 reset_calls()
-rc, out, _ = bash(UFWS + WOV + f'API_DATA="{TMP}/api-wgobf.json"; _api_wgobf status >/dev/null 2>&1; cat "$API_DATA"')
+rc, out, _ = bash(UFWS + WOV + f'API_DATA="{TMP}/api-wgobf.json"; _api_wgobf status >/dev/null 2>&1; py api-data "$API_DATA"')
 try:
     chk("api wgobf status: ufw=open", json.loads(out).get("ufw") == "open", out[-300:])
 except ValueError:
@@ -4604,68 +5183,302 @@ rc, out, _ = bash("trap '_on_interrupt INT' INT; kill -INT $$; sleep 1; echo AFT
 chk("Ctrl+C в меню — «Прервано» и смерть от SIGINT, а не exit 130", rc == -2 and "Прервано" in out and "AFTER" not in out, (rc, out))
 chk("TERM — смерть от SIGTERM", bash("trap '_on_interrupt TERM' TERM; kill -TERM $$; echo AFTER")[0] == -15)
 
-# ── warpscout: поиск endpoint WARP и обновление сканера ──────
+# ── warpscout: поиск endpoint WARP, обфускация, автопилот ──
 print("warpscout")
 WS = os.path.join(TMP, "ws")
 os.makedirs(os.path.join(WS, "bin"), exist_ok=True)
 with open(os.path.join(WS, "bin", "warpscout"), "w") as f:
     f.write(r"""#!/bin/bash
-# Заглушка warpscout: WS_MODE — что печатает скан; версия — из файла
+# Заглушка warpscout: WS_MODE — что находит скан. -conf ФАЙЛ — конфиг лучшего
+# узла с обфускацией скана (свой ключ сканера), -o — отчёт со списком узлов.
 case "$1" in
   version) cat "$WS/ver" 2>/dev/null || echo 0.13.2; exit 0 ;;
   register) echo '{}' > "${3:-warpscout-account.json}"; exit 0 ;;
 esac
 echo "$PWD" > "$WS/cwd"; : > warpscout-report-1.txt
+printf '%s\n' "$*" >> "$WS/args"; printf '%q ' "$@" >> "$WS/argv"; echo >> "$WS/argv"
 n=$(( $(cat "$WS/n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$WS/n"
+conf="" rep="" gen="" target="" cc="" sample="" jc=6 jmin=10 jmax=50 i1='<b 0xc2default>' prev="" json=0
+[[ " $* " == *" -json "* ]] && json=1
+for a in "$@"; do
+  case "$prev" in -conf) conf="$a" ;; -o) rep="$a" ;; -gen-i1) gen="$a" ;; -target) target="$a" ;; -country) cc="$a" ;; -n) sample="$a" ;;
+    -jc) jc="$a" ;; -jmin) jmin="$a" ;; -jmax) jmax="$a" ;; -i1) i1="$a" ;; esac
+  prev="$a"
+done
+[[ -n "$gen" ]] && i1="<b 0x$gen|&>"
+found() {
+  echo "Phase 2: verifying tunnels (proto=awg): done"
+  [[ -n "$conf" ]] || return 0
+  printf '[Interface]\nPrivateKey = SCANNERKEY\nAddress = 172.16.0.9/32\nDNS = 1.1.1.1\nJc = %s\nJmin = %s\nJmax = %s\nI1 = %s\n\n[Peer]\nPublicKey = CFKEY\nAllowedIPs = 0.0.0.0/0\nEndpoint = %s\n' \
+    "$jc" "$jmin" "$jmax" "$i1" "$1" > "$conf"
+}
 case "$WS_MODE" in
-  old) printf '\033[32mENDPOINT  PING\033[0m\n162.159.193.10:2408  0.36ms\n162.159.193.10:2408\n' ;;
-  new) echo "Phase 1: probing reachable WARP ports: reachable ports [2408 500]"; echo "Phase 2: verifying tunnels (proto=awg): done"
-       echo 188.114.96.20:2408; echo "Report: warpscout-report-1.txt" ;;
-  flaky) (( n == 1 )) && { echo "Phase 2: verifying tunnels (proto=awg): done"; exit 0; }; echo 162.159.195.7:2408 ;;
-  fail) echo "Using cached WARP account" ; echo "error: account rejected by Cloudflare (401)" >&2; exit 1 ;;
+  ok) found 188.114.96.20:2408 ;;
+  flaky) (( n == 1 )) && { echo "no working endpoints found"; exit 0; }; found 162.159.195.7:2408 ;;
+  fail) echo "Using cached WARP account"; echo "error: account rejected by Cloudflare (401)" >&2; exit 1 ;;
+  ancient) [[ "$(cat "$WS/ver" 2>/dev/null)" == 0.20.0 ]] || { echo "flag provided but not defined: -P" >&2; exit 2; }
+           found 188.114.97.1:2408 ;;
+  gen) [[ "$gen" == stun ]] && found 162.159.192.77:2408 || echo "no working endpoints found" ;;
+  junk|junknone)
+    if [[ "$1" == find-junk ]]; then
+      echo "Attempt 1: jc=5 jmin=20 jmax=80"
+      [[ "$WS_MODE" == junk ]] && echo 'warpscout scan -proto awg -jc 5 -jmin 20 -jmax 80 -i1 "<b 0xdead> <t>"'
+      exit 0
+    fi
+    [[ -z "$gen" && "$jc" == 5 ]] && found 188.114.99.5:2408 || echo "no working endpoints found" ;;
+  # Отсюда узлы — только в Нидерландах и Германии (Таллин DPI рвёт — не в счёт);
+  # colonone — с quic и dns узлов нет нигде, со stun — в Нидерландах
+  colo|colonone)
+    nodes='{"endpoints":[{"node":"AMS","node_country":"NL"},{"node":"FRA","node_country":"DE"}],"torn_down":[{"node":"TLL"}]}'
+    [[ "$WS_MODE" == colonone && "$gen" != stun ]] && nodes='{"endpoints":[],"torn_down":[]}'
+    if (( json )); then printf '28/70\n35/70\n%s\nPhase 2: verifying tunnels (proto=awg): done\n' "$(sed 's/,/,\n  /g' <<< "$nodes")"; exit 0; fi
+    [[ "$nodes" == *'"AMS"'* && ( -z "$cc" || "$cc" == NL || "$cc" == DE ) ]] && { found 188.114.96.30:2408; exit 0; }
+    echo "error: no endpoints left after filters" >&2; exit 1 ;;
+  # Австрия — только в широкой выборке (-n): в обычной узлы лишь в NL и DE
+  colowide)
+    if (( json )); then printf '28/70\n{"endpoints":[{"node":"AMS"},{"node":"FRA"}]}\n'; exit 0; fi
+    [[ -z "$cc" || "$cc" == NL || ( "$cc" == AT && -n "$sample" ) ]] && { found 162.159.193.44:4500; exit 0; }
+    echo "no endpoint landed on country $cc"; exit 1 ;;
+  # Сборка, у которой -json не разобрать, но сама пишет, что в страну ни один узел не вышел
+  landed)
+    echo "28/70"; echo "Phase 2: verifying tunnels (proto=awg): done"
+    [[ -n "$cc" ]] && { echo "no endpoint landed on country $cc"; exit 1; }
+    exit 0 ;;
+  list)
+    [[ -n "$rep" ]] && printf 'ENDPOINT\n162.159.192.9:4500\n188.114.96.1:2408\n' > "$rep"
+    [[ -n "$conf" && "$target" == 162.159.192.9 ]] && found 162.159.192.9:4500 ;;
 esac
+exit 0
 """)
 os.chmod(os.path.join(WS, "bin", "warpscout"), 0o755)
 WSPRE = (f'WS="{WS}"; export WS; WARPSCOUT_BIN="{WS}/bin/warpscout"; WARPSCOUT_DIR="{WS}/acc"; '
-         'WARPSCOUT_ACCOUNT="$WARPSCOUT_DIR/warpscout-account.json"; warp_backend() { echo wg; }; '
-         'mkdir -p "${WARP_CONF%/*}" "${WARP_PROFILE%/*}"; printf "[Peer]\nEndpoint = 1.2.3.4:2408\n" > "$WARP_CONF"; '
-         'cp "$WARP_CONF" "$WARP_PROFILE"; ')
+         'WARPSCOUT_ACCOUNT="$WARPSCOUT_DIR/warpscout-account.json"; WARPSCOUT_FOUND="$WARPSCOUT_DIR/found.conf"; '
+         'warp_backend() { echo wg; }; '
+         'mkdir -p "${WARP_CONF%/*}" "${WARP_PROFILE%/*}"; '
+         'printf "[Interface]\\nPrivateKey = MYKEY\\nAddress = 172.16.0.2/32\\n\\n[Peer]\\nPublicKey = CFKEY\\nEndpoint = 1.2.3.4:2408\\n" > "$WARP_CONF"; '
+         'cp "$WARP_CONF" "$WARP_PROFILE"; rm -f "$WARP_SCOUT_COUNTRY"; ')
 
 
-def ws(mode, code="warp_endpoint_best"):
-    for f in ("n", "cwd"):
+def ws(mode, code="warp_endpoint_best", keep=False):
+    for f in ("n", "cwd", "args", "argv"):
         if os.path.exists(os.path.join(WS, f)):
             os.remove(os.path.join(WS, f))
-    return bash(WSPRE + f"export WS_MODE={mode}; {code}; echo \"rc=$?\"; grep Endpoint \"$WARP_CONF\"")
+    pre = WSPRE if not keep else WSPRE.split("mkdir -p")[0]
+    return bash(pre + f"export WS_MODE={mode}; {code}; echo \"rc=$?\"; echo ===; cat \"$WARP_CONF\"")
 
 
-rc, out, _ = ws("old")
-chk("warpscout 0.13: таблица и лучший адрес последней строкой — endpoint в профиле, аккаунт зарегистрирован",
-    "rc=0" in out and "Endpoint = 162.159.193.10:2408" in out and os.path.exists(os.path.join(WS, "acc", "warpscout-account.json")), out)
-rc, out, _ = ws("new")
-chk("warpscout поновее: ход скана и строка отчёта после адреса — адрес всё равно найден",
-    "rc=0" in out and "Endpoint = 188.114.96.20:2408" in out, out)
+def wsf(name):
+    p = os.path.join(WS, name)
+    return open(p).read() if os.path.exists(p) else ""
+
+
+rc, out, _ = ws("ok")
+conf = out.split("===")[-1]
+iface = conf.split("[Peer]")[0]
+chk("поиск узла: -P и -conf; в профиль — узел и обфускация сканера, ключи и адрес — свои",
+    "rc=0" in out and "Endpoint = 188.114.96.20:2408" in conf and "PrivateKey = MYKEY" in conf and "SCANNERKEY" not in conf
+    and "Address = 172.16.0.2/32" in conf and all(x in iface for x in ("Jc = 6", "Jmin = 10", "Jmax = 50", "I1 = <b 0xc2default>"))
+    and " -P " in wsf("args") and "-conf " in wsf("args") and "Обфускация AmneziaWG: Jc 6 · Jmin 10 · Jmax 50 · I1" in out
+    and os.path.exists(os.path.join(WS, "acc", "warpscout-account.json")), [out, wsf("args")])
+chk("копия профиля wgcf — та же; конфиг сканера не остаётся",
+    "Endpoint = 188.114.96.20:2408" in bash(WSPRE.split("mkdir -p")[0] + 'cat "$WARP_PROFILE"')[1]
+    and not os.path.exists(os.path.join(WS, "acc", "found.conf")), wsf("args"))
 chk("скан идёт в каталоге warpscout (не в /), его отчёты не копятся",
-    open(os.path.join(WS, "cwd")).read().strip() == os.path.join(WS, "acc")
+    wsf("cwd").strip() == os.path.join(WS, "acc")
     and not [f for f in os.listdir(os.path.join(WS, "acc")) if f.startswith("warpscout-report")], os.listdir(os.path.join(WS, "acc")))
+rc, out, _ = ws("ok", keep=True)
+chk("обфускация в профиле — скан проверяет узлы с ней же (I1 — одним аргументом)",
+    "rc=0" in out and r"-jc 6 -jmin 10 -jmax 50 -i1 \<b\ 0xc2default\>" in wsf("argv") and "Обфускация AmneziaWG" not in out,
+    [out, wsf("argv")])
 rc, out, _ = ws("flaky")
-chk("первый скан пустой (сбой сети на миг) — второй, адрес применён",
+chk("первый скан пустой (сбой сети на миг) — второй, узел применён",
     "сканирую ещё раз" in out and "rc=0" in out and "Endpoint = 162.159.195.7:2408" in out, out)
 rc, out, _ = ws("fail")
-chk("warpscout упал — его же слова о причине, а не «UDP режут»; endpoint прежний",
-    "rc=1" in out and "account rejected by Cloudflare (401)" in out and "режут" not in out
-    and "Endpoint = 1.2.3.4:2408" in out and "Обновить скаут" in out, out)
+chk("warpscout упал — его же слова о причине; профиль прежний; подсказка «Подобрать обфускацию»",
+    "rc=1" in out and "account rejected by Cloudflare (401)" in out and "Endpoint = 1.2.3.4:2408" in out
+    and "Jc =" not in out.split("===")[-1] and "Подобрать обфускацию" in out, out)
+rc, out, _ = ws("ok", 'warp_endpoint_best de; echo "C=$(cat "$WARP_SCOUT_COUNTRY")"; warp_endpoint_best auto >/dev/null; '
+                      'warp_endpoint_best >/dev/null; [[ -e "$WARP_SCOUT_COUNTRY" ]] || echo C-GONE')
+args = wsf("args").splitlines()
+chk("страна: DE запоминается, auto — она же, «любая» — забыта",
+    "C=DE" in out and "C-GONE" in out and "-country DE" in args[0] and "-country DE" in args[1] and "-country" not in args[2], [out, args])
+rc, out, _ = ws("ok", 'warp_endpoint_best xx1')
+chk("страна не две буквы — отказ без скана", "rc=1" in out and "две буквы" in out and not wsf("args"), out)
+# Дата-центры Cloudflare: код из cdn-cgi/trace → город и страна; поиск страны по названию,
+# городу (кириллица — транслитом) и коду — для меню, бота и панели
+rc, out, _ = bash('colo_label FRA; echo; colo_label ZZZ; echo; colo_label ""; echo "|"; cc_label DE; echo; cc_label QQ; echo; '
+                  'py colo FRA; py colo XYZ || echo "rc=$?"')
+o = out.split("\n")
+chk("colo_label: FRA → «Frankfurt, Германия (FRA)», неизвестный код — как есть; cc_label: DE → «Германия (DE)»",
+    o[0] == "Frankfurt, Германия (FRA)" and o[1] == "ZZZ" and o[3] == "Германия (DE)" and o[4] == "QQ"
+    and "Frankfurt\tDE\tГермания" in out and "rc=1" in out, out)
+rc, out, _ = bash('for q in герм франкф de DE dussel хельс амстер "сша" ам zz; do echo "$q=$(py colo-find "$q" | cut -f1 | paste -sd,)"; done')
+got = dict(x.split("=", 1) for x in out.split())
+chk("colo-find: название, город (и транслитом), код; «ам» — начало слова, а не «Вьетнам»",
+    got == {"герм": "DE", "франкф": "DE", "de": "DE", "DE": "DE", "dussel": "DE", "хельс": "FI", "амстер": "NL",
+            "сша": "US", "ам": "BR,JO,NL", "zz": ""}, got)
+r = api("warp", "countries")
+rows = r.get("data") or []
+de = next((x for x in rows if x.get("cc") == "DE"), {})
+chk("api warp countries: все страны с дата-центрами, по алфавиту, с городами", r.get("ok") and len(rows) > 100
+    and [x["name"] for x in rows[:2]] == ["Австралия", "Австрия"] and "Frankfurt" in de.get("cities", [])
+    and de.get("name") == "Германия", [r.get("error"), rows[:2], de])
+r = api("warp", "countries", "франкф")
+chk("api warp countries ЗАПРОС — только найденные", [x["cc"] for x in r.get("data") or []] == ["DE"], r)
+HSRC = open(os.path.join(HERE, "..", "src", "py", "helper.py"), encoding="utf-8").read()
+colos = re.search(r'^CF_COLOS = """\n(.*?)^"""', HSRC, re.S | re.M).group(1).splitlines()
+ccru = re.search(r'^CC_RU = """\n(.*?)^"""', HSRC, re.S | re.M).group(1).splitlines()
+bad = [ln for ln in colos if not re.fullmatch(r"[A-Z]{3} [A-Z]{2} [^\W\d_][\w .'\-]*", ln)]
+codes = [ln[:3] for ln in colos]
+miss = sorted({ln[4:6] for ln in colos} - {ln[:2] for ln in ccru})
+chk("таблица дата-центров: формат строк, коды без повторов, у каждой страны — русское название",
+    len(colos) > 300 and not bad and len(codes) == len(set(codes)) and not miss, [bad[:5], miss])
+# Флаги панели — свои SVG (эмодзи-флагов Windows и Telegram Desktop не рисуют): у каждой страны
+# выбора WARP — флаг и название, иначе в списке вместо флага глобус
+APPJS = open(os.path.join(HERE, "..", "awg_bot", "awgbot", "webapp", "app.js"), encoding="utf-8").read()
+fl = APPJS[APPJS.index("const FLAGS = {"):APPJS.index("const COUNTRY = {")]
+nm = APPJS[APPJS.index("const COUNTRY = {"):APPJS.index("function countryName")]
+cf_cc = sorted({ln[4:6] for ln in colos})
+no_flag = [c for c in cf_cc if not re.search(r"(?<![A-Za-z])" + c + r": ", fl)]
+no_name = [c for c in cf_cc if not re.search(r"(?<![A-Za-z])" + c + r": \"", nm)]
+chk("панель: у каждой страны с дата-центрами Cloudflare — свой флаг и русское название",
+    len(cf_cc) > 100 and not no_flag and not no_name, [no_flag, no_name])
 inst = ('curl() { local o; while (( $# )); do [[ "$1" == -o ]] && o="$2"; shift; done; '
-        'printf \'#!/bin/sh\necho 0.16.1 > "$WS/ver"\n\' > "$o"; }; ')
-rc, out, _ = ws("old", 'echo 0.13.2 > "$WS/ver"; ' + inst + "warpscout_update")
+        'printf \'#!/bin/sh\necho 0.20.0 > "$WS/ver"\n\' > "$o"; }; ')
+rc, out, err = ws("ancient", 'echo 0.13.2 > "$WS/ver"; ' + inst + "warp_endpoint_best")
+out += err
+chk("старая сборка не знает -P — обновляется сама и сканирует снова", "rc=0" in out and "не хватает нужных ключей" in out
+    and "Endpoint = 188.114.97.1:2408" in out and wsf("ver").strip() == "0.20.0", out)
+os.remove(os.path.join(WS, "acc", ".updated"))
+rc, out, _ = ws("gen", "warp_obfs_find")
+conf = out.split("===")[-1]
+gens = [ln for ln in wsf("args").splitlines() if "-gen-i1" in ln]
+chk("«Подобрать обфускацию»: quic и dns мимо, stun подошёл — его I1 в профиле (спецсимволы целы)",
+    "rc=0" in out and "«quic» — рабочих узлов нет" in out and "Подошёл первый пакет «stun»" in out
+    and "I1 = <b 0xstun|&>" in conf and "Endpoint = 162.159.192.77:2408" in conf and len(gens) == 3
+    and all(" -P " in g for g in gens), [out, gens])
+# Страна, до которой с этого сервера WARP не доходит: не перебор на 15 минут, а
+# сразу — где узлы есть (скан без страны, -json)
+rc, out, _ = ws("colo", "warp_obfs_find EE")
+scans = wsf("args").splitlines()
+chk("подбор обфускации в стране без узлов: скан без страны, широкий поиск в ней, отказ со списком стран, профиль прежний",
+    "rc=1" in out and "В стране Эстония (EE) узлов WARP с этого сервера не нашлось" in out and "широкий поиск" in out
+    and "доходит до: Нидерланды (NL), Германия (DE)" in out and "Эстония" not in out.split("доходит до:")[1].split("\n")[0]
+    and len(scans) == 2 and "-json" in scans[0] and "-country" not in scans[0]
+    and "-n 15" in scans[1] and "-country EE" in scans[1] and "find-junk" not in wsf("args")
+    and "Endpoint = 1.2.3.4:2408" in out.split("===")[-1], [out, scans])
+rc, out, _ = ws("colo", "warp_obfs_find nl")
+scans = wsf("args").splitlines()
+chk("страна достижима — скан со страной, узел в профиле",
+    "rc=0" in out and "Endpoint = 188.114.96.30:2408" in out and len(scans) == 2 and "-country NL" in scans[1]
+    and "-conf" in scans[1], [out, scans])
+rc, out, _ = ws("colonone", "warp_obfs_find NL")
+scans = wsf("args").splitlines()
+chk("с quic и dns узлов нет нигде — без скана со страной, дальше; stun — узел в NL",
+    "rc=0" in out and "«quic» — рабочих узлов нет" in out and "Подошёл первый пакет «stun»" in out
+    and len(scans) == 4 and sum("-country" in s for s in scans) == 1, [out, scans])
+rc, out, _ = ws("colo", "warp_endpoint_best ee")
+scans = wsf("args").splitlines()
+chk("поиск узла в стране без узлов: пустой скан, проверка стран, широкий поиск, отказ — без повтора обычного скана",
+    "rc=1" in out and "узлов WARP с этого сервера не нашлось" in out and "Германия (DE)" in out and len(scans) == 3
+    and "-json" in scans[1] and "-n 15" in scans[2] and "-country EE" in scans[2], [out, scans])
+rc, out, _ = ws("colowide", "warp_endpoint_best AT")
+scans = wsf("args").splitlines()
+chk("страна только в широкой выборке (как поиск по странам в AWG Manager) — найдена и применена",
+    "rc=0" in out and "широкий поиск" in out and "не дольше минуты" in out and "Endpoint = 162.159.193.44:4500" in out.split("===")[-1]
+    and len(scans) == 3 and "-n 15 -jt 40 -country AT" in scans[2], [out, scans])
+rc, out, _ = ws("colowide", 'timeout() { echo "TIMEOUT $*" >> "$WS/to"; shift 3; "$@"; }; rm -f "$WS/to"; warp_endpoint_best AT >/dev/null; cat "$WS/to"')
+chk("широкий поиск — не дольше минуты (timeout 60 у сканера)", "TIMEOUT -s INT 60 " in out, out)
+rc, out, _ = ws("colowide", "warp_obfs_find AT")
+scans = wsf("args").splitlines()
+chk("подбор обфускации: страна только в широкой выборке — с тем же первым пакетом",
+    "rc=0" in out and "Подошёл первый пакет «quic»" in out and len(scans) == 2 and "-gen-i1 quic" in scans[1]
+    and "-n 15" in scans[1], [out, scans])
+rc, out, _ = ws("landed", "warp_endpoint_best AT")
+scans = wsf("args").splitlines()
+chk("сканер: «no endpoint landed on country AT» — широкий поиск, потом отказ про страну, без совета про обфускацию",
+    "rc=1" in out and "В стране Австрия (AT) узлов WARP с этого сервера не нашлось" in out and "Любая страна" in out
+    and "Подобрать обфускацию" not in out and len(scans) == 3 and "-n 15" in scans[2], [out, scans])
+rc, out, _ = ws("gen", "warp_obfs_find de")
+chk("сборка без -json (вывод не разобран) — со страной как раньше: скан со страной по каждому пакету",
+    "rc=0" in out and "Подошёл первый пакет «stun»" in out and "-country DE" in wsf("args"), [out, wsf("args")])
+rc, out, _ = ws("junk", "warp_obfs_find")
+conf = out.split("===")[-1]
+chk("готовые первые пакеты не прошли — перебор find-junk: его набор и узел — в профиле",
+    "rc=0" in out and "подбираю мусорные пакеты перебором" in out and "подобрана перебором" in out
+    and all(x in conf for x in ("Jc = 5", "Jmin = 20", "Jmax = 80", "I1 = <b 0xdead> <t>", "Endpoint = 188.114.99.5:2408"))
+    and "find-junk -gen-i1 random -plain -a" in wsf("args"), [out, wsf("args")])
+rc, out, _ = ws("junknone", "warp_obfs_find")
+chk("перебор ничего не нашёл — профиль прежний, совет про usque",
+    "rc=1" in out and "Перебор не нашёл рабочий набор" in out and "usque" in out and "Endpoint = 1.2.3.4:2408" in out, out)
+rc, out, _ = bash(WSPRE + 'export WS_MODE=list; warp_find_endpoint; echo "rc=$?"; cat "$WARP_CONF"', stdin="2\n1\n")
+chk("список узлов: выбранный проверяется ещё раз (-target) — узел и его обфускация в профиле",
+    "rc=0" in out and "Endpoint = 162.159.192.9:4500" in out and "Jc = 6" in out and "-target 162.159.192.9" in wsf("args"), out)
+rc, out, _ = bash(WSPRE + 'export WS_MODE=list; warp_find_endpoint; echo "rc=$?"; cat "$WARP_CONF"', stdin="2\n2\n")
+chk("выбранный узел повторную проверку не прошёл — профиль не тронут", "rc=1" in out and "не прошла" in out
+    and "Endpoint = 1.2.3.4:2408" in out, out)
+# Поднятый warp0: обфускация та же — адрес на ходу; другая — warp0 заново
+LIVE = ('warp_is_up() { return 0; }; _warp_endpoint_live() { echo "LIVE $1"; }; '
+        'warp_wg_bringup() { echo BRINGUP; }; ip() { echo "ip $*"; }; ')
+rc, out, _ = ws("ok", LIVE + "warp_endpoint_best")
+chk("warp0 поднят, обфускации не было — warp0 пересобран (wireguard → amneziawg)",
+    "rc=0" in out and "ip link del warp0" in out and "BRINGUP" in out and "LIVE" not in out, out)
+rc, out, _ = ws("ok", LIVE + "warp_endpoint_best", keep=True)
+chk("warp0 поднят, обфускация та же — только новый адрес на ходу", "rc=0" in out and "LIVE 188.114.96.20:2408" in out
+    and "BRINGUP" not in out, out)
+# Перевыпуск профиля (ключ Warp+, переустановка) — найденное остаётся
+rc, out, _ = bash(WSPRE.split("mkdir -p")[0] + 'wgcf() { printf "[Interface]\\nPrivateKey = NEWKEY\\nAddress = 172.16.0.3/32\\n\\n[Peer]\\n'
+                  'PublicKey = CFKEY\\nEndpoint = engage.cloudflareclient.com:2408\\n" > "$WARP_PROFILE"; }; '
+                  '_wgcf_generate; cat "$WARP_CONF"')
+chk("перевыпуск профиля (Warp+): новый ключ, а узел и обфускация — найденные",
+    "PrivateKey = NEWKEY" in out and "Endpoint = 188.114.96.20:2408" in out and "Jc = 6" in out and "engage" not in out, out)
+# Автопилот
+AP = os.path.join(WS, "awg2-stub")
+with open(AP, "w") as f:
+    f.write('#!/bin/sh\necho "$*" >> "$WS/ap-calls"\n[ -e "$WS/ap-fail" ] && exit 1\nexit 0\n')
+os.chmod(AP, 0o755)
+APRE = WSPRE + f'SCRIPT_PATH="{AP}"; : > "$WARP_AUTOPILOT"; rm -f "$WARP_AUTOPILOT_LAST" "$WARP_HEALTH_LOG"; '
+for f in ("ap-calls", "ap-fail"):
+    if os.path.exists(os.path.join(WS, f)):
+        os.remove(os.path.join(WS, f))
+rc, out, _ = bash(APRE + '_warp_autopilot; echo "a=$?"; _warp_autopilot; echo "b=$?"; cat "$WARP_HEALTH_LOG"')
+chk("автопилот: «awg2 api warp endpoint auto», не чаще раза в 30 минут, в журнале — новый узел",
+    "a=0" in out and "b=1" in out and wsf("ap-calls").strip() == "api warp endpoint auto"
+    and "AUTOPILOT: WARP не отвечает — ищу другой узел" in out and "AUTOPILOT: новый узел" in out, [out, wsf("ap-calls")])
+open(os.path.join(WS, "ap-fail"), "w").close()
+rc, out, _ = bash(APRE + '_warp_autopilot; echo "a=$?"; cat "$WARP_HEALTH_LOG"; rm -f "$WARP_AUTOPILOT_LAST" "$WARP_AUTOPILOT"; '
+                  '_warp_autopilot; echo "off=$?"; : > "$WARP_AUTOPILOT"; echo usque > "$WARP_BACKEND_FILE"; _warp_autopilot; '
+                  'echo "usque=$?"; rm -f "$WARP_BACKEND_FILE"')
+chk("автопилот: узел не найден — в журнале так и сказано; выключен или usque — не ищет",
+    "a=1" in out and "рабочий узел не найден" in out and "off=1" in out and "usque=1" in out, out)
+os.remove(os.path.join(WS, "ap-fail"))
+rc, out, _ = bash(APRE + 'echo 2 > "$WARP_HEALTH_FAILS"; ip() { return 0; }; ping() { :; }; warp_ping() { return 1; }; '
+                  'warp_failover() { echo FAILOVER; }; _warp_autopilot() { echo AUTOPILOT; return 0; }; '
+                  'warp_health_recover() { echo RECOVER; }; ( warp_health_run ); cat "$WARP_HEALTH_LOG"')
+chk("сторож: третий провал — клиенты напрямую, затем автопилот и сразу попытка вернуть WARP",
+    out.index("FAILOVER") < out.index("AUTOPILOT") < out.index("RECOVER") and "FAILOVER: клиенты идут напрямую" in out, out)
+rc, out, _ = bash(APRE + 'ip() { [[ "$1 $2" == "link del" ]] && echo "DEL"; return 0; }; warp_ping() { return 1; }; '
+                  'warp_wg_bringup() { :; }; _warp_autopilot() { echo AUTOPILOT; }; tunnel_conflict() { :; }; '
+                  'rm -f "$WARP_HEALTH_RETRY"; warp_health_recover')
+chk("попытка вернуть WARP: узел молчит — warp0 снят, автопилот ищет другой", "DEL" in out and "AUTOPILOT" in out, out)
+rc, out, _ = bash(WSPRE + '_warp_health_emit && cat "$WARP_HEALTH_SCRIPT"')
+chk("скрипт сторожа несёт автопилот и путь к awg2", "_warp_autopilot ()" in out and "SCRIPT_PATH=" in out
+    and "WARP_AUTOPILOT_GAP=" in out, out[-500:])
+rc, out, _ = bash(WSPRE + 'warp_configured() { return 0; }; unit_active() { return 1; }; warp_health_on() { : > "$WARP_DIR/hon"; }; '
+                  'api_main warp autopilot on; [[ -e "$WARP_DIR/hon" ]] && echo HEALTH-ON; rm -f "$WARP_DIR/hon"; '
+                  '[[ -e "$WARP_AUTOPILOT" ]] && echo FLAG; api_main warp status | grep -E \'"(autopilot|obfs)"\'; '
+                  'warp_health_off; [[ -e "$WARP_AUTOPILOT" ]] || echo FLAG-GONE')
+chk("api: автопилот включает и health-check; статус — автопилот и обфускация; без health-check автопилота нет",
+    "HEALTH-ON" in out and "FLAG" in out and '"autopilot": true' in out and '"obfs": ""' in out and "FLAG-GONE" in out, out)
+rc, out, _ = ws("old", 'echo 0.13.2 > "$WS/ver"; ' + inst.replace("0.20.0", "0.16.1") + "warpscout_update")
 chk("«Обновить скаут»: официальный установщик, версия было → стало", "rc=0" in out and "warpscout 0.13.2 → 0.16.1" in out, out)
-rc, out, _ = ws("old", inst + "warpscout_update")
+rc, out, _ = ws("old", inst.replace("0.20.0", "0.16.1") + "warpscout_update")
 chk("«Обновить скаут» на последней — «уже последняя версия»", "rc=0" in out and "0.16.1 — уже последняя версия" in out, out)
 rc, out, _ = ws("old", 'curl() { return 22; }; warpscout_update')
 chk("установщик не скачался — понятная ошибка", "rc=1" in out and "Не скачался установщик warpscout" in out, out)
 rc, out, _ = bash(WSPRE + "api_main warp status")
 chk("api warp status: версия сканера (scout)", '"scout": "0.16.1"' in out, out[-300:])
 rc, out, _ = bash(WSPRE + "api_main warp")
-chk("api warp: scout-update в списке команд", "scout-update" in out, out[-300:])
+chk("api warp: scout-update, obfs и autopilot в списке команд", "scout-update" in out and "obfs" in out and "autopilot" in out, out[-300:])
 
 summary()

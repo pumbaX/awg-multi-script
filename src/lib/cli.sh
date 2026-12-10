@@ -76,6 +76,8 @@ main() {
   case "${1:-}" in
     --status) do_status; exit 0 ;;
     --post-update) post="${2:-?}" ;;
+    # Вторая половина «Обновить» из бота и панели: бот и панель — уже новым awg2
+    --update-code) AUTO_MODE=1; update_code "${2:-}" && exit 0 || exit 1 ;;
     --interactive) ;;
     --auto|-auto) AUTO_MODE=1; do_autoinstall; exit ;;
     --add-client)
@@ -104,6 +106,8 @@ main() {
   esac
 
   log_info "=== AWG Toolza $VERSION_SHOW ==="
+  # Перезапуск после «Обновить» в меню: awg2 уже новый — теперь бот и панель
+  [[ -n "$post" ]] && { AUTO_MODE=1 update_code || warn "Бот и панель не обновились — повтори «Обновить»"; }
   [[ -z "$post" ]] && { self_install_offer || true; }
   update_check_async || true
   upstream_refresh_async || true

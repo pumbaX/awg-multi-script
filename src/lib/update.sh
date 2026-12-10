@@ -45,11 +45,72 @@ update_peek() {
           "${mp}${UPDATE_URL}?nocache=$(date +%s)" 2>/dev/null | grep -m1 '^VERSION=' | cut -d'"' -f2)
     if [[ "$v" =~ ^v?[0-9]+\.[0-9]+ ]]; then
       printf '%s %s\n' "$v" "$(date +%s)" > "$UPDATE_CACHE" 2>/dev/null || true
+      # Бот и панель ставятся той же кнопкой — их версия в канале тоже нужна
+      update_bot_peek >/dev/null 2>&1 || true
       echo "$v"
       return 0
     fi
   done
   return 1
+}
+
+# Версия бота и панели в канале: __version__ из awg_bot/awgbot/__init__.py
+# (напрямую и через зеркала) → кэш рядом с кэшем awg2.
+update_bot_peek() {
+  local mp v url="${UPDATE_URL%/*}/awg_bot/awgbot/__init__.py"
+  for mp in "${GH_MIRRORS[@]}"; do
+    v=$(curl -fsSL --connect-timeout 5 --max-time 10 --max-filesize 16384 -H 'Cache-Control: no-cache' \
+          "${mp}${url}?nocache=$(date +%s)" 2>/dev/null | sed -n 's/^__version__ = "\([0-9][0-9.]*\)".*/\1/p' | head -1)
+    if [[ "$v" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+      printf '%s %s\n' "$v" "$(date +%s)" > "$UPDATE_CACHE.bot" 2>/dev/null || true
+      echo "$v"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Что из кода бота стоит на сервере: bot (бот, а с ним и панель, если она
+# есть) | web (только веб-панель) | пусто
+update_code_kind() { if bot_installed; then echo bot; elif web_installed; then echo web; fi; }
+
+_ver_newer() { [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" == "$2" ]]; }  # $2 новее $1
+
+# Бот и панель в канале новее установленных → их версия (по кэшу, без сети)
+update_bot_available() {
+  local v
+  [[ -n "$(update_code_kind)" ]] || return 1
+  v=$(awk '{print $1; exit}' "$UPDATE_CACHE.bot" 2>/dev/null)
+  [[ "$v" =~ ^[0-9]+(\.[0-9]+)+$ ]] && _ver_newer "$(bot_version)" "$v" || return 1
+  echo "$v"
+}
+
+# Бот и панель — из канала и без вопросов: вторая половина кнопки «Обновить»
+# (её делает уже новый awg2) и «Обновить бота». Только канал: распакованный
+# архив Тулзы на диске бывает старым, и «обновление» из него откатило бы бота.
+# Та же версия — не трогаем; в канале старее установленной — тоже (force —
+# переустановить всё равно).
+update_code() {
+  local kind cur new installer
+  kind=$(update_code_kind)
+  [[ -n "$kind" ]] || return 0
+  cur=$(bot_version)
+  new=$(update_bot_peek || true)
+  if [[ "${1:-}" != force && -n "$new" && -n "$cur" ]]; then
+    [[ "$new" == "$cur" ]] && { ok "Бот и панель — уже последние ($cur)"; return 0; }
+    _ver_newer "$new" "$cur" && { ok "Бот и панель новее канала ($cur, в канале $new) — не трогаю"; return 0; }
+  fi
+  info "Бот и панель: ${cur:-?} → ${new:-из канала}"
+  mktmp installer -d || return 1
+  installer+="/awg-bot-install.sh"
+  curl -fsSL --connect-timeout 10 --max-time 60 "$BOT_INSTALL_URL" -o "$installer" \
+    || { err "Не скачался установщик бота: $BOT_INSTALL_URL"; return 1; }
+  if [[ "$kind" == web ]]; then
+    grep -q -- '--web-only' "$installer" || { err "В канале $(update_channel_label) нет установщика веб-панели"; return 1; }
+    AWG_REPO_URL="https://github.com/$UPDATE_REPO" bash "$installer" --web-only </dev/null
+  else
+    AWG_REPO_URL="https://github.com/$UPDATE_REPO" bash "$installer" </dev/null
+  fi
 }
 
 # CHANGELOG.md канала (лежит рядом с awg2.sh) → UPDATE_CHANGELOG; напрямую и
@@ -69,19 +130,22 @@ update_changelog_fetch() {
 }
 
 update_available() {  # → версия, если новее текущей
-  local v
-  v=$(awk '{print $1; exit}' "$UPDATE_CACHE" 2>/dev/null)
+  local v=""
+  read -r v _ 2>/dev/null < "$UPDATE_CACHE" || true
   [[ "$v" =~ ^v?[0-9]+\.[0-9]+ ]] || return 1
   (( 10#$(ver_num "$v") > 10#$(ver_num "$VERSION") )) || return 1
   echo "$v"
 }
 
 _update_download() {  # файл
-  local mp url
+  local mp url prog=(-sS)
   url="$UPDATE_URL?nocache=$(date +%s)"
+  # Шкала curl — только в терминале: в журнале задачи (бот, панель) от неё
+  # остаются строки «####»
+  [[ -t 2 ]] && prog=(--progress-bar)
   for mp in "${GH_MIRRORS[@]}"; do
     [[ -n "$mp" ]] && info "Через зеркало ${mp}"
-    curl -fL --connect-timeout 10 --max-time 120 --progress-bar -H 'Cache-Control: no-cache' \
+    curl -fL --connect-timeout 10 --max-time 120 "${prog[@]}" -H 'Cache-Control: no-cache' \
       "${mp}${url}" -o "$1" && return 0
   done
   return 1
@@ -228,6 +292,8 @@ self_install_offer() {
   log_info "awg2 $VERSION_SHOW установлен из $self"
 }
 
+# «Обновить»: awg2, затем бот и панель — по порядку и без вопросов. Откат
+# (в канале версия старше) — по-прежнему только явным «yes».
 do_self_update() {
   local cur_n new_n target="$SCRIPT_PATH"
   [[ -f "$target" ]] || target=$(readlink -f "$0")
@@ -236,14 +302,14 @@ do_self_update() {
   if (( 10#$new_n < 10#$cur_n )); then
     warn "В канале версия старше текущей — это откат"
     read_confirm "${R}  Откатиться до $UPDATE_NEW? (введи yes): ${N}" || return 0
-  elif (( 10#$new_n == 10#$cur_n )); then
-    cmp -s "$target" "$UPDATE_FILE" && { ok "Уже последняя версия"; return 0; }
-    ask_yes "  Версия та же, но файл отличается. Перезаписать? [y/N]: " n || return 0
-  else
-    ask_yes "  Установить $UPDATE_NEW? [Y/n]: " y || return 0
+  elif (( 10#$new_n == 10#$cur_n )) && cmp -s "$target" "$UPDATE_FILE"; then
+    ok "awg2 — уже последняя версия ($VERSION)"
+    update_code || return 1
+    return 0
   fi
   update_install force || return 1
-  # В памяти старый код, а bash дочитывает файл по ходу — продолжать здесь нельзя
+  # В памяти старый код, а bash дочитывает файл по ходу — продолжать здесь
+  # нельзя: бота и панель обновит уже новый awg2 (--post-update)
   info "Перезапускаюсь..."
   exec "$target" --post-update "$VERSION"
 }
@@ -291,6 +357,17 @@ helpers_refresh() {
   local mark="$STATE_DIR/version" stamp="$VERSION_SHOW ${_BUILD_SUM:-}"
   [[ "$(cat "$mark" 2>/dev/null)" == "$stamp" ]] && return 0
   mkdir -p "$STATE_DIR"
+  # Один за раз: после обновления параллельные вызовы API перегенерировали бы
+  # скрипты и правила (DNS, каскады) одновременно. Занято — это уже делает
+  # другой вызов, этот идёт дальше
+  exec 7>>"$STATE_DIR/helpers.lock" || return 0
+  flock -n 7 || { exec 7>&-; return 0; }
+  _helpers_refresh_run "$mark" "$stamp"
+  exec 7>&-
+}
+
+_helpers_refresh_run() {  # отметка штамп
+  local mark="$1" stamp="$2"
   server_exists && expire_install &>/dev/null
   # Исходник модуля в DKMS поставила прежняя версия: без правки автосборка
   # DKMS при обновлении ядра (Ubuntu 7.0.0-38) упала бы
@@ -332,8 +409,19 @@ helpers_refresh() {
   # готовый конфиг сразу, а не при следующем «Включить»
   [[ -f "$XRAY_CONF" ]] && py xray-compat "$XRAY_CONF"
   # Xray прежних версий жил во временных юнитах и перезагрузку не переживал
-  [[ -f "$XRAY_STATE" && ! -f "/etc/systemd/system/$XRAY_UNIT" ]] && ! xray_is_up && rm -f "$XRAY_STATE"
+  [[ -f "$XRAY_STATE" ]] && ! unit_file_exists "$XRAY_UNIT" && ! xray_is_up && rm -f "$XRAY_STATE"
+  # С v1.2.70 у юнитов маршрутов Xray и его tun2socks — условие самого Xray:
+  # юниты заново (режим — по юниту tun2socks), упавший без Xray — не «failed»
+  if unit_file_exists "$XRAY_ROUTING_UNIT"; then
+    _xray_write_units "$(unit_file_exists "$XRAY_TUN_UNIT" && echo tun2socks || echo native)" &>/dev/null
+    [[ -f "$XRAY_STATE" ]] || systemctl reset-failed "$XRAY_ROUTING_UNIT" &>/dev/null
+  fi
   wgobf_installed && _wgobf_write_service_files
+  # С v1.2.72 клиенты в туннеле видят соседей: правило «к клиентам — по main»
+  # ставит подъём туннеля, а уже работающему — сразу
+  if grep -qE "lookup [0-9]+\$" <<< "$(ip rule show 2>/dev/null)"; then
+    rt_local_rule "$(server_net 2>/dev/null)" "$(wgobf_get NET 2>/dev/null)"
+  fi
   # Веб-панель: скрипт правила доступа и его запуск в юните — до старта панели
   if web_installed; then _web_fw_emit && web_write_unit; fi
   echo "$stamp" > "$mark"
@@ -344,13 +432,15 @@ do_update_menu() {
   local c upd
   while true; do
     echo ""
-    hdr "Обновление скрипта"
+    hdr "Обновление"
     echo -e "  Версия : ${W}$VERSION_SHOW${N}"
     echo -e "  Канал  : $([[ "$UPDATE_CHANNEL" == beta ]] && echo -e "${Y}бета${N}" || echo -e "${G}стабильный${N}") ${D}($UPDATE_REPO)${N}"
     upd=$(update_available || true)
     [[ -n "$upd" ]] && echo -e "  Доступна: ${G}$upd${N}"
     echo ""
-    echo -e "  ${C}1)${N} Обновить скрипт"
+    upd=$(update_bot_available || true)
+    [[ -n "$upd" ]] && echo -e "  Бот и панель: ${W}$(bot_version)${N} → ${G}$upd${N}"
+    echo -e "  ${C}1)${N} Обновить ${D}— awg2, затем бот и панель${N}"
     if [[ "$UPDATE_CHANNEL" == beta ]]; then echo -e "  ${C}2)${N} Вернуться на стабильный канал"
     else echo -e "  ${C}2)${N} Бета-канал ${D}(ранние сборки)${N}"; fi
     echo -e "  ${W}0)${N} ← Назад"

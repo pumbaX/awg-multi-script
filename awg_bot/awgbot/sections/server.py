@@ -19,8 +19,7 @@ act = ui.Actions(router, "srv")
 mod = ui.Actions(router, "mod")
 
 PROFILE = {"lite": "AmneziaVPN", "pro": "Мощный", "standard": "Standard"}
-DNS = [("Cloudflare", "1.1.1.1, 1.0.0.1"), ("Google", "8.8.8.8, 8.8.4.4"),
-       ("Quad9", "9.9.9.9, 149.112.112.112"), ("Яндекс", "77.88.8.8, 77.88.8.1")]
+DNS = ui.CLIENT_DNS
 DOMAIN_RE = re.compile(r"^(?=.{4,253}$)([A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}$")
 
 

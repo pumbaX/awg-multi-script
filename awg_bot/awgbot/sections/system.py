@@ -93,16 +93,19 @@ async def update_screen(cb: CallbackQuery, state: FSMContext, arg: str = "") -> 
 
 
 async def _render_update(target: ui.Target, d: dict, latest: str, checked: bool = False) -> None:
-    beta = d.get("channel") == "beta"
-    text = (f"<b>⬆️ Обновление AWG Toolza</b>\n\nУстановлена: <b>{esc(d.get('version', '?'))}</b>\n"
-            f"Канал: {'бета — ранние сборки' if beta else 'стабильный'}")
-    if latest:
-        text += f"\nДоступна: <b>{esc(latest)}</b>"
-    elif checked:
+    # Одна кнопка «Обновить»: awg2, затем бот и панель — новое у любого из них
+    beta, bot_new = d.get("channel") == "beta", str(d.get("bot_available") or "")
+    text = (f"<b>⬆️ Обновление AWG Toolza</b>\n\nawg2: <b>{esc(d.get('version', '?'))}</b>"
+            + (f" → <b>{esc(latest)}</b>" if latest else "")
+            + (f"\n{'Бот и панель' if d.get('code') == 'bot' else 'Панель'}: <b>{esc(d.get('bot') or '?')}</b>"
+               + (f" → <b>{esc(bot_new)}</b>" if bot_new else "") if d.get("code") else "")
+            + f"\nКанал: {'бета — ранние сборки' if beta else 'стабильный'}")
+    if checked and not latest and not bot_new:
         text += "\nОбновлений нет."
-    text += "\n\n<i>♻️ Переустановить — заново из текущего канала, даже без новой версии</i>"
+    text += ("\n\n<i>⬆️ Обновить — awg2, затем бот и панель, по порядку; бот перезапустится и покажет итог здесь"
+             "\n♻️ Переустановить — всё заново из текущего канала, даже без новой версии</i>")
     await ui.render(target, text, ui.kb(
-        ("⬆️ Обновить", upd.data("go")) if latest else None,
+        ("⬆️ Обновить", upd.data("go")) if latest or bot_new else None,
         ("📋 Что нового", upd.data("notes")),
         ("🔎 Проверить", upd.data("check")),
         ("♻️ Переустановить", upd.data("force")),
@@ -157,23 +160,20 @@ async def _notes(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     await ui.render(cb, text, ui.kb(("⬆️ Обновить", upd.data("go")) if d.get("newer") else None, ui.back("upd")))
 
 
-AFTER_UPDATE = [("⬆️ Обновить бота", "botm:update")]
-
-
 @upd("go")
 async def _go(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    await jobs.start(cb, "Обновление awg2", "update", "install", back_to="upd", ok_buttons=AFTER_UPDATE)
+    await jobs.start(cb, "Обновление AWG Toolza", "update", "install", back_to="upd")
 
 
 @upd("force")
 async def _force(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    await ui.confirm(cb, "Поставить версию из канала поверх текущей? Если в канале версия старше — это откат.",
+    await ui.confirm(cb, "Поставить awg2, бота и панель из канала поверх текущих? Если в канале версия старше — это откат.",
                      ("♻️ Переустановить", upd.data("forceok")), "upd")
 
 
 @upd("forceok")
 async def _force_ok(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    await jobs.start(cb, "Переустановка awg2", "update", "install", "force", back_to="upd", ok_buttons=AFTER_UPDATE)
+    await jobs.start(cb, "Переустановка AWG Toolza", "update", "install", "force", back_to="upd")
 
 
 @upd("ch")

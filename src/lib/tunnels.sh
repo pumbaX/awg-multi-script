@@ -114,9 +114,9 @@ tunnel_peers_forget() {
 # Функции ниже работают и в служебных скриптах (emit_script), поэтому
 # опираются только на константы и базовые помощники.
 RT_FUNCS=(valid_ip valid_cidr conf_iface_get server_net ipt_add ipt_ins ipt_del
-          ipt_del_grep ipt_del_tagged rp_filter_loose rt_fw_up rt_fw_down rt_up rt_down
+          ipt_del_grep ipt_del_tagged rp_filter_loose rt_local_rule rt_fw_up rt_fw_down rt_up rt_down
           rt_rules_clear rt_rules_file rt_fail_name rt_fail_mode rt_fail_route rt_tunnel_on rt_table_live rt_release_held
-          SERVER_CONF AWG_IF WGOBF_IF WGOBF_STATE TUNFAIL_CONF TUNFAIL_LOG WARP_STATE XRAY_STATE
+          RT_LOCAL_PRIO SERVER_CONF AWG_IF WGOBF_IF WGOBF_STATE TUNFAIL_CONF TUNFAIL_LOG WARP_STATE XRAY_STATE
           EXITS_STATE T2S_UNIT T2S_TABLE WARP_TABLE XRAY_TABLE EXITS_TABLE EXITS_TABLE_BASE EXITS_TABLE_MAX)
 
 # ── Если туннель упал ─────────────────────────────────────
@@ -197,6 +197,21 @@ rt_rules_file() {  # файл таблица
   return 0
 }
 
+# Трафик к самим клиентам VPN (подсети awg0 и wgobf0) — по main, мимо таблиц
+# туннелей: иначе клиент в туннеле не достучится до соседа, а ответ соседу
+# уйдёт в туннель. suppress_prefixlength 0 — маршрут по умолчанию из main не
+# берётся: нет интерфейса клиентов — пакет идёт дальше по правилам, как раньше.
+rt_local_rule() {  # подсеть...
+  local net rules
+  rules=$(ip rule show 2>/dev/null)
+  for net in "$@"; do
+    valid_cidr "$net" || continue
+    [[ "$rules" == *"to $net lookup main suppress_prefixlength 0"* ]] && continue
+    ip rule add to "$net" lookup main suppress_prefixlength 0 priority "$RT_LOCAL_PRIO" || true
+  done
+  return 0
+}
+
 # NAT и FORWARD между awg0 и туннелем. Правила помечены «awg2-tun-<dev>».
 rt_fw_up() {  # устройство [nonat]
   local dev="$1" net wnet tag="awg2-tun-$1"
@@ -204,6 +219,7 @@ rt_fw_up() {  # устройство [nonat]
   # Подсеть WG + обфускатора: его MASQUERADE («всё, что не в wgobf0») стоит в конце
   wnet=$(sed -n 's/^NET=//p' "$WGOBF_STATE" 2>/dev/null | head -1)
   valid_cidr "$wnet" || wnet=""
+  rt_local_rule "$net" "$wnet"
   # nonat — устройство должно видеть адреса клиентов (inbound tun Xray
   # выбирает выход клиента по его адресу); клиентам обфускатора — RETURN до их NAT
   if [[ "${2:-}" == nonat ]]; then

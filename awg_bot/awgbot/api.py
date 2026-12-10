@@ -12,9 +12,12 @@ job_start возвращает id, job_status — состояние и новы
 from __future__ import annotations
 
 import asyncio
+import collections
+import contextvars
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -47,7 +50,7 @@ class Result:
 # задача) сбрасывает кэш, так что после изменений данные свежие.
 CACHE_TTL = float(os.environ.get("AWG_API_CACHE_TTL", 5))
 CACHED = {("status",), ("version",), ("server", "info"), ("tunnels", "status"), ("xray", "status"),
-          ("exits", "status"), ("warp", "status"), ("dns", "status"), ("t2s", "status"), ("wgobf", "status"),
+          ("exits", "status"), ("warp", "status"), ("warp", "countries"), ("dns", "status"), ("t2s", "status"), ("wgobf", "status"),
           ("clients", "list"), ("bot", "status"), ("cert", "status"), ("update", "status"), ("mimicry",),
           ("traffic", "daily"), ("backup", "list"), ("entry", "list")}
 _cache: dict[tuple[str, ...], tuple[float, "Result"]] = {}
@@ -102,13 +105,53 @@ def _inflight_done(key: tuple[str, ...], task: "asyncio.Task[Result]") -> None:
         task.exception()            # прочитано: без «Task exception was never retrieved»
 
 
-async def call(*args: Any, stdin: str | bytes | None = None,
-               timeout: float = DEFAULT_TIMEOUT, env: dict[str, str] | None = None) -> Result:
+# ── Замер скорости ────────────────────────────────────────
+# Сколько думает awg2: по командам (первые два слова — без имён клиентов и
+# адресов) с запуска бота, последние вызовы, и для заголовка Server-Timing —
+# вызовы текущего запроса панели (REQ_TIMINGS ставит обёртка запроса).
+REQ_TIMINGS: contextvars.ContextVar[list | None] = contextvars.ContextVar("awg2_timings", default=None)
+_stats: dict[str, list] = {}            # команда → [вызовов, всего мс, максимум мс, последний мс, из кэша]
+_recent: collections.deque = collections.deque(maxlen=40)   # (unix-время, команда, мс)
+STARTED = time.time()
+
+
+def perf_key(args: tuple | list) -> str:
+    return " ".join(str(a) for a in list(args)[:2])
+
+
+def _stat(key: str) -> list:
+    return _stats.setdefault(key, [0, 0.0, 0.0, 0.0, 0])
+
+
+def perf_stats() -> list[dict]:
+    """Команды awg2 с запуска бота — больше всего времени сверху."""
+    rows = [{"cmd": k, "n": n, "avg": round(tot / n) if n else 0, "max": round(mx), "last": round(last), "hits": hits}
+            for k, (n, tot, mx, last, hits) in _stats.items()]
+    return sorted(rows, key=lambda r: -(r["avg"] * r["n"]))
+
+
+def perf_recent() -> list[dict]:
+    return [{"at": int(t), "cmd": k, "ms": round(ms)} for t, k, ms in reversed(_recent)]
+
+
+async def call(*args: Any, stdin: str | bytes | None = None, timeout: float = DEFAULT_TIMEOUT,
+               env: dict[str, str] | None = None, fresh: bool = False) -> Result:
     """awg2 api АРГУМЕНТЫ... → Result. Не бросает исключений. Чтения из
     CACHED отдаются из кэша CACHE_TTL секунд, записи его сбрасывают.
-    env — добавочные переменные окружения awg2 (вызов тогда мимо кэша)."""
+    env — добавочные переменные окружения awg2 (вызов тогда мимо кэша);
+    fresh — мимо кэша (замер скорости)."""
+    t0, how = time.monotonic(), []
+    r = await _call(args, stdin, timeout, env, fresh, how)
+    took = REQ_TIMINGS.get()
+    if took is not None:
+        took.append((perf_key(args), (time.monotonic() - t0) * 1000, how[0] if how else ""))
+    return r
+
+
+async def _call(args: tuple, stdin: str | bytes | None, timeout: float, env: dict[str, str] | None,
+                fresh: bool, how: list) -> Result:
     key = tuple(str(a) for a in args)
-    if stdin is not None or env or not _cacheable(key) or CACHE_TTL <= 0:
+    if stdin is not None or env or fresh or not _cacheable(key) or CACHE_TTL <= 0:
         if _writes(key):
             invalidate()
         r = await _run(*args, stdin=stdin, timeout=timeout, env=env)
@@ -118,6 +161,8 @@ async def call(*args: Any, stdin: str | bytes | None = None,
     hit = _cache.get(key)
     loop = asyncio.get_running_loop()
     if hit and loop.time() - hit[0] < CACHE_TTL:
+        how.append("cache")
+        _stat(perf_key(args))[4] += 1
         return hit[1]
     # Общий вызов — отдельная задача: отмена одного из ждущих (закрыли экран,
     # тайм-аут обработчика) не отменяет его остальным — раньше CancelledError
@@ -127,11 +172,119 @@ async def call(*args: Any, stdin: str | bytes | None = None,
         task = asyncio.ensure_future(_cached_run(key, args, timeout, _gen))
         _inflight[key] = task
         task.add_done_callback(lambda t, k=key: _inflight_done(k, t))
+    else:
+        how.append("shared")            # тот же вызов уже идёт — ждём его, а не запускаем второй
     return await asyncio.shield(task)
 
 
+async def direct(*args: Any, timeout: float = DEFAULT_TIMEOUT) -> Result:
+    """Один запуск awg2 — мимо кэша и пакета (замер «по одному»)."""
+    return await _run(*args, timeout=timeout, batch=False)
+
+
 async def _run(*args: Any, stdin: str | bytes | None = None,
-               timeout: float = DEFAULT_TIMEOUT, env: dict[str, str] | None = None) -> Result:
+               timeout: float = DEFAULT_TIMEOUT, env: dict[str, str] | None = None, batch: bool = True) -> Result:
+    t0 = time.monotonic()
+    try:
+        if batch and stdin is None and not env and _batchable(args):
+            return await _batched(args, timeout)
+        return await _run_proc(args, stdin, timeout, env)
+    finally:
+        ms, key = (time.monotonic() - t0) * 1000, perf_key(args)
+        s = _stat(key)
+        s[0] += 1
+        s[1] += ms
+        s[2] = max(s[2], ms)
+        s[3] = ms
+        _recent.append((time.time(), key, ms))
+
+
+# ── Пакет ─────────────────────────────────────────────────
+# Читающие вызовы, пришедшие почти разом (обзор шлёт 6–7 запросов, каждый —
+# свои сводки), уходят в awg2 одним запуском: awg2 api batch A -- B -- C.
+# Запуск awg2 дороже самих сводок: на одном ядре 8 отдельных вызовов ждали
+# 4,6 с, из них 3,4 с — запуски. awg2 без batch (старый) — по одному, как раньше.
+BATCH_WINDOW = float(os.environ.get("AWG_API_BATCH_MS", 15)) / 1000
+BATCH_MAX = 12
+# Только то, что и awg2 считает чтением (иначе он откажет пакету — тогда по одному).
+# warp status — тоже: ответ Cloudflare он помнит 2 минуты, а экран «Туннели» ждёт
+# его вместе с остальными; отдельный запуск awg2 на одном ядре — лишние 0,3 с
+BATCHABLE = CACHED | {("log",), ("traffic", "now"), ("wgobf", "clients"), ("diag", "status"), ("tunnels", "clients"),
+                      ("amnezia", "status")}
+_batch_q: list[tuple[tuple, float, "asyncio.Future[Result]"]] = []
+_batch_timer: "asyncio.TimerHandle | None" = None
+_batch_on = True                    # awg2 знает batch; ответ «Неизвестная команда» — выключается до перезапуска бота
+
+
+def _batchable(args: tuple) -> bool:
+    key = tuple(str(a) for a in args)
+    return (_batch_on and BATCH_WINDOW > 0 and (key[:2] in BATCHABLE or key[:1] in BATCHABLE)
+            and "--" not in key)
+
+
+async def _batched(args: tuple, timeout: float) -> Result:
+    global _batch_timer
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[Result] = loop.create_future()
+    _batch_q.append((args, timeout, fut))
+    if len(_batch_q) >= BATCH_MAX:
+        _batch_flush()
+    elif _batch_timer is None:
+        _batch_timer = loop.call_later(BATCH_WINDOW, _batch_flush)
+    return await asyncio.shield(fut)
+
+
+def _batch_flush() -> None:
+    global _batch_timer
+    if _batch_timer is not None:
+        _batch_timer.cancel()
+        _batch_timer = None
+    items = _batch_q[:]
+    _batch_q.clear()
+    if items:
+        task = asyncio.ensure_future(_batch_run(items))
+        _tasks.add(task)
+        task.add_done_callback(_tasks.discard)
+
+
+_tasks: set = set()
+
+
+async def _batch_run(items: list) -> None:
+    try:
+        await _batch_run_inner(items)
+    except Exception as e:                                     # noqa: BLE001
+        log.exception("пакет awg2")
+        for _, _, fut in items:     # ждущие не висят: каждому — ошибка
+            if not fut.done():
+                fut.set_result(Result(False, 1, error=f"сбой пакетного вызова awg2: {e}"))
+
+
+async def _batch_run_inner(items: list) -> None:
+    global _batch_on
+    results: list[Result] | None = None
+    if len(items) > 1:
+        argv: list[str] = []
+        for args, _, _ in items:
+            argv += [str(a) for a in args] + ["--"]
+        r = await _run_proc(("batch", *argv[:-1]), None, max(t for _, t, _ in items), None)
+        if r.ok and isinstance(r.data, list) and len(r.data) == len(items) and all(isinstance(x, dict) for x in r.data):
+            results = [_result(x, 1) for x in r.data]
+        else:
+            if "batch" in (r.error or "") or "Неизвестная команда" in (r.error or ""):
+                _batch_on = False
+                log.info("awg2 не знает пакетный вызов — вызовы по одному")
+            else:
+                log.warning("пакет awg2 не удался (%s) — вызовы по одному", r.error or r.rc)
+    if results is None:
+        results = list(await asyncio.gather(*(_run_proc(args, None, t, None) for args, t, _ in items)))
+    for (_, _, fut), res in zip(items, results):
+        if not fut.done():
+            fut.set_result(res)
+
+
+async def _run_proc(args: tuple, stdin: str | bytes | None, timeout: float,
+                    env: dict[str, str] | None) -> Result:
     argv = [AWG2, "api", *(str(a) for a in args)]
     data = stdin.encode() if isinstance(stdin, str) else stdin
     try:
@@ -166,10 +319,15 @@ async def _run(*args: Any, stdin: str | bytes | None = None,
     if not isinstance(env, dict):
         log.warning("awg2 api %s: JSON-ответ не является объектом", args[:2])
         return Result(False, proc.returncode or 1, error="awg2 вернул некорректный JSON-ответ")
+    return _result(env, proc.returncode or 1)
+
+
+def _result(env: dict, rc_fail: int) -> Result:
+    """Ответ awg2 (объект ok/rc/data/log/error) → Result."""
     try:
         rc = int(env.get("rc") or 0)
     except (TypeError, ValueError, OverflowError):
-        rc = proc.returncode or 1
+        rc = rc_fail
     log_text = env.get("log") if isinstance(env.get("log"), str) else ""
     error = env.get("error") if isinstance(env.get("error"), str) else ""
     # Только JSON true означает успех: bool("false") в Python было бы True,
@@ -224,6 +382,11 @@ async def job_start(*args: Any, stdin: str | bytes | None = None) -> Result:
     """Запуск задачи. data.id — её номер."""
     invalidate()
     return await call("job", "start", *args, stdin=stdin, timeout=60)
+
+
+async def job_stop(job_id: str) -> Result:
+    """Отменить задачу (awg2 прерывает только поиск и диагностику)."""
+    return await call("job", "stop", job_id, timeout=30)
 
 
 async def job_status(job_id: str, offset: int = 0) -> Result:

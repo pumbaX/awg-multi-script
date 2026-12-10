@@ -80,6 +80,7 @@ XRAY_TABLE=201
 EXITS_TABLE=202
 EXITS_TABLE_BASE=210
 EXITS_TABLE_MAX=249
+RT_LOCAL_PRIO=80        # «к клиентам VPN — по main»: раньше РФ-правил (85, 90) и таблиц туннелей
 
 WARP_IF="warp0"
 WARP_DIR="/etc/wgcf"
@@ -97,6 +98,14 @@ WARP_HEALTH_RETRY="/tmp/awg-warp-retry"     # попыток вернуть WARP
 WARPSCOUT_BIN="/usr/local/bin/warpscout"
 WARPSCOUT_DIR="/etc/warpscout"
 WARPSCOUT_ACCOUNT="$WARPSCOUT_DIR/warpscout-account.json"
+WARPSCOUT_FOUND="$WARPSCOUT_DIR/found.conf"      # конфиг лучшего узла от сканера (-conf), до переноса в профиль
+WARP_SCOUT_COUNTRY="$WARP_DIR/scout-country"     # страна последнего поиска узла: её держит и автопилот
+WARP_AUTOPILOT="$WARP_DIR/autopilot"             # есть файл — автопилот: WARP молчит — сначала другой узел
+WARP_AUTOPILOT_LAST="/tmp/awg-warp-autopilot"    # время последней попытки автопилота (не чаще раза в 30 минут)
+WARP_AUTOPILOT_GAP=1800
+WARP_WIDE_SAMPLE=15                              # широкий поиск в стране: адресов из каждой подсети (обычно 5)
+WARP_WIDE_TIME=60                                # и не дольше минуты
+WARP_JUNK_TIME=600                               # перебор параметров find-junk — не дольше, секунд
 USQUE_DIR="/etc/usque"
 USQUE_CONF="$USQUE_DIR/config.json"
 USQUE_BIN="/usr/local/bin/usque"
@@ -176,6 +185,18 @@ EXPIRE_BIN="/usr/local/bin/awg2-expire-check"
 EXPIRE_STATE_DIR="/var/lib/awg2-expire"
 EXPIRE_LOG="/var/log/awg2-expire.log"
 EXPIRE_SUSPEND_IP="127.0.0.2/32"
+
+# DNS в конфигах клиентов (AWG и WG + обфускатор) — тот же список в боте
+# (ui.CLIENT_DNS) и в панели (CLIENT_DNS); первый — по умолчанию
+CLIENT_DNS=(
+  "Cloudflare|1.1.1.1, 1.0.0.1"
+  "Google|8.8.8.8, 8.8.4.4"
+  "Quad9|9.9.9.9, 149.112.112.112"
+  "DNS4EU|86.54.11.1, 86.54.11.13"
+  "OpenDNS|208.67.222.222, 208.67.220.220"
+  "AdGuard|94.140.14.14, 94.140.15.15"
+  "Control D|76.76.2.0, 76.76.10.0"
+)
 TRAFFIC_DB="$STATE_DIR/traffic.json"          # трафик клиентов по дням (таймер сроков)
 
 # ── WG + обфускатор ───────────────────────────────────────

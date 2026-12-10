@@ -100,13 +100,26 @@ kernel_gap() {
 # others — без работающего ядра (о нём говорит reboot_reason).
 kernel_gap_line() {  # [others]
   local skip=""
+  if [[ -n "${_KF_ON:-}" && -z "${1:-}" ]]; then [[ -n "$_KF_GAP" ]] && echo "$_KF_GAP"; return 0; fi
   [[ "${1:-}" == others ]] && skip=$(uname -r)
   kernel_gap | awk -v r="$skip" 'r == "" || $1 != r' | sed 's/ нет-заголовков$/ (нет заголовков)/' | paste -sd, - | sed 's/,/, /g'
+}
+
+# Ядро и модуль в читающем вызове API — один раз (_kfacts_load): сводка и
+# server info в одном пакете считали одно и то же дважды, а это modinfo по
+# каждому ядру, sort и stat. Между вызовами не помнится — устареть не может
+_KF_ON="" _KF_REBOOT="" _KF_GAP="" _KF_NEW=""
+_kfacts_load() {
+  local r g n
+  [[ -n "${API_RO:-}" && -z "$_KF_ON" ]] || return 0
+  r=$(reboot_reason); g=$(kernel_gap_line); n=$(kernel_ready_new)
+  _KF_REBOOT="$r" _KF_GAP="$g" _KF_NEW="$n" _KF_ON=1
 }
 
 # Почему нужна перезагрузка (сервера или модуля). Пусто — не нужна.
 reboot_reason() {
   local running newest
+  if [[ -n "${_KF_ON:-}" ]]; then [[ -n "$_KF_REBOOT" ]] && echo "$_KF_REBOOT"; return 0; fi
   running=$(uname -r)
   if ! mod_loaded; then
     mod_built_for "$running" && echo "модуль собран, но не загружен (поможет modprobe)" \
@@ -624,6 +637,7 @@ kfix_failed() {
 # уже собран: остаётся перезагрузиться
 kernel_ready_new() {
   local running newest
+  if [[ -n "${_KF_ON:-}" ]]; then [[ -n "$_KF_NEW" ]] && echo "$_KF_NEW"; return 0; fi
   running=$(uname -r); newest=$(installed_kernels | tail -1)
   [[ -n "$newest" && "$newest" != "$running" ]] || return 0
   [[ "$(printf '%s\n%s\n' "$running" "$newest" | sort -V | tail -1)" == "$newest" ]] || return 0

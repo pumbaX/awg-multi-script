@@ -10,7 +10,8 @@
 # после добавления ноды ничего не ломает.
 #
 # exits_state: «active|inactive», mode=all|peers, balancer=single|ecmp, single_exit=,
-# order= (запасные ноды общего выхода по порядку, через запятую)
+# order= (запасные ноды общего выхода по порядку, через запятую),
+# new=off|shared (выход новых клиентов в режиме «выбранные»; пусто — напрямую)
 # exits_peers.list: «IP» — общий выход, «IP|нода» — персональная нода.
 #
 # Сторож (awg2-exits-health.timer, раз в 30 с) пробует выход в интернет через
@@ -61,22 +62,23 @@ exits_up_nodes() {
 
 exits_state_get() { sed -n "s/^$1=//p" "$EXITS_STATE" 2>/dev/null | head -1; }
 
-# exits_state_set ключ значение ... — ключи: state mode balancer single_exit
+# exits_state_set ключ значение ... — ключи: state mode balancer single_exit order new
 exits_state_set() {
-  local st mode bal single order
+  local st mode bal single order new
   st=$(head -1 "$EXITS_STATE" 2>/dev/null || true)
   [[ "$st" == active ]] || st=inactive
   mode=$(exits_state_get mode); bal=$(exits_state_get balancer); single=$(exits_state_get single_exit)
-  order=$(exits_state_get order)
+  order=$(exits_state_get order); new=$(exits_state_get new)
   while (( $# >= 2 )); do
     case "$1" in
       state) st="$2" ;; mode) mode="$2" ;; balancer) bal="$2" ;; single_exit) single="$2" ;; order) order="$2" ;;
+      new) new="$2" ;;
     esac
     shift 2
   done
   mkdir -p "$EXITS_DIR"
-  printf '%s\nmode=%s\nbalancer=%s\nsingle_exit=%s\norder=%s\n' "$st" "${mode:-all}" "${bal:-single}" "$single" "$order" \
-    | write_file "$EXITS_STATE" 600
+  printf '%s\nmode=%s\nbalancer=%s\nsingle_exit=%s\norder=%s\nnew=%s\n' "$st" "${mode:-all}" "${bal:-single}" "$single" \
+    "$order" "${new:-off}" | write_file "$EXITS_STATE" 600
 }
 
 exits_table_for() {  # нода → номер персональной таблицы
@@ -692,6 +694,34 @@ exits_client() {
   ok "$1: ${2/shared/общий выход}"
 }
 
+# Выход новых клиентов в режиме «выбранные»: off — напрямую (как раньше),
+# shared — сразу на общий выход, без поиска клиента в списке. В режиме «все»
+# новые и так идут через ноды.
+exits_new_get() { [[ "$(exits_state_get new)" == shared ]] && echo shared || echo off; }
+
+exits_new() {  # off|shared
+  case "${1:-}" in off|shared) ;; *) err "Новые клиенты: off | shared"; return 1 ;; esac
+  exits_state_set new "$1"
+  ok "Новые клиенты: $([[ "$1" == shared ]] && echo "через общий выход" || echo "напрямую")"
+}
+
+# Новый клиент (client_add): «выбранные» и new=shared — в список и сразу правило
+# на общий выход, без перезапуска маршрутов (пачка из 200 клиентов — не 200
+# перезапусков). Правило — только когда маршруты ведут клиентов: есть живая нода
+# или «блокировать». Нет и «напрямую» — правил нет ни у кого; поднимется нода —
+# сторож соберёт их по списку, этого клиента тоже.
+exits_new_client() {  # ip
+  local ip="$1"
+  valid_ip "$ip" || return 0
+  [[ "$(exits_state_get mode)" == peers && "$(exits_new_get)" == shared ]] || return 0
+  peers_add "$EXITS_PEERS" "$ip"
+  exits_is_up || return 0
+  [[ -n "$(exits_live_nodes)" || "$(rt_fail_mode exits)" == block ]] || return 0
+  ip rule show 2>/dev/null | grep -qE "from ${ip//./\\.} lookup " && return 0
+  ip rule add from "$ip" lookup "$EXITS_TABLE" priority "$EXITS_TABLE" 2>/dev/null || true
+  return 0
+}
+
 # exits_mode all|peers — кого вести через ноды, не включая и не выключая их
 exits_mode() {
   [[ "${1:-}" == all || "${1:-}" == peers ]] || { err "Режим: all | peers"; return 1; }
@@ -755,10 +785,12 @@ exits_peers_menu() {
     echo -e "  ${C}e)${N} Назначить ноду"
     echo -e "  ${C}a)${N} Все через exit-ноды"
     echo -e "  ${C}n)${N} Все напрямую"
+    echo -e "  ${C}w)${N} Новые клиенты: ${W}$([[ "$(exits_new_get)" == shared ]] && echo "через общий выход" || echo "напрямую")${N} ${D}— переключить${N}"
     echo -e "  ${W}0)${N} ← Назад"
-    read_choice c "${C}  Номер — вкл/выкл: ${N}" 0 "${#rows[@]}" 0 "e|a|n"
+    read_choice c "${C}  Номер — вкл/выкл: ${N}" 0 "${#rows[@]}" 0 "e|a|n|w"
     case "$c" in
       0) return 0 ;;
+      w) exits_new "$([[ "$(exits_new_get)" == shared ]] && echo off || echo shared)"; continue ;;
       a) peers_all "$EXITS_PEERS" ;;          # свои ноды клиентов остаются
       n) : > "$EXITS_PEERS" ;;
       e) read_choice sel "${C}  Номер клиента: ${N}" 1 "${#rows[@]}"
@@ -777,6 +809,7 @@ exits_status() {
   if exits_is_up; then
     mode=$(exits_state_get mode); bal=$(exits_state_get balancer)
     echo -e "  Маршруты  : ${G}● включены${N} — $([[ "$mode" == peers ]] && echo "выборочно, $(n=$(grep -c . "$EXITS_PEERS" 2>/dev/null); echo "${n:-0}") кл." || echo "все клиенты")"
+    [[ "$mode" == peers ]] && echo -e "  Новые     : $([[ "$(exits_new_get)" == shared ]] && echo "через общий выход" || echo "напрямую")"
     if [[ "$bal" == ecmp ]]; then echo -e "  Балансир  : ECMP"
     else echo -e "  Балансир  : одна нода, по порядку: $(exits_order | paste -sd' ' | sed 's/ / → /g')"; fi
     now=$(exits_shared_now)
