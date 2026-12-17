@@ -2983,7 +2983,8 @@ async def run():
 
     print("Подписка Xray")
     XS = {"set": False, "site": "", "insecure": False, "title": "", "count": 0, "skipped": 0, "updated": 0, "checked": 0,
-          "error": "", "every": 6, "next": 0, "up": 0, "down": 0, "total": 0, "expire": 0}
+          "error": "", "every": 6, "next": 0, "up": 0, "down": 0, "total": 0, "expire": 0,
+          "app": "auto", "got": "", "app_label": "Авто", "hwid": False, "headers": []}
     xs_jobs = []
 
     async def xs_call(*args, **kw):
@@ -3005,6 +3006,7 @@ async def run():
     text, buttons = screen(await press("xs"))
     chk("подписки нет: что это, «➕ Задать адрес», назад в Xray",
         "⚪️ Подписка не задана" in text and ("➕ Задать адрес", "xs:set") in buttons and ("◀️ Назад", "xr") in buttons
+        and ("📱 Приложение", "xs:app") in buttons and "Приложение:" not in text
         and not any(d in ("xs:upd", "xs:off") for _, d in buttons), [text, buttons])
     await press("xs:set")
     TOKEN = "https://sub.example.org/sub/SECRETTOKEN42"
@@ -3036,8 +3038,29 @@ async def run():
         "sub.example.org" in text and "Мой &lt;VPN&gt;" in text and "серверов 4 (пропущено 1)" in text
         and "раз в 12 ч" in text and "Трафик: 10.0 ГБ из 10.0 ГБ ⚠️" in text and "Действует до" in text and "⚠️" in text
         and "ответил ошибкой 404" in text and "SECRETTOKEN42" not in text, text)
-    chk("кнопки: обновить, сменить адрес, балансировщик (серверов несколько), убрать",
-        [d for _, d in buttons] == ["xs:upd", "xs:set", "xr:bal", "xs:off", "xr"], buttons)
+    chk("кнопки: обновить, сменить адрес, приложение, балансировщик (серверов несколько), убрать",
+        [d for _, d in buttons] == ["xs:upd", "xs:set", "xs:app", "xr:bal", "xs:off", "xr"], buttons)
+    XS.update(app="auto", got="happ-hwid", app_label="Авто → Happ iOS + HWID", hwid=True,
+              headers=["User-Agent: Happ/5.5.0/ios/1797000000", "X-Device-OS: iOS", "X-HWID: 1a2b…", "X-Tag: <b>"])
+    text, buttons = screen(await press("xs"))
+    chk("на экране подписки — чем она скачана", "📱 Приложение: Авто → Happ iOS + HWID" in text, text)
+    text, buttons = screen(await press("xs:app"))
+    chk("экран приложения: что подобрано, заголовки (экранированы), про HWID; выбор с отметкой текущего, свои, назад",
+        "Авто → Happ iOS + HWID" in text and "X-HWID: 1a2b…" in text and "&lt;b&gt;" in text and "HWID" in text
+        and [d for _, d in buttons] == ["xs:ap:auto", "xs:ap:v2rayn", "xs:ap:happ", "xs:ap:incy", "xs:hdr", "xs"]
+        and buttons[0][0] == "✅ 🤖 Авто", [text, buttons])
+    xs_jobs.clear()
+    await press("xs:ap:happ")
+    await press("xs:ap:evil")
+    chk("выбор приложения — задачей awg2; чужой вариант — не уходит", xs_jobs == [(("xray", "sub", "app", "happ"), None)], xs_jobs)
+    await press("xs:hdr")
+    HDR = "User-Agent: MyApp/1.0\nX-Token: SECRETHDR"
+    await say(HDR)
+    chk("свои заголовки: сообщение удалено, в awg2 — задачей через stdin",
+        LAST_SAID[0] in SESSION.deleted and xs_jobs[-1] == (("xray", "sub", "app", "custom"), HDR + "\n"), xs_jobs)
+    fsm = await DP.storage.get_data(key=StorageKey(bot_id=BOT.id, chat_id=OWNER.id, user_id=OWNER.id))
+    chk("заголовки в памяти бота не остались", "SECRETHDR" not in json.dumps(fsm, ensure_ascii=False), fsm)
+    XS.update(app="auto", got="", app_label="Авто", hwid=False, headers=[])
     xs_jobs.clear()
     await press("xs:upd")
     text, buttons = screen(await press("xs:off"))

@@ -2101,7 +2101,9 @@ def cmd_xray_sub_parse(body, out):
         die("по адресу — веб-страница, а не подписка: нужен адрес подписки (ссылка «для приложения»)")
     if re.match(r"(proxies|proxy-groups|port|mixed-port)\s*:", head) or "\nproxies:" in text[:4096]:
         die("это подписка Clash — нужна подписка ссылками (v2rayN) или JSON Xray")
-    pairs, skipped, notes, fmt = [], 0, [], ""
+    # stubs — имена пропущенных записей: у провайдера, который не признал
+    # приложение, вместо серверов заглушки с текстом («Обновите приложение»)
+    pairs, skipped, notes, fmt, stubs = [], 0, [], "", []
     if head[0] in "[{":
         try:
             data = json.loads(text)
@@ -2124,6 +2126,8 @@ def cmd_xray_sub_parse(body, out):
             continue
         if not ln.startswith(SUB_SCHEMES):
             skipped += 1
+            if "://" in ln:
+                stubs.append(_sub_link_name(ln))
             if "://" in ln and len(notes) < 5:
                 notes.append("пропущено: %s://…" % _sub_name(ln.split("://", 1)[0], 16))
             continue
@@ -2133,15 +2137,18 @@ def cmd_xray_sub_parse(body, out):
                 ob = link_outbound(ln)
         except SystemExit:
             skipped += 1
+            stubs.append(_sub_link_name(ln))
             if len(notes) < 5:
                 why = (err.getvalue().strip().splitlines() or ["не разобрана"])[-1]
                 notes.append("%s: %s" % (_sub_link_name(ln) or "ссылка", _sub_name(why, 80)))
             continue
         except (ValueError, KeyError, TypeError, AttributeError, IndexError):
             skipped += 1
+            stubs.append(_sub_link_name(ln))
             continue
         if "UNSUPPORTED:" in err.getvalue():
             skipped += 1
+            stubs.append(_sub_link_name(ln))
             continue
         pairs.append((_sub_link_name(ln), ob))
     items, seen = [], set()
@@ -2150,6 +2157,7 @@ def cmd_xray_sub_parse(body, out):
         servers = _sub_servers(ob) if ob else []
         if not ob or not servers or not all(_sub_addr_ok(h) for h, _ in servers):
             skipped += 1
+            stubs.append(name)
             if ob and len(notes) < 5:
                 notes.append("%s: адрес сервера внутренний или пустой" % (name or "сервер"))
             continue
@@ -2162,7 +2170,13 @@ def cmd_xray_sub_parse(body, out):
             break
         items.append({"name": name, "ob": ob})
     if not items:
-        die("в подписке нет серверов, которые понимает Xray" + (" (пропущено: %d)" % skipped if skipped else ""))
+        said = []
+        for t in stubs:
+            t = _sub_name(t, 40)
+            if t and t not in said:
+                said.append(t)
+        die("в подписке нет серверов, которые понимает Xray" + (" (пропущено: %d)" % skipped if skipped else "")
+            + (": " + ", ".join("«%s»" % t for t in said[:3]) if said else ""))
     taken = set()
     for it in items:
         host, port = _sub_servers(it["ob"])[0]

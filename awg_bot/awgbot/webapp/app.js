@@ -4872,7 +4872,10 @@ route(/^\/tunnels\/xray\/observatory\/url$/, async (ctx) => {
 });
 
 // Подписка Xray: серверы по адресу подписки провайдера — выходы, обновляются сами.
-// Адрес — секрет (в нём ключ доступа): уходит в awg2 через stdin, на экране — только сайт
+// Адрес — секрет (в нём ключ доступа): уходит в awg2 через stdin, на экране — только сайт.
+// Приложение: провайдер отдаёт серверы только «своим» приложениям — Тулза представляется
+// v2rayN, Happ, INCY или своими заголовками (тоже через stdin); «Авто» подбирает
+const SUB_APPS = [["auto", "🤖 Авто"], ["v2rayn", "v2rayN"], ["happ", "Happ"], ["incy", "INCY"], ["custom", "✍️ Свои заголовки"]];
 route(/^\/tunnels\/xray\/sub$/, async (ctx) => {
   const s = (await call("xray", "sub", "status")) || {};
   const url = h("input", { type: "url", autocomplete: "off", autocapitalize: "off", spellcheck: "false",
@@ -4880,7 +4883,8 @@ route(/^\/tunnels\/xray\/sub$/, async (ctx) => {
   const here = { onBack: () => replace("/tunnels/xray/sub") };
   const save = btn(s.set ? "✏️ Сменить адрес" : "📡 Задать подписку", async () => {
     const v = url.value.replace(/\s+/g, "");
-    if (!/^https?:\/\//i.test(v) || v.length > 2048 || /["\\]/.test(v)) return fail(new Error("Нужен адрес подписки: https://…"));
+    // Ссылки приложений (happ://add/https://…) awg2 разбирает сам
+    if (!/^[a-z][a-z0-9+.-]*:\/\/./i.test(v) || v.length > 2048 || /["\\]/.test(v)) return fail(new Error("Нужен адрес подписки: https://…"));
     let extra = [];
     if (/^http:\/\//i.test(v)) {
       if (!await confirmTg("Адрес по http: подписку могут подменить по дороге и подсунуть свои серверы. Лучше адрес "
@@ -4891,12 +4895,29 @@ route(/^\/tunnels\/xray\/sub$/, async (ctx) => {
     await runJob(ctx, "Подписка Xray", ["xray", "sub", "set", ...extra], null, Object.assign({ stdin: v + "\n" }, here));
   }, "btn-primary btn-block");
   const used = (+s.up || 0) + (+s.down || 0), left = (+s.expire || 0) - Date.now() / 1000;
+  const curApp = s.app || "auto", appTitle = "Подписка: приложение";
+  const hdrTa = h("textarea", { rows: 6, autocapitalize: "off", autocomplete: "off", spellcheck: "false",
+    "aria-label": "Свои заголовки", placeholder: "User-Agent: Happ/5.5.0/ios/1797000000\nX-HWID: 0123456789abcdef" });
+  const hdrSave = btn("✍️ Применить заголовки", async () => {
+    const v = hdrTa.value.trim();
+    if (!v.includes(":") || v.length > 8000) return fail(new Error("Нужны строки «Имя: значение»"));
+    hdrTa.value = "";
+    await runJob(ctx, appTitle, ["xray", "sub", "app", "custom"], null, Object.assign({ stdin: v + "\n" }, here));
+  }, "btn-primary btn-block");
+  const hdrBox = h("div");
+  const appChips = h("div", { class: "chips", "data-name": "xray-sub-app" }, SUB_APPS.map(([k, l]) =>
+    h("button", { class: "chip" + (curApp === k ? " on" : ""), onclick: () => {
+      if (k === "custom") return hdrBox.replaceChildren(hdrTa, h("div", { style: "margin-top:8px" }, hdrSave));
+      runJob(ctx, appTitle, ["xray", "sub", "app", k], null, here);
+    } }, l)));
+  const hdrs = (s.headers || []).filter(Boolean);
   ctx.put(title("📡 Подписка Xray"),
     hint("Серверы из подписки провайдера (3x-ui, Marzban, Remnawave…) становятся выходами Xray и обновляются сами. "
       + "Свои выходы (ссылкой) не трогаются; клиенту можно закрепить сервер подписки, как обычный выход."),
     h("div", { class: "card", "data-name": "xray-sub" },
       kv("Подписка", s.set ? h("span", { class: "ok" }, "● " + s.site + (s.title ? " · " + s.title : "")) : h("span", { class: "muted" }, "○ не задана")),
       s.set ? kv("Серверов", String(s.count || 0) + (s.skipped ? ` (пропущено ${s.skipped})` : "")) : null,
+      s.set || curApp !== "auto" ? kv("Приложение", s.app_label || "Авто") : null,
       s.set && s.updated ? kv("Обновлена", fmtTime(s.updated) + ` · сама — раз в ${s.every || 6} ч`) : null,
       s.set && s.total ? kv("Трафик", h("span", { class: used >= 0.9 * s.total ? "warn" : "" }, fmtBytes(used) + " из " + fmtBytes(s.total))) : null,
       s.set && s.expire ? kv("Действует до", h("span", { class: left < 3 * 86400 ? "warn" : "" },
@@ -4908,8 +4929,15 @@ route(/^\/tunnels\/xray\/sub$/, async (ctx) => {
       btn("🗑 Убрать", () => jobAsk(ctx, "Убрать подписку? Её серверы уйдут из выходов Xray, клиенты, закреплённые за ними, — "
         + "на выход по умолчанию. Свои выходы останутся.", "Подписка убирается", ["xray", "sub", "off"]), "btn-danger")) : null,
     h("h2", {}, s.set ? "Сменить адрес" : "Адрес подписки"), url, h("div", { style: "margin-top:8px" }, enterTo(save, url)),
-    hint("Ссылка «для приложения» из панели провайдера. Адрес — секрет (в нём ключ доступа): Тулза хранит его только "
-      + "на сервере, на экранах показывает только сайт."));
+    hint("Ссылка «для приложения» из панели провайдера; подойдёт и ссылка приложения вида happ://add/https://…. "
+      + "Адрес — секрет (в нём ключ доступа): Тулза хранит его только на сервере, на экранах показывает только сайт."),
+    h("h2", {}, "Приложение"),
+    hint("Провайдер отдаёт серверы только «своим» приложениям, остальным — заглушки или ошибку. Тулза представится "
+      + "выбранным приложением; «Авто» перебирает v2rayN, Happ и INCY, пока не придут серверы."),
+    appChips, hdrBox,
+    hdrs.length ? h("pre", { class: "small", "data-name": "xray-sub-headers" }, hdrs.join("\n")) : null,
+    hint("Happ и INCY — сперва без HWID; если провайдер без него серверов не даёт — с постоянным HWID: он займёт "
+      + "одно устройство в подписке."));
 });
 
 // tun2socks

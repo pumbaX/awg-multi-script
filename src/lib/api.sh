@@ -69,8 +69,9 @@ _api_wants_stdin() {
     # Пароль бэкапа — только когда его явно передают словом «pass»
     "backup inspect"|"backup restore") [[ " ${*:3} " == *" pass "* ]] ;;
     "backup key") [[ "${3:-}" == set ]] ;;
-    # Адрес подписки — секрет: через stdin, не в аргументах (их видно в ps)
-    "xray sub") [[ "${3:-}" == set ]] ;;
+    # Адрес подписки — секрет: через stdin, не в аргументах (их видно в ps);
+    # свои заголовки подписки — тоже
+    "xray sub") [[ "${3:-}" == set || "${3:-} ${4:-}" == "app custom" ]] ;;
     *) return 1 ;;
   esac
 }
@@ -758,7 +759,8 @@ _api_xray() {
   esac
 }
 
-# Подписка Xray. set — адрес первой строкой stdin; insecure — согласие на http
+# Подписка Xray. set — адрес первой строкой stdin; insecure — согласие на http;
+# app — каким приложением представляться (custom — заголовки строками stdin)
 _api_xray_sub() {
   local a="${1:-status}" url=""
   shift || true
@@ -771,7 +773,11 @@ _api_xray_sub() {
         _kv updated:n "$upd"; _kv checked:n "$(_xsub_num CHECKED)"; _kv error "$(_xsub_get ERROR)"
         _kv every:n "$every"; _kv next:n "$( (( upd )) && echo $(( upd + every * 3600 )) || echo 0)"
         _kv up:n "$(_xsub_num UP)"; _kv down:n "$(_xsub_num DOWN)"; _kv total:n "$(_xsub_num TOTAL)"
-        _kv expire:n "$(_xsub_num EXPIRE)"; } | api_obj ;;
+        _kv expire:n "$(_xsub_num EXPIRE)"
+        local got; got=$(_xsub_got)
+        _kv app "$(_xsub_app)"; _kv got "$got"; _kv app_label "$(xray_sub_app_label)"
+        _kv hwid:b "$([[ "$got" == *-hwid ]] && echo 1 || echo 0)"
+        _xsub_hdr_show | _kvl headers; } | api_obj ;;
     set)
       _api_stdin
       IFS= read -r url < "$API_IN" || true
@@ -780,7 +786,13 @@ _api_xray_sub() {
       xray_sub_set "$url" "${1:-}" ;;
     update) xray_sub_update "${1:-}" ;;
     off) xray_sub_off ;;
-    *) _api_usage "xray sub [status]|set [insecure] (адрес — stdin)|update|off" ;;
+    app)
+      case "${1:-}" in
+        auto|v2rayn|happ|incy) xray_sub_app "$1" ;;
+        custom) _api_stdin; xray_sub_app custom "$API_IN" ;;
+        *) _api_usage "xray sub app auto|v2rayn|happ|incy|custom (заголовки — stdin)" ;;
+      esac ;;
+    *) _api_usage "xray sub [status]|set [insecure] (адрес — stdin)|update|off|app ПРИЛОЖЕНИЕ" ;;
   esac
 }
 

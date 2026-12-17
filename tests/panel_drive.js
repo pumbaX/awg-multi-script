@@ -982,7 +982,7 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
 
   await step("подписка Xray: адрес — задачей через stdin, не аргументом; http — с вопросом; состояние и кнопки", async () => {
     let st = { set: false, site: "", insecure: false, title: "", count: 0, skipped: 0, updated: 0, checked: 0, error: "",
-      every: 6, next: 0, up: 0, down: 0, total: 0, expire: 0 };
+      every: 6, next: 0, up: 0, down: 0, total: 0, expire: 0, app: "auto", got: "", app_label: "Авто", hwid: false, headers: [] };
     const jobsSeen = [];
     const ok = (data) => ({ contentType: "application/json", body: JSON.stringify({ ok: true, log: "", error: "", data }) });
     await page.route(/\/api\/call$/, (route) => {
@@ -1033,6 +1033,24 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       const asked2 = (await page.evaluate(() => window.__log)).filter((l) => l.startsWith("confirm:Убрать подписку?"));
       const seq = jobsSeen.map((x) => (x.args || []).join(" "));
       if (!asked2.length || seq[2] !== "xray sub update" || seq[3] !== "xray sub off") throw new Error("задачи: " + JSON.stringify(seq));
+      // Приложение: что подобрано, заголовки, выбор — задачей; свои заголовки — через stdin
+      st = Object.assign(st, { app: "auto", got: "happ-hwid", app_label: "Авто → Happ iOS + HWID", hwid: true,
+        headers: ["User-Agent: Happ/5.5.0/ios/1797000000", "X-HWID: 1a2b…"] });
+      await nav("/tunnels/xray/sub", "[data-name=xray-sub] >> text=Авто → Happ iOS + HWID");
+      await page.waitForSelector("[data-name=xray-sub-headers] >> text=/X-HWID: 1a2b…/");
+      await page.waitForSelector("[data-name=xray-sub-app] .chip.on >> text=Авто");
+      await page.click("[data-name=xray-sub-app] .chip >> text=Happ");
+      await page.waitForSelector(".jobhead .pill.ok");
+      await nav("/tunnels/xray/sub", "[data-name=xray-sub-app]");
+      if (await page.$("textarea[aria-label='Свои заголовки']")) throw new Error("поле заголовков открыто без нажатия");
+      await page.click("[data-name=xray-sub-app] .chip >> text=Свои заголовки");
+      await page.fill("textarea[aria-label='Свои заголовки']", "User-Agent: MyApp/1.0\nX-Token: abc");
+      await page.click("button:has-text('Применить заголовки')");
+      await page.waitForSelector(".jobhead .pill.ok");
+      const ja = jobsSeen[4] || {}, jc = jobsSeen[5] || {};
+      if (JSON.stringify(ja.args) !== JSON.stringify(["xray", "sub", "app", "happ"]) || ja.stdin
+        || JSON.stringify(jc.args) !== JSON.stringify(["xray", "sub", "app", "custom"]) || jc.stdin !== "User-Agent: MyApp/1.0\nX-Token: abc\n")
+        throw new Error("приложение: " + JSON.stringify([ja, jc]));
     } finally {
       await page.unroute(/\/api\/call$/); await page.unroute("**/api/job"); await page.unroute("**/api/job/status");
     }

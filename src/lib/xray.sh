@@ -520,7 +520,15 @@ xray_ru_set() {
 # принял, и подписка, через новые серверы которой не пошёл трафик, —
 # откатываются к прежним выходам. Таймер раз в час смотрит срок и идёт через
 # замок API — не мешает правкам из бота и панели.
-XSUB_WHY=""
+#
+# Приложение: провайдер смотрит на заголовки запроса (User-Agent, X-HWID…) и
+# серверы отдаёт только «своим» приложениям, остальным — заглушки или ошибку.
+# Варианты: v2rayn — как раньше; happ, incy — приложения для iOS: сперва без
+# HWID, потом с постоянным HWID (провайдер с лимитом устройств засчитает одно);
+# custom — свои заголовки. auto перебирает их, пока не придут серверы. Удачные
+# заголовки — в sub.conf (HEADERS): плановое обновление идёт ими же, без
+# перебора, — HWID и «устройство» не меняются.
+XSUB_WHY="" XSUB_URL="" XSUB_HWID="" XSUB_STAMP=""
 _xsub_get() { sed -n "s/^$1=//p" "$XRAY_SUB_CONF" 2>/dev/null | tail -1; }
 # Число из sub.conf (файл мог прийти из чужого бэкапа — в арифметику только цифры)
 _xsub_num() { local v; v=$(_xsub_get "$1"); [[ "$v" =~ ^[0-9]{1,20}$ ]] && echo "$v" || echo 0; }
@@ -559,17 +567,184 @@ _xsub_url_ok() {  # адрес 0|1
   [[ -n "${site%%:*}" && "$site" != :* ]] || { _xsub_fail "В адресе подписки нет сайта"; return 1; }
 }
 
-# Скачать подписку в каталог: body и headers. Ответ больше XRAY_SUB_MAX — отказ.
-_xsub_fetch() {  # адрес 0|1 каталог
+# Ссылка приложения вместо адреса (happ://add/https://…, sub://https://…,
+# sub://<base64 адреса>) — вынуть из неё адрес подписки в XSUB_URL.
+# happ://crypt… — адрес, зашифрованный для одного Happ: не расшифровываем.
+_xsub_url_norm() {  # адрес
+  local u="$1" rest low pre dec
+  XSUB_URL="$u"
+  case "${u,,}" in
+    happ://crypt*)
+      _xsub_fail "Это зашифрованная ссылка Happ (happ://crypt…) — Тулза её не расшифровывает: возьми у провайдера обычный адрес подписки https://…"
+      return 1 ;;
+    https://*|http://*) return 0 ;;
+    [a-z]*://*) ;;
+    *) return 0 ;;
+  esac
+  rest="${u#*://}"
+  # Адрес внутри закодирован: https%3A%2F%2F…
+  [[ "${rest,,}" == *%3a%2f%2f* ]] && rest=$(printf '%b' "${rest//%/\\x}")
+  low="${rest,,}"
+  if [[ "$low" == *https://* ]]; then pre="${low%%https://*}"
+  elif [[ "$low" == *http://* ]]; then pre="${low%%http://*}"
+  else
+    dec="${rest%%[#?]*}"; dec="${dec//-/+}"; dec="${dec//_//}"
+    while (( ${#dec} % 4 )); do dec+="="; done
+    dec=$(base64 -d 2>/dev/null <<< "$dec" | tr -d '\000-\037')
+    if [[ "${dec,,}" == http://* || "${dec,,}" == https://* ]]; then XSUB_URL="$dec"; return 0; fi
+    _xsub_fail "Это ссылка приложения (${u%%://*}://…), а не адрес подписки: нужен адрес https://…"
+    return 1
+  fi
+  XSUB_URL="${rest:${#pre}}"
+}
+
+_xsub_label() {  # вариант
+  case "$1" in
+    auto) echo "Авто" ;;
+    happ) echo "Happ iOS" ;;
+    happ-hwid) echo "Happ iOS + HWID" ;;
+    incy) echo "INCY iOS" ;;
+    incy-hwid) echo "INCY iOS + HWID" ;;
+    custom) echo "свои заголовки" ;;
+    *) echo "v2rayN" ;;
+  esac
+}
+
+# Варианты по порядку: сперва без HWID — устройство у провайдера не занимается
+_xsub_tries() {  # приложение
+  case "$1" in
+    v2rayn|custom) echo "$1" ;;
+    happ) echo "happ happ-hwid" ;;
+    incy) echo "incy incy-hwid" ;;
+    *) echo "v2rayn happ incy happ-hwid incy-hwid" ;;
+  esac
+}
+
+# Выбранное приложение (по умолчанию — подобрать)
+_xsub_app() {
+  local a; a=$(_xsub_get APP)
+  case "$a" in v2rayn|happ|incy|custom) echo "$a" ;; *) echo auto ;; esac
+}
+
+# С какими заголовками подписка скачалась в последний раз (старые установки — v2rayN)
+_xsub_got() {
+  local g; g=$(_xsub_get APPGOT)
+  case "$g" in
+    v2rayn|happ|happ-hwid|incy|incy-hwid|custom) echo "$g" ;;
+    *) if xray_sub_on; then echo v2rayn; fi ;;
+  esac
+}
+
+xray_sub_app_label() {
+  local a g; a=$(_xsub_app); g=$(_xsub_got)
+  if [[ -z "$g" ]]; then _xsub_label "$a"
+  elif [[ "$a" == auto ]]; then echo "Авто → $(_xsub_label "$g")"
+  else _xsub_label "$g"; fi
+}
+
+# HWID и метка сборки — создаются один раз и хранятся: провайдер с лимитом
+# устройств видит одно устройство, сколько бы раз подписка ни скачивалась
+_xsub_device() {
+  XSUB_HWID=$(_xsub_get HWID); XSUB_STAMP=$(_xsub_get STAMP)
+  [[ "$XSUB_HWID" =~ ^[0-9a-f]{16}$ && "$XSUB_STAMP" =~ ^[0-9]{9,11}$ ]] && return 0
+  [[ "$XSUB_HWID" =~ ^[0-9a-f]{16}$ ]] || XSUB_HWID=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
+  [[ "$XSUB_STAMP" =~ ^[0-9]{9,11}$ ]] || XSUB_STAMP=$(date +%s)
+  [[ "$XSUB_HWID" =~ ^[0-9a-f]{16}$ ]] || return 1
+  _xsub_set "HWID=$XSUB_HWID" "STAMP=$XSUB_STAMP"
+}
+
+# Заголовки варианта — строки «Имя: значение». saved — с которыми подписка
+# скачалась в последний раз; custom — свои (файлом или из sub.conf).
+_xsub_hdrs() {  # вариант [файл своих заголовков]
+  local v="$1" b model ios
+  local models=("iPhone 15 Pro" "iPhone 15 Pro Max" "iPhone 16" "iPhone 16 Pro" "iPhone 16 Pro Max")
+  case "$v" in
+    v2rayn) echo "User-Agent: $XRAY_SUB_UA"; return 0 ;;
+    custom) if [[ -n "${2:-}" ]]; then cat "$2"; return; fi
+            b=$(_xsub_get CUSTOM); [[ -n "$b" ]] && base64 -d <<< "$b" 2>/dev/null
+            return 0 ;;
+    saved)  b=$(_xsub_get HEADERS)
+            if [[ -n "$b" ]]; then base64 -d <<< "$b" 2>/dev/null; else echo "User-Agent: $XRAY_SUB_UA"; fi
+            return 0 ;;
+  esac
+  _xsub_device || return 1
+  model="${models[$(( 16#${XSUB_HWID:0:2} % ${#models[@]} ))]}"
+  ios="18.$(( 16#${XSUB_HWID:2:1} % 6 + 1 ))"
+  case "$v" in
+    happ|happ-hwid)
+      echo "User-Agent: Happ/$XRAY_SUB_HAPP/ios/$XSUB_STAMP"
+      echo "X-Device-OS: iOS"
+      if [[ "$v" == *-hwid ]]; then echo "X-HWID: $XSUB_HWID"; fi
+      printf '%s\n' "X-Device-Locale: ru" "X-Ver-OS: $ios" "X-App-Version: $XRAY_SUB_HAPP" "X-Device-Model: $model" ;;
+    incy|incy-hwid)
+      echo "User-Agent: INCY/$XRAY_SUB_INCY/ios CFNetwork/3826.500.131 Darwin/24.5.0"
+      if [[ "$v" == *-hwid ]]; then echo "X-HWID: $XSUB_HWID"; fi
+      printf '%s\n' "X-Device-OS: iOS" "X-Ver-OS: $ios" "X-Device-Model: $model" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Проверить заголовки: «Имя: значение» по строке; пустые строки, «#…» и строки
+# без значения (шаблон «все заголовки») — пропуск. Уходят в конфиг curl —
+# без кавычек, обратной косой и управляющих символов. Заголовки самого
+# соединения (Host, Content-Length…) — нельзя; Accept-Encoding curl ставит сам.
+_xsub_hdr_clean() {  # файл-вход файл-выход
+  local line name val show n=0
+  : > "$2" || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    show="${line:0:40}"; show="${show//[[:cntrl:]\\]/?}"
+    if [[ "$line" != *:* ]]; then XSUB_WHY="строка «$show»: нужен вид «Имя: значение»"; return 1; fi
+    name="${line%%:*}"; val="${line#*:}"
+    name="${name%"${name##*[![:space:]]}"}"; val="${val#"${val%%[![:space:]]*}"}"
+    [[ -n "$val" ]] || continue
+    if [[ ! "$name" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
+      XSUB_WHY="имя заголовка в строке «$show»: латиница, цифры, - и _"; return 1
+    fi
+    case "${name,,}" in
+      accept-encoding) continue ;;
+      host|content-length|connection|transfer-encoding|upgrade|te|trailer|keep-alive|expect|proxy-*)
+        XSUB_WHY="заголовок $name задаёт само соединение — его нельзя"; return 1 ;;
+    esac
+    if (( ${#val} > 512 )) || [[ "$val" == *[[:cntrl:]]* || "$val" == *'"'* || "$val" == *'\'* ]]; then
+      XSUB_WHY="значение $name: без кавычек и обратной косой, не длиннее 512 знаков"; return 1
+    fi
+    if (( ++n > 20 )); then XSUB_WHY="заголовков больше 20"; return 1; fi
+    printf '%s: %s\n' "$name" "$val" >> "$2"
+  done < <(head -n 200 "$1" 2>/dev/null)
+  (( n )) || { XSUB_WHY="нет ни одного заголовка «Имя: значение»"; return 1; }
+}
+
+# Заголовки последнего удачного запроса для показа: от HWID — только начало
+_xsub_hdr_show() {
+  xray_sub_on || return 0
+  _xsub_hdrs saved | head -n 20 | tr -d '\000-\011\013-\037\177' \
+    | sed -E 's/^(X-HWID: *[0-9A-Za-z]{4})[0-9A-Za-z]*/\1…/I'
+}
+
+# Скачать подписку в каталог: body и headers. Заголовки запроса — файлом
+# (проверенные «Имя: значение»): с адресом уходят в конфиг curl через stdin,
+# в аргументах (их видно в ps) их нет. Ответ больше XRAY_SUB_MAX — отказ.
+# 0 — скачано; 2 — сервер ответил ошибкой (другому приложению может ответить,
+# причина — в XSUB_WHY); 1 — сеть, размер (XSUB_WHY — готовое сообщение).
+_xsub_fetch() {  # адрес 0|1 каталог файл-заголовков
   local url="$1" dir="$3" proto='=https' rc size why
   [[ "$2" == 1 ]] && proto='=https,http'
-  printf 'url = "%s"\n' "$url" \
-    | curl -K - -sS -f -L --max-redirs 3 --proto "$proto" --proto-redir "$proto" --connect-timeout 15 \
-        --max-time 60 -A "$XRAY_SUB_UA" -D "$dir/headers" -o - 2>"$dir/err" \
+  XSUB_WHY=""
+  { local line ua="$XRAY_SUB_UA"
+    printf 'url = "%s"\n' "$url"
+    while IFS= read -r line; do
+      if [[ "${line,,}" == user-agent:* ]]; then ua="${line#*: }"; else printf 'header = "%s"\n' "$line"; fi
+    done < "$4"
+    printf 'user-agent = "%s"\n' "$ua"; } \
+    | curl -K - -sS -f -L --compressed --max-redirs 3 --proto "$proto" --proto-redir "$proto" --connect-timeout 15 \
+        --max-time 60 -D "$dir/headers" -o - 2>"$dir/err" \
     | head -c $((XRAY_SUB_MAX + 1)) > "$dir/body"
   rc=${PIPESTATUS[1]}
   size=$(stat -c %s "$dir/body" 2>/dev/null || echo 0)
-  (( size > XRAY_SUB_MAX )) && { _xsub_fail "Подписка больше 2 МБ — это не список серверов"; return 1; }
+  (( size > XRAY_SUB_MAX )) && { XSUB_WHY="Подписка больше 2 МБ — это не список серверов"; return 1; }
   (( rc == 0 )) && return 0
   why=$(tail -1 "$dir/err" 2>/dev/null | sed 's/^curl: ([0-9]*) //')
   why="${why//"$url"/$(xray_sub_site "$url")}"
@@ -581,7 +756,10 @@ _xsub_fetch() {  # адрес 0|1 каталог
     28) why="сервер подписки не ответил за 60 с" ;;
     47) why="слишком много перенаправлений" ;;
   esac
-  _xsub_fail "Подписка не скачалась: ${why:-curl $rc}"
+  XSUB_WHY="${why:-curl $rc}"
+  (( rc == 22 )) && return 2
+  XSUB_WHY="Подписка не скачалась: $XSUB_WHY"
+  return 1
 }
 
 _xsub_count() { python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["items"]))' "$1"; }
@@ -613,15 +791,36 @@ _xsub_rollback() {  # каталог копий
 _xray_enabled() { [[ -f "$XRAY_STATE" ]] || xray_is_up; }
 
 # Скачать, разобрать, проверить и применить подписку; записать её сведения.
-# Работающий туннель перезапускается, только если серверы поменялись.
-_xray_sub_sync() {  # адрес 0|1
-  local d res changed gone=() n bad moved="" why meta=() f
+# Варианты заголовков — по порядку, до первого, с которым пришли серверы
+# (сеть недоступна — дальше не пробуем). Работающий туннель перезапускается,
+# только если серверы поменялись.
+_xray_sub_sync() {  # адрес 0|1 варианты [файл своих заголовков]
+  local d res changed gone=() n bad moved="" why="" meta=() f v rc=0 got="" tries=() app=()
   XSUB_WHY=""
   mktmp d -d || return 1
-  _xsub_fetch "$1" "$2" "$d" || return 1
-  if ! py xray-sub-parse "$d/body" "$d/parsed.json" 2>"$d/perr"; then
-    _xsub_fail "Подписка: $(tail -1 "$d/perr")"; return 1
+  read -r -a tries <<< "${3:-saved}"
+  for v in "${tries[@]}"; do
+    _xsub_hdrs "$v" "${4:-}" > "$d/h.in" || { _xsub_fail "Заголовки для $(_xsub_label "$v") не собраны"; return 1; }
+    _xsub_hdr_clean "$d/h.in" "$d/h.$v" || { _xsub_fail "Заголовки запроса: $XSUB_WHY"; return 1; }
+    rm -f "$d/body" "$d/headers" "$d/perr"
+    _xsub_fetch "$1" "$2" "$d" "$d/h.$v"; rc=$?
+    (( rc == 1 )) && { _xsub_fail "$XSUB_WHY"; return 1; }
+    if (( rc == 0 )); then
+      py xray-sub-parse "$d/body" "$d/parsed.json" 2>"$d/perr" && { got="$v"; break; }
+      why=$(tail -1 "$d/perr")
+    else
+      why="$XSUB_WHY"
+    fi
+    (( ${#tries[@]} > 1 )) && info "$(_xsub_label "$v"): $why"
+  done
+  if [[ -z "$got" ]]; then
+    if (( ${#tries[@]} > 1 )); then _xsub_fail "Серверы не пришли ни одному приложению: $why"
+    elif (( rc == 2 )); then _xsub_fail "Подписка не скачалась: $why"
+    else _xsub_fail "Подписка: $why"; fi
+    return 1
   fi
+  (( ${#tries[@]} > 1 )) && ok "Серверы пришли: $(_xsub_label "$got")"
+  [[ "$got" == saved ]] || app=("APPGOT=$got" "HEADERS=$(base64 -w0 < "$d/h.$got")")
   bad=$(_xsub_probe "$d/parsed.json") || { _xsub_fail "Серверы подписки не проверены"; return 1; }
   [[ -n "$bad" ]] && warn "Этот Xray не принимает серверы: $(paste -sd, <<< "$bad" | sed 's/,/, /g')"
   n=$(_xsub_count "$d/parsed.json") || n=0
@@ -649,7 +848,7 @@ _xray_sub_sync() {  # адрес 0|1
     fi
   fi
   mapfile -t meta < <(py xray-sub-meta "$d/headers")
-  _xsub_set "${meta[@]}" "COUNT=$n" "SKIPPED=$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("skipped", 0)))' "$d/parsed.json")" \
+  _xsub_set "${meta[@]}" "${app[@]}" "COUNT=$n" "SKIPPED=$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("skipped", 0)))' "$d/parsed.json")" \
     "UPDATED=$(date +%s)" "CHECKED=$(date +%s)" "ERROR="
   ok "Подписка: серверов $n$( (( changed )) || echo ", без изменений")"
   (( ${moved:-0} )) && info "Клиенты ушедших серверов ($moved) — на выходе по умолчанию"
@@ -659,18 +858,52 @@ _xray_sub_sync() {  # адрес 0|1
 # Задать подписку (сменить адрес): сразу скачивается и применяется; не вышло —
 # прежняя подписка остаётся как была.
 xray_sub_set() {  # адрес [insecure]
-  local url="$1" ins=0 rc=0
+  local url ins=0 rc=0
   [[ "${2:-}" == insecure ]] && ins=1
   xray_installed || { err "Сначала установи Xray"; return 1; }
+  _xsub_url_norm "$1" || return 1
+  url="$XSUB_URL"
+  [[ "$url" == "$1" ]] || info "Ссылка приложения — из неё взят адрес подписки"
   _xsub_url_ok "$url" "$ins" || return $?
   (( ins )) && warn "Подписка по http: её могут подменить по дороге"
-  _xray_sub_sync "$url" "$ins" || return 1
+  _xray_sub_sync "$url" "$ins" "$(_xsub_tries "$(_xsub_app)")" || return 1
   _xsub_set "URL=$url" "INSECURE=$ins"
   _xray_sub_timer on
   touch "$XRAY_DIR/.sub-heal" 2>/dev/null || true
   log_info "xray: подписка $(xray_sub_site "$url")"
   info "Обновляется сама раз в $(xray_sub_every) ч"
   return "$rc"
+}
+
+# Каким приложением представляться провайдеру: auto|v2rayn|happ|incy|custom
+# (свои заголовки — файлом). Подписка задана — сразу скачивается заново; не
+# вышло — всё остаётся как было. Не задана — запоминается до адреса.
+xray_sub_app() {  # приложение [файл заголовков]
+  local m="$1" d="" url ins cb=""
+  case "$m" in
+    auto|v2rayn|happ|incy|custom) ;;
+    *) err "Приложение: auto|v2rayn|happ|incy|custom"; return 1 ;;
+  esac
+  if [[ "$m" == custom ]]; then
+    mktmp d -d || return 1
+    _xsub_hdr_clean "${2:-/dev/null}" "$d/custom" || { _xsub_fail "Свои заголовки: $XSUB_WHY"; return 1; }
+    cb=$(base64 -w0 < "$d/custom")
+  fi
+  if ! xray_sub_on; then
+    _xsub_set "APP=$m" ${cb:+"CUSTOM=$cb"} "APPGOT=" "HEADERS="
+    ok "Приложение: $(_xsub_label "$m") — сработает, когда задашь адрес подписки"
+    return 0
+  fi
+  xray_installed || { err "Xray не установлен"; return 1; }
+  url=$(_xsub_get URL); ins=0; [[ "$(_xsub_get INSECURE)" == 1 ]] && ins=1
+  _xsub_url_ok "$url" "$ins" || return 1
+  if ! _xray_sub_sync "$url" "$ins" "$(_xsub_tries "$m")" "${d:+$d/custom}"; then
+    warn "Приложение не сменилось — подписка как была"
+    return 1
+  fi
+  _xsub_set "APP=$m" ${cb:+"CUSTOM=$cb"}
+  log_info "xray: подписка — приложение $(_xsub_label "$m")"
+  return 0
 }
 
 xray_sub_every() {
@@ -694,7 +927,7 @@ xray_sub_update() {  # [auto] — auto: только если подошёл с�
     _xsub_due || return 0
   fi
   url=$(_xsub_get URL); ins=0; [[ "$(_xsub_get INSECURE)" == 1 ]] && ins=1
-  if _xsub_url_ok "$url" "$ins" && _xray_sub_sync "$url" "$ins"; then return 0; fi
+  if _xsub_url_ok "$url" "$ins" && _xray_sub_sync "$url" "$ins" saved; then return 0; fi
   _xsub_set "CHECKED=$(date +%s)" "ERROR=${XSUB_WHY:-не обновилась}"
   log_info "xray: подписка не обновилась — ${XSUB_WHY:-?}"
   return 1
@@ -774,6 +1007,7 @@ xray_sub_status() {
   upd=$(_xsub_num UPDATED); err=$(_xsub_get ERROR)
   echo -e "  Подписка  : ${W}$(xray_sub_site)${N}$([[ -n "$(_xsub_get TITLE)" ]] && echo " ${D}($(_xsub_get TITLE))${N}") — серверов $(_xsub_num COUNT)"
   (( upd )) && echo -e "  ${D}  обновлена $(date -d "@$upd" '+%d.%m %H:%M'), раз в $(xray_sub_every) ч${N}"
+  echo -e "  ${D}  приложение: $(xray_sub_app_label)${N}"
   tot=$(_xsub_num TOTAL); exp=$(_xsub_num EXPIRE)
   (( tot )) && echo -e "  ${D}  трафик $(fmt_bytes $(( $(_xsub_num UP) + $(_xsub_num DOWN) ))) из $(fmt_bytes "$tot")${N}"
   (( exp )) && echo -e "  ${D}  действует до $(date -d "@$exp" '+%d.%m.%Y')${N}"
@@ -792,14 +1026,17 @@ do_xray_sub_menu() {
   xray_sub_status
   echo ""
   echo -e "  ${C}1)${N} $(xray_sub_on && echo "Сменить адрес" || echo "Задать адрес")"
-  xray_sub_on && echo -e "  ${C}2)${N} Обновить сейчас"
-  xray_sub_on && echo -e "  ${C}3)${N} Убрать подписку ${D}(и её серверы)${N}"
+  echo -e "  ${C}2)${N} Приложение ${D}($(xray_sub_app_label))${N}"
+  xray_sub_on && echo -e "  ${C}3)${N} Обновить сейчас"
+  xray_sub_on && echo -e "  ${C}4)${N} Убрать подписку ${D}(и её серверы)${N}"
   echo -e "  ${W}0)${N} ← Назад"
-  read_choice c "${C}  Выбор: ${N}" 0 "$(xray_sub_on && echo 3 || echo 1)" 0
+  read_choice c "${C}  Выбор: ${N}" 0 "$(xray_sub_on && echo 4 || echo 2)" 0
   case "$c" in
     1) read_line url "${C}  Адрес подписки (https://…): ${N}"
        url="${url//[[:space:]]/}"
        [[ -n "$url" ]] || return 0
+       _xsub_url_norm "$url" || return 0
+       url="$XSUB_URL"
        if [[ "$url" == http://* ]]; then
          warn "Адрес по http: подписку могут подменить по дороге"
          ask_yes "  Всё равно использовать? [y/N]: " n || return 0
@@ -807,10 +1044,45 @@ do_xray_sub_menu() {
        else
          xray_sub_set "$url"
        fi ;;
-    2) xray_sub_update ;;
-    3) read_confirm "${R}  Убрать подписку и её серверы? (введи yes): ${N}" || return 0
+    2) xray_sub_app_menu ;;
+    3) xray_sub_update ;;
+    4) read_confirm "${R}  Убрать подписку и её серверы? (введи yes): ${N}" || return 0
        xray_sub_off ;;
   esac
+}
+
+xray_sub_app_menu() {
+  local c apps=(auto v2rayn happ incy custom) f line n=0
+  echo ""
+  hdr "Подписка: приложение"
+  echo -e "  ${D}Провайдер отдаёт серверы только «своим» приложениям — остальным заглушки"
+  echo -e "  или ошибку. Тулза представится выбранным приложением.${N}"
+  echo -e "  Сейчас: ${W}$(xray_sub_app_label)${N}"
+  _xsub_hdr_show | sed "s/^/    /"
+  echo ""
+  echo -e "  ${C}1)${N} Авто ${D}— подобрать: v2rayN, Happ, INCY${N}"
+  echo -e "  ${C}2)${N} v2rayN"
+  echo -e "  ${C}3)${N} Happ ${D}(iOS)${N}"
+  echo -e "  ${C}4)${N} INCY ${D}(iOS)${N}"
+  echo -e "  ${C}5)${N} Свои заголовки"
+  echo -e "  ${W}0)${N} ← Назад"
+  echo -e "  ${D}Happ и INCY — сперва без HWID; если провайдер без него серверов не даёт —"
+  echo -e "  с постоянным HWID: он займёт одно устройство в подписке.${N}"
+  read_choice c "${C}  Выбор: ${N}" 0 5 0
+  (( c )) || return 0
+  if (( c == 5 )); then
+    mktmp f || return 1
+    echo -e "  ${D}По строке «Имя: значение», например User-Agent: Happ/5.5.0. Пустая строка — конец.${N}"
+    while (( n < 20 )); do
+      read_line line "  > "
+      [[ -n "$line" ]] || break
+      printf '%s\n' "$line" >> "$f"; n=$((n + 1))
+    done
+    (( n )) || return 0
+    xray_sub_app custom "$f"
+    return
+  fi
+  xray_sub_app "${apps[$((c - 1))]}"
 }
 
 # ── Маршрутизация (awg-xray-routing.service) ──────────────

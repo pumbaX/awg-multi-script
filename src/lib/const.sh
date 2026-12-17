@@ -163,6 +163,9 @@ XRAY_SUB_CONF="$XRAY_DIR/sub.conf"; XRAY_SUB_LIST="$XRAY_DIR/sub.list"; XRAY_SUB
 # отдают список ссылками; ответ больше 2 МБ — не подписка; без заголовка
 # profile-update-interval — раз в 6 часов
 XRAY_SUB_UA="v2rayN/7.0" XRAY_SUB_MAX=2097152 XRAY_SUB_EVERY=6
+# Версии приложений, которыми подписка может представиться (провайдер узнаёт
+# Happ и INCY по User-Agent)
+XRAY_SUB_HAPP="5.5.0" XRAY_SUB_INCY="2.5.1"
 
 T2S_BIN="/usr/local/bin/tun2socks"
 T2S_DIR="/etc/tun2socks"

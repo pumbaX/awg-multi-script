@@ -5,11 +5,17 @@ Xray → Подписка» awg2.
 Адрес — секрет (в нём ключ доступа): сообщение с ним бот сразу удаляет, в
 awg2 он уходит через stdin, на экранах — только сайт. Скачивает, проверяет и
 применяет awg2; здесь — экран.
+
+Приложение: провайдер отдаёт серверы только «своим» приложениям (смотрит на
+User-Agent, X-HWID…). Тулза представляется v2rayN, Happ, INCY или своими
+заголовками; «Авто» подбирает. Свои заголовки — тоже через stdin, сообщение
+с ними бот удаляет.
 """
 
 from __future__ import annotations
 
 import contextlib
+import re
 import time
 
 from aiogram import Router
@@ -24,7 +30,13 @@ router = Router()
 act = ui.Actions(router, "xs")
 TITLE = "Подписка Xray"
 PROMPT = ("Пришли адрес подписки: <code>https://…</code> — ссылку «для приложения» из панели провайдера "
-          "(3x-ui, Marzban, Remnawave…). Сообщение с адресом я сразу удалю: в нём ключ доступа.")
+          "(3x-ui, Marzban, Remnawave…). Подойдёт и ссылка приложения вида <code>happ://add/https://…</code>. "
+          "Сообщение с адресом я сразу удалю: в нём ключ доступа.")
+APP_TITLE = "Подписка: приложение"
+APPS = (("🤖 Авто", "auto"), ("v2rayN", "v2rayn"), ("Happ", "happ"), ("INCY", "incy"))
+HDR_PROMPT = ("Пришли заголовки запроса — по строке <code>Имя: значение</code>, например:\n"
+              "<code>User-Agent: Happ/5.5.0/ios/1797000000\nX-HWID: 0123456789abcdef</code>\n"
+              "Строки на <code>#</code> и без значения пропускаются. Сообщение я сразу удалю.")
 
 
 def _gb(n: int) -> str:
@@ -34,10 +46,13 @@ def _gb(n: int) -> str:
 def lines_of(d: dict) -> list[str]:
     """Состояние подписки строками: сайт, серверы, обновление, трафик и срок, ошибка."""
     if not d.get("set"):
-        return ["⚪️ Подписка не задана"]
+        app = d.get("app") or "auto"
+        return ["⚪️ Подписка не задана"] + ([f"📱 Приложение: {esc(d.get('app_label') or app)}"] if app != "auto" else [])
     out = [f"🟢 <b>{esc(d.get('site', ''))}</b>" + (f" · {esc(d['title'])}" if d.get("title") else "")
            + f" · серверов {int(d.get('count') or 0)}"
            + (f" (пропущено {int(d['skipped'])})" if d.get("skipped") else "")]
+    if d.get("app_label"):
+        out.append(f"📱 Приложение: {esc(d['app_label'])}")
     if d.get("insecure"):
         out.append("⚠️ По http — подписку могут подменить по дороге")
     if d.get("updated"):
@@ -80,6 +95,7 @@ async def screen(target: ui.Target, note: str = "") -> None:
     await ui.render(target, "\n".join(text), ui.kb(
         ("🔄 Обновить сейчас", act.data("upd")) if on else None,
         ("✏️ Сменить адрес" if on else "➕ Задать адрес", act.data("set")),
+        ("📱 Приложение", act.data("app")),
         ("⚖️ Балансировщик", "xr:bal") if on and int(d.get("count") or 0) > 1 else None,
         ("🗑 Убрать", act.data("off")) if on else None,
         ui.back("xr")))
@@ -96,7 +112,8 @@ async def _url(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     with contextlib.suppress(TelegramAPIError):
         await msg.delete()
     low = url.lower()
-    if not low.startswith(("https://", "http://")) or len(url) > 2048 or any(c in url for c in "\"\\"):
+    # Ссылки приложений (happ://add/https://…) awg2 разбирает сам
+    if not re.match(r"[a-z][a-z0-9+.-]*://.", low) or len(url) > 2048 or any(c in url for c in "\"\\"):
         await ask.retry(msg, state, ctx, "Нужен адрес подписки: https://…")
         return
     if low.startswith("http://"):
@@ -117,6 +134,54 @@ async def _http(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
         await screen(cb)
         return
     await jobs.start(cb, TITLE, "xray", "sub", "set", "insecure", stdin=url + "\n", back_to="xs")
+
+
+@act("app")
+async def _app(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    r = await api.call("xray", "sub", "status")
+    if not r.ok or not isinstance(r.data, dict):
+        await ui.render(cb, ui.fail(r, APP_TITLE), ui.kb(ui.back(act.data())))
+        return
+    d = r.data
+    text = [f"<b>📱 {APP_TITLE}</b>",
+            "Провайдер отдаёт серверы только «своим» приложениям, остальным — заглушки или ошибку. "
+            "Тулза представится выбранным приложением; «Авто» перебирает v2rayN, Happ и INCY, пока не придут серверы.",
+            "",
+            f"Сейчас: <b>{esc(d.get('app_label') or 'Авто')}</b>"]
+    hdrs = [h for h in d.get("headers") or [] if h]
+    if hdrs:
+        text.append("<code>" + esc("\n".join(hdrs)) + "</code>")
+    text += ["", "<i>Happ и INCY — сперва без HWID; если провайдер без него серверов не даёт — с постоянным "
+                 "HWID: он займёт одно устройство в подписке.</i>"]
+    cur = d.get("app") or "auto"
+    await ui.render(cb, "\n".join(text), ui.kb(
+        [(("✅ " if cur == k else "") + label, act.data("ap", k)) for label, k in APPS],
+        (("✅ " if cur == "custom" else "") + "✍️ Свои заголовки", act.data("hdr")),
+        ui.back(act.data())))
+
+
+@act("ap")
+async def _ap(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    if arg not in {k for _, k in APPS}:
+        await screen(cb)
+        return
+    await jobs.start(cb, APP_TITLE, "xray", "sub", "app", arg, back_to="xs")
+
+
+@act("hdr")
+async def _hdr(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    await ask.ask(cb, state, "xs_hdr", HDR_PROMPT, act.data("app"))
+
+
+@ask.on("xs_hdr")
+async def _hdr_text(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
+    text = (msg.text or "").strip()
+    with contextlib.suppress(TelegramAPIError):
+        await msg.delete()
+    if ":" not in text or len(text) > 8000:
+        await ask.retry(msg, state, ctx, "Нужны строки «Имя: значение», например <code>User-Agent: Happ/5.5.0</code>")
+        return
+    await jobs.start(msg, APP_TITLE, "xray", "sub", "app", "custom", stdin=text + "\n", back_to="xs")
 
 
 @act("upd")
