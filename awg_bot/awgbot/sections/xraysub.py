@@ -179,7 +179,7 @@ async def _http(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 
 
 @act("app")
-async def _app(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+async def _app(cb: ui.Target, state: FSMContext, arg: str) -> None:
     sid = await _sid(state)
     r = await api.call("xray", "sub", sid, "status")
     if not r.ok or not isinstance(r.data, dict):
@@ -360,11 +360,24 @@ async def _nm_reset(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     await screen(cb, "" if r.ok else ui.fail(r, "Название"), sid=sid)
 
 
+async def _is_set(sid: str) -> bool:
+    r = await api.call("xray", "sub", sid, "status")
+    return bool(r.ok and isinstance(r.data, dict) and r.data.get("set"))
+
+
 @act("ap")
 async def _ap(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     sid = await _sid(state)
     if arg not in {k for _, k in APPS}:
         await screen(cb, sid=sid)
+        return
+    if not await _is_set(sid):
+        # Подписки ещё нет — приложение только запоминается, сразу
+        r = await api.call("xray", "sub", sid, "app", arg)
+        if not r.ok:
+            await ui.render(cb, ui.fail(r, APP_TITLE), ui.kb(ui.back(act.data("app"))))
+            return
+        await _app(cb, state, "")
         return
     await jobs.start(cb, APP_TITLE, "xray", "sub", sid, "app", arg, back_to=act.data("o", sid))
 
@@ -382,6 +395,13 @@ async def _hdr_text(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
         await msg.delete()
     if ":" not in text or len(text) > 8000:
         await ask.retry(msg, state, ctx, "Нужны строки «Имя: значение», например <code>User-Agent: Happ/5.5.0</code>")
+        return
+    if not await _is_set(sid):
+        r = await api.call("xray", "sub", sid, "app", "custom", stdin=text + "\n")
+        if not r.ok:
+            await ask.retry(msg, state, ctx, r.message or "Заголовки не приняты")
+            return
+        await _app(msg, state, "")
         return
     await jobs.start(msg, APP_TITLE, "xray", "sub", sid, "app", "custom", stdin=text + "\n", back_to=act.data("o", sid))
 

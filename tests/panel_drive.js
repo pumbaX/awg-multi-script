@@ -987,11 +987,11 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
   await step("подписка Xray: адрес — задачей через stdin, не аргументом; http — с вопросом; состояние и кнопки", async () => {
     let st = { set: false, site: "", insecure: false, title: "", count: 0, skipped: 0, updated: 0, checked: 0, error: "",
       every: 6, next: 0, up: 0, down: 0, total: 0, expire: 0, app: "auto", got: "", app_label: "Авто", hwid: false, headers: [] };
-    const jobsSeen = [];
+    const jobsSeen = [], subCalls = [];
     const ok = (data) => ({ contentType: "application/json", body: JSON.stringify({ ok: true, log: "", error: "", data }) });
     await page.route(/\/api\/call$/, (route) => {
       const b = JSON.parse(route.request().postData() || "{}");
-      if (b.args && b.args[0] === "xray" && b.args[1] === "sub") return route.fulfill(ok(st));
+      if (b.args && b.args[0] === "xray" && b.args[1] === "sub") { subCalls.push(b.args.join(" ")); return route.fulfill(ok(st)); }
       return route.continue();
     });
     await page.route("**/api/job", (r) => {
@@ -1006,6 +1006,15 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       if (!(heads.indexOf("Приложение") >= 0 && heads.indexOf("Приложение") < heads.indexOf("Адрес подписки")))
         throw new Error("новая подписка: «Приложение» не над адресом: " + JSON.stringify(heads));
       const inp = "input[aria-label='Адрес подписки']";
+      // Новая подписка: приложение запоминается сразу, без задачи — введённый адрес остаётся в поле
+      await page.fill(inp, "https://keep.example.org/sub/KEEP");
+      await page.click("[data-name=xray-sub-app] .chip >> text=INCY");
+      await page.waitForSelector("[data-name=xray-sub-app] .chip.on >> text=INCY");
+      await page.waitForSelector("[data-name=xray-sub] >> text=INCY Android");
+      if (jobsSeen.length || await page.inputValue(inp) !== "https://keep.example.org/sub/KEEP" || !subCalls.includes("xray sub 1 app incy"))
+        throw new Error("новая подписка, приложение: " + JSON.stringify([jobsSeen, subCalls, await page.inputValue(inp)]));
+      await page.click("[data-name=xray-sub-app] .chip >> text=Авто");
+      await page.waitForSelector("[data-name=xray-sub-app] .chip.on >> text=Авто");
       await page.fill(inp, "не адрес");
       await expectAlert("Нужен адрес подписки", () => page.click("button:has-text('Задать подписку')"));
       if (jobsSeen.length) throw new Error("не адрес — задача всё равно запущена");

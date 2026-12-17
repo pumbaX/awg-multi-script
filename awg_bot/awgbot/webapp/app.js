@@ -4967,6 +4967,8 @@ route(/^\/tunnels\/xray\/observatory\/url$/, async (ctx) => {
 const SUB_EVERY = [["auto", "🤖 Авто"], ["1", "1 ч"], ["3", "3 ч"], ["6", "6 ч"], ["12", "12 ч"], ["24", "24 ч"], ["0", "✋ Вручную"]];
 const SUB_APPS = [["auto", "🤖 Авто"], ["v2rayn", "v2rayN"], ["happ", "Happ"], ["incy", "INCY"], ["v2raytun", "v2RayTun"],
   ["custom", "✍️ Свои заголовки"]];
+const SUB_APP_LABELS = { auto: "Авто", v2rayn: "v2rayN", happ: "Happ iOS", incy: "INCY Android", v2raytun: "v2RayTun Android",
+  custom: "свои заголовки" };
 // Подписки Xray списком: название, сайт, серверов, ошибка; «➕ Добавить» — экран новой
 // (номер — первый свободный). Ни одной — сразу экран новой
 route(/^\/tunnels\/xray\/sub$/, async (ctx) => {
@@ -5012,9 +5014,15 @@ route(/^\/tunnels\/xray\/sub\/([1-9])$/, async (ctx, id) => {
   const curApp = s.app || "auto", appTitle = "Подписка: приложение";
   const hdrTa = h("textarea", { rows: 6, autocapitalize: "off", autocomplete: "off", spellcheck: "false",
     "aria-label": "Свои заголовки", placeholder: "User-Agent: Happ/5.5.0/ios/1797000000\nX-HWID: 0123456789abcdef" });
-  const hdrSave = btn("✍️ Применить заголовки", async () => {
+  const hdrSave = btn("✍️ Применить заголовки", async (b) => {
     const v = hdrTa.value.trim();
     if (!v.includes(":") || v.length > 8000) return fail(new Error("Нужны строки «Имя: значение»"));
+    if (!s.set) {
+      return busy(b, async () => {
+        await callR(["xray", "sub", id, "app", "custom"], { stdin: v + "\n" });
+        hdrTa.value = ""; hdrBox.replaceChildren(); appPicked("custom");
+      });
+    }
     hdrTa.value = "";
     await runJob(ctx, appTitle, ["xray", "sub", id, "app", "custom"], null, Object.assign({ stdin: v + "\n" }, here));
   }, "btn-primary btn-block");
@@ -5022,9 +5030,21 @@ route(/^\/tunnels\/xray\/sub\/([1-9])$/, async (ctx, id) => {
   const nameSave = btn("✏️ Сохранить название", (b) => busy(b, async () => {
     await call("xray", "sub", id, "name", nameIn.value.trim()); haptic(); toast("Название сохранено"); replace(`/tunnels/xray/sub/${id}`);
   }));
+  // Подписка не задана: приложение только запоминается — сразу, на этом же экране
+  // (без задачи и ухода с экрана: введённый адрес остаётся в поле)
+  const appVal = h("span", {}, s.app_label || "Авто");
+  const appRow = kv("Приложение", appVal);
+  if (!s.set && curApp === "auto") appRow.style.display = "none";
+  const appPicked = (k) => {
+    appChips.querySelectorAll(".chip").forEach((c) => c.classList.toggle("on", c.dataset.app === k));
+    appVal.textContent = SUB_APP_LABELS[k] || k;
+    appRow.style.display = k === "auto" ? "none" : "";
+    haptic(); toast("Приложение: " + (SUB_APP_LABELS[k] || k));
+  };
   const appChips = h("div", { class: "chips", "data-name": "xray-sub-app" }, SUB_APPS.map(([k, l]) =>
-    h("button", { class: "chip" + (curApp === k ? " on" : ""), onclick: () => {
+    h("button", { class: "chip" + (curApp === k ? " on" : ""), "data-app": k, onclick: (ev) => {
       if (k === "custom") return hdrBox.replaceChildren(hdrTa, h("div", { style: "margin-top:8px" }, hdrSave));
+      if (!s.set) return busy(ev.currentTarget, async () => { await call("xray", "sub", id, "app", k); hdrBox.replaceChildren(); appPicked(k); });
       runJob(ctx, appTitle, ["xray", "sub", id, "app", k], null, here);
     } }, l)));
   const hdrs = (s.headers || []).filter(Boolean);
@@ -5067,7 +5087,7 @@ route(/^\/tunnels\/xray\/sub\/([1-9])$/, async (ctx, id) => {
       kv("Подписка", s.set ? h("span", { class: "ok" }, "● " + (s.name || s.site) + (s.site && s.site !== s.name ? " · " + s.site : ""))
         : h("span", { class: "muted" }, "○ не задана")),
       s.set ? kv("Серверов", String(s.count || 0) + (s.skipped ? ` (пропущено ${s.skipped})` : "")) : null,
-      s.set || curApp !== "auto" ? kv("Приложение", s.app_label || "Авто") : null,
+      appRow,
       s.set && s.updated ? kv("Обновлена", fmtTime(s.updated) + (s.every ? ` · сама — раз в ${s.every} ч` : " · только вручную")) : null,
       s.set && s.total ? kv("Трафик", h("span", { class: used >= 0.9 * s.total ? "warn" : "" }, fmtBytes(used) + " из " + fmtBytes(s.total))) : null,
       s.set && s.expire ? kv("Действует до", h("span", { class: left < 3 * 86400 ? "warn" : "" },

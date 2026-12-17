@@ -3086,9 +3086,14 @@ async def run():
     XS = {"set": False, "site": "", "insecure": False, "title": "", "count": 0, "skipped": 0, "updated": 0, "checked": 0,
           "error": "", "every": 6, "next": 0, "up": 0, "down": 0, "total": 0, "expire": 0,
           "app": "auto", "got": "", "app_label": "Авто", "hwid": False, "headers": []}
-    xs_jobs = []
+    xs_jobs, xs_quick = [], []
+    XS_LABELS = {"auto": "Авто", "incy": "INCY Android", "custom": "свои заголовки"}
 
     async def xs_call(*args, **kw):
+        if args[:4] == ("xray", "sub", "1", "app") and not XS["set"]:
+            xs_quick.append((args, kw.get("stdin")))
+            XS.update(app=args[4], app_label=XS_LABELS.get(args[4], args[4]))
+            return botapi.Result(True)
         if args[:3] == ("xray", "sub", "list"):
             return botapi.Result(True, data={"next": 2 if XS["set"] else 1, "subs": [
                 {"id": 1, "name": XS.get("name") or XS["site"], "site": XS["site"], "count": XS["count"], "excluded": 0,
@@ -3114,6 +3119,18 @@ async def run():
         and ("📱 Приложение", "xs:app") in buttons and "Приложение:" not in text
         and buttons.index(("📱 Приложение", "xs:app")) < buttons.index(("➕ Задать адрес", "xs:set"))
         and not any(d in ("xs:upd", "xs:off") for _, d in buttons), [text, buttons])
+    await press("xs:app")
+    text, buttons = screen(await press("xs:ap:incy"))
+    chk("новая подписка: приложение запоминается сразу, без задачи — ✅ на нём, экран тот же",
+        not xs_jobs and xs_quick == [(("xray", "sub", "1", "app", "incy"), None)] and ("✅ INCY", "xs:ap:incy") in buttons
+        and "Сейчас: <b>INCY Android</b>" in text, [xs_quick, xs_jobs, buttons])
+    await press("xs:hdr")
+    text, buttons = screen(await say("User-Agent: Test/1.0"))
+    chk("новая подписка: свои заголовки — тоже сразу, сообщение удалено, ✅ на «Свои заголовки»",
+        not xs_jobs and xs_quick[-1] == (("xray", "sub", "1", "app", "custom"), "User-Agent: Test/1.0\n")
+        and LAST_SAID[0] in SESSION.deleted and ("✅ ✍️ Свои заголовки", "xs:hdr") in buttons, [xs_quick, buttons])
+    await press("xs:ap:auto")
+    xs_quick.clear()
     await press("xs:set")
     TOKEN = "https://sub.example.org/sub/SECRETTOKEN42"
     text, _ = screen(await say("не адрес"))
