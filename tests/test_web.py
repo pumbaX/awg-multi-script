@@ -327,6 +327,20 @@ print(json.dumps(out))
     chk("панель сама: чужой адрес — 404 до входа и API, свой — дальше", u.get("mw", [])[:2] == [404, 200], u)
     chk("панель сама: с адреса сервера на него же (прокси на сервере, 3x-ui и т. п.) — как чужой адрес, 404",
         u.get("mw", [])[2:] == [404, 404, 404], u)
+    # Уведомление о входе — в журнал чистки бота (старые бот удаляет из чата); не ушло — не пишется
+    code3 = ("import asyncio, sys, types\nsys.path.insert(0, sys.argv[1])\nfrom awgbot import web, sentlog\n"
+             "class B:\n    async def send_message(self, uid, text):\n"
+             "        if uid == 2:\n            raise RuntimeError('нет сети')\n"
+             "        return types.SimpleNamespace(message_id=40 + uid)\n"
+             "async def go():\n    n = web.Notifier()\n    n.bot, n.owners = B(), [1, 2, 3]\n    n.bot.id = 777\n"
+             "    n.send('🔐 вход')\n    await asyncio.gather(*web._bg)\n"
+             "    print([(c, m, k, b) for _, c, m, k, b in sentlog.read()])\n"
+             "asyncio.run(go())\n")
+    r = subprocess.run([sys.executable, "-c", code3, os.path.join(HERE, "..", "awg_bot")],
+                       env=dict(uenv, AWG_BOT_STATE=os.path.join(ud, "botstate")), capture_output=True, text=True,
+                       timeout=60)
+    chk("вход в панель: номера уведомлений — в журнал чистки бота, вид web",
+        r.stdout.strip() == "[(1, 41, 'web', 777), (3, 43, 'web', 777)]", [r.stdout, r.stderr[-600:]])
     # Возврат правила: любой сбой одного круга (здесь — не-UTF-8 в stderr apply) не останавливает задачу
     fw = os.path.join(ud, "fw.sh")
     open(fw, "w").write("#!/bin/bash\necho \"$1\" >> \"$(dirname \"$0\")/fw.calls\"\n"

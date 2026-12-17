@@ -154,7 +154,7 @@ CERT_DIR="{ROOT}/etc/awg2/cert"; CERT_FULL="$CERT_DIR/fullchain.pem"; CERT_KEY="
 CERT_STATE="{ROOT}/var/lib/awg2/cert"; ACME_DIR="{ROOT}/acme.sh"; ACME_HOME="{ROOT}/var/lib/awg2/acme"
 CERT_FIND_ROOT="{ROOT}"
 EXPIRE_STATE_DIR="{ROOT}/var/lib/awg2-expire"; EXPIRE_LOG="{ROOT}/expire.log"; BOT_CONF="{ROOT}/bot.conf"
-BOT_ADMINS="{ROOT}/admins.json"; TRAFFIC_DB="$STATE_DIR/traffic.json"
+BOT_ADMINS="{ROOT}/admins.json"; BOT_SENT_LOG="{ROOT}/notify_sent.tsv"; TRAFFIC_DB="$STATE_DIR/traffic.json"
 EXPIRE_STALE=999999999      # сторож таймера в песочнице молчит; его проверка — отдельно
 BACKUP_DIR="{ROOT}/awg_backup"; MOD_BACKUP_DIR="{ROOT}/mod-backups"; UPDATE_CHANNEL_FILE="$STATE_DIR/channel"
 STATS_MARK="$STATE_DIR/stats_sent"; STATS_OFF_FILE="$STATE_DIR/stats_off"
@@ -333,7 +333,9 @@ case "$cmd" in
     mkdir -p "$dir"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes -days 6 -subj "/CN=$name" \
       -keyout "$dir/$name.key" -out "$dir/fullchain.cer" 2>/dev/null || exit 1
-    echo "Cert success." ;;
+    echo "[Thu Dec 17 12:00:00 UTC 2026] Le_OrderFinalize='https://acme.example/finalize/1/2'"
+    echo "[Thu Dec 17 12:00:00 UTC 2026] Le_LinkCert='https://acme.example/cert/3'"
+    echo "[Thu Dec 17 12:00:00 UTC 2026] Cert success." ;;
   --install-cert) cp "$dir/$name.key" "$key" && cp "$dir/fullchain.cer" "$full" ;;
   --remove) rm -rf "$dir" ;;
 esac

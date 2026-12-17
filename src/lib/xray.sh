@@ -936,7 +936,8 @@ _xray_sub_sync() {  # адрес 0|1 варианты [файл своих за�
   [[ "$got" == saved ]] || app=("APPGOT=$got" "HEADERS=$(base64 -w0 < "$d/h.$got")")
   # Исключённые серверы (руками и фильтром по имени) — не выходы; список всех — для выбора
   tr ',' '\n' <<< "$(_xsub_get SKIP)" > "$d/skip"
-  if ! py xray-sub-skip "$d/parsed.json" "$(_xsub_all)" "$d/skip" "$(_xsub_get FILTER)" 2>"$d/perr"; then
+  # Список с галочками — на место только с удачным обновлением: неудача исключений откатывает их
+  if ! py xray-sub-skip "$d/parsed.json" "$d/all" "$d/skip" "$(_xsub_get FILTER)" 2>"$d/perr"; then
     _xsub_fail "Подписка: $(tail -1 "$d/perr")"; return 1
   fi
   bad=$(_xsub_probe "$d/parsed.json") || { _xsub_fail "Серверы подписки не проверены"; return 1; }
@@ -966,6 +967,7 @@ _xray_sub_sync() {  # адрес 0|1 варианты [файл своих за�
     fi
   fi
   mapfile -t meta < <(py xray-sub-meta "$d/headers")
+  write_file "$(_xsub_all)" 600 < "$d/all"
   _xsub_set "${meta[@]}" "${app[@]}" "COUNT=$n" "SKIPPED=$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("skipped", 0)))' "$d/parsed.json")" \
     "UPDATED=$(date +%s)" "CHECKED=$(date +%s)" "ERROR=" \
     "EXCL=$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("excluded", 0)))' "$d/parsed.json")"
@@ -1121,7 +1123,7 @@ _xsub_forget() {
 }
 
 # Туннель Xray включён и держится только на серверах подписки
-xray_sub_only() { xray_sub_on && _xray_enabled && ! xray_tags | grep -qv "^$(_xsub_pfx)"; }
+xray_sub_only() { xray_sub_on && _xray_enabled && ! grep -qv "^$(_xsub_pfx)" < <(xray_tags); }
 
 # Убрать подписку и её серверы. Если туннель держится только на них — отказ,
 # а с down — туннель выключается (клиенты идут напрямую) и подписка убирается.
@@ -1129,7 +1131,7 @@ xray_sub_off() {  # [down]
   local res changed gone=() subs=() moved=""
   xray_installed || { err "Xray не установлен"; return 1; }
   xray_sub_on || [[ -s "$XRAY_SUB_LIST" ]] || { info "Подписки нет"; return 0; }
-  if ! xray_tags | grep -qv "^$(_xsub_pfx)" && _xray_enabled; then
+  if ! grep -qv "^$(_xsub_pfx)" < <(xray_tags) && _xray_enabled; then
     if [[ "${1:-}" != down ]]; then
       err "Туннель Xray работает только на серверах подписки — сначала выключи его или добавь свой выход ссылкой"
       info "Или убери подписку вместе с туннелем: он выключится, клиенты пойдут напрямую"
@@ -1599,7 +1601,7 @@ xray_check() {  # [auto] [ТЕГ…]
     pid=$!
     for i in $(seq 1 30); do
       kill -0 "$pid" 2>/dev/null || break
-      ss -ltnH "sport = :$base" 2>/dev/null | grep -q . && break
+      grep -q . < <(ss -ltnH "sport = :$base" 2>/dev/null) && break
       sleep 0.1
     done
     kill -0 "$pid" 2>/dev/null && break

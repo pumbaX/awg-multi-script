@@ -5047,6 +5047,19 @@ route(/^\/tunnels\/xray\/sub\/([1-9])$/, async (ctx, id) => {
   const srvSave = btn("💾 Применить", () => runJob(ctx, "Подписка: серверы", ["xray", "sub", id, "skip"], null,
     Object.assign({ stdin: fltIn.value.trim() + "\n" + [...skipSet].map((t) => t + "\n").join("") }, here)), "btn-primary btn-block");
   const kept = srvs.filter((x) => !x.skip && !x.filt).length;
+  const addrBlock = [h("h2", {}, s.set ? "Сменить адрес" : "Адрес подписки"), url,
+    s.set ? null : h("label", {}, "Название — его видно в Обзоре и в выборе выхода клиенту"), s.set ? null : nameIn,
+    h("div", { style: "margin-top:8px" }, enterTo(save, url)),
+    hint("Ссылка «для приложения» из панели провайдера; подойдёт и ссылка приложения вида happ://add/https://…. "
+      + "Адрес — секрет (в нём ключ доступа): Тулза хранит его только на сервере, на экранах показывает только сайт.")];
+  const appBlock = [h("h2", {}, "Приложение"),
+    hint("Провайдер отдаёт серверы только «своим» приложениям, остальным — заглушки или ошибку. Тулза представится "
+      + "выбранным приложением; «Авто» перебирает v2rayN, Happ (iOS), INCY и v2RayTun (Android), пока не придут серверы."),
+    appChips, hdrBox,
+    hdrs.length ? h("pre", { class: "small", "data-name": "xray-sub-headers" }, hdrs.join("\n")) : null,
+    s.hwid_id ? h("div", { class: "small muted", "data-name": "xray-sub-hwid" }, `HWID: ${s.hwid_id}`) : null,
+    hint("Happ, INCY и v2RayTun — с HWID, как настоящие: у каждого свой и постоянный, удаление подписки его не "
+      + "сбрасывает — провайдер видит одно устройство.")];
   ctx.put(title("📡 Подписка Xray" + (id === "1" ? "" : " №" + id)),
     hint("Серверы из подписки провайдера (3x-ui, Marzban, Remnawave…) становятся выходами Xray и обновляются сами. "
       + "Свои выходы (ссылкой) не трогаются; клиенту можно закрепить сервер подписки, как обычный выход."),
@@ -5080,19 +5093,8 @@ route(/^\/tunnels\/xray\/sub\/([1-9])$/, async (ctx, id) => {
       hint("«Авто» — как велит сама подписка, без этого — раз в 6 ч. «Вручную» — только кнопкой «Обновить сейчас».")] : null,
     s.set ? h("h2", {}, "Название") : null,
     s.set ? nameIn : null, s.set ? h("div", { style: "margin-top:8px" }, nameSave) : null,
-    h("h2", {}, s.set ? "Сменить адрес" : "Адрес подписки"), url,
-    s.set ? null : h("label", {}, "Название — его видно в Обзоре и в выборе выхода клиенту"), s.set ? null : nameIn,
-    h("div", { style: "margin-top:8px" }, enterTo(save, url)),
-    hint("Ссылка «для приложения» из панели провайдера; подойдёт и ссылка приложения вида happ://add/https://…. "
-      + "Адрес — секрет (в нём ключ доступа): Тулза хранит его только на сервере, на экранах показывает только сайт."),
-    h("h2", {}, "Приложение"),
-    hint("Провайдер отдаёт серверы только «своим» приложениям, остальным — заглушки или ошибку. Тулза представится "
-      + "выбранным приложением; «Авто» перебирает v2rayN, Happ (iOS), INCY и v2RayTun (Android), пока не придут серверы."),
-    appChips, hdrBox,
-    hdrs.length ? h("pre", { class: "small", "data-name": "xray-sub-headers" }, hdrs.join("\n")) : null,
-    s.hwid_id ? h("div", { class: "small muted", "data-name": "xray-sub-hwid" }, `HWID: ${s.hwid_id}`) : null,
-    hint("Happ, INCY и v2RayTun — с HWID, как настоящие: у каждого свой и постоянный, удаление подписки его не "
-      + "сбрасывает — провайдер видит одно устройство."));
+    // Новая подписка: сначала приложение (им и скачается), потом адрес
+    s.set ? [addrBlock, appBlock] : [appBlock, addrBlock]);
 });
 
 // tun2socks
@@ -6333,7 +6335,7 @@ route(/^\/bot$/, async (ctx) => {
       d.owner ? menuItem("👮 Админы", `владельцев ${d.owners}, приглашённых ${d.invited}`, () => go("/bot/admins")) : null,
       d.owner && !WEB ? menuItem("🎨 Оформление", "иконки custom emoji в боте", () => go("/bot/look")) : null,
       d.owner ? menuItem("📱 Mini App и сертификат", w.running ? w.url : "не запущена", () => go("/bot/app")) : null,
-      d.owner ? menuItem("🔔 Уведомления", "awg0, перезагрузка, ядро, новая версия, диск, поддержка", () => go("/bot/alerts")) : null),
+      d.owner ? menuItem("🔔 Уведомления", "awg0, перезагрузка, ядро, новая версия, диск, поддержка, чистка чата", () => go("/bot/alerts")) : null),
     d.owner ? btn("🗑 Удалить бота", async () => {
       if (!await confirmTg("Удалить бота: службу, код и конфиг с токеном? AWG не затрагивается, конфиг копируется в бэкапы.")) return;
       if (!await confirmTg("Точно удалить? Панель и бот перестанут работать.")) return;
@@ -6364,7 +6366,11 @@ route(/^\/bot\/alerts$/, async (ctx) => {
       if (!a.owner) throw new Error("Уведомления настраивает только владелец");
       await post("/api/alerts", { kind: k.id, on });
     })),
-    hint("Сроки и лимиты трафика клиентов сообщает таймер awg2 — эти уведомления приходят всегда, даже когда бот остановлен."));
+    hint("Сроки и лимиты трафика клиентов сообщает таймер awg2 — эти уведомления приходят всегда, даже когда бот остановлен."),
+    switchRow("🧹 Чистка чата", "уведомления старше 25 часов бот удаляет из чата, три последних из них оставляет; экраны бота, автобэкапы и поздравления не трогает", a.clean !== false, async (on) => {
+      if (!a.owner) throw new Error("Уведомления настраивает только владелец");
+      await post("/api/alerts", { clean: on });
+    }));
 });
 
 route(/^\/bot\/proxy$/, async (ctx) => {

@@ -241,6 +241,7 @@ WGOBF_BUNDLE_V=3               # формат комплекта клиента:
 # ── Telegram-бот ──────────────────────────────────────────
 BOT_CONF="/etc/awg-bot.conf"
 BOT_ADMINS="/var/lib/awg-bot/admins.json"   # приглашённые админы (ведёт бот)
+BOT_SENT_LOG="/var/lib/awg-bot/notify_sent.tsv"  # отправленные уведомления: их чистит бот
 BOT_DIR="/opt/awg-bot"
 BOT_UNIT="awg-bot.service"
 # Веб-панель (awgbot.web): конфиг с хешем пароля, журнал входов, самоподписанный сертификат

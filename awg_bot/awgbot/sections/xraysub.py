@@ -127,10 +127,12 @@ async def screen(target: ui.Target, note: str = "", sid: str = "1", back: str = 
     text += lines_of(d)
     if on and int(d.get("count") or 0) > 1:
         text.append("\n<i>Серверов несколько — ⚖️ Балансировщик (leastPing) выберет самый быстрый.</i>")
+    addr = ("✏️ Сменить адрес" if on else "➕ Задать адрес", act.data("set"))
+    app = ("📱 Приложение", act.data("app"))
     await ui.render(target, "\n".join(text), ui.kb(
         ("🔄 Обновить сейчас", act.data("upd")) if on else None,
-        ("✏️ Сменить адрес" if on else "➕ Задать адрес", act.data("set")),
-        ("📱 Приложение", act.data("app")),
+        # Новая подписка: сначала приложение (им и скачается), потом адрес
+        *((addr, app) if on else (app, addr)),
         ("✏️ Название", act.data("nm")) if on else None,
         ("🧹 Серверы", act.data("srv")) if on and d.get("servers") else None,
         ("🕒 Обновление", act.data("ev")) if on else None,
@@ -336,7 +338,7 @@ async def _ev(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 @act("nm")
 async def _nm(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     await ask.ask(cb, state, "xs_name", "Пришли название подписки — до 32 знаков. Его видно в Обзоре и в "
-                                        "выборе выхода клиенту.", act.data(),
+                                        "выборе выхода клиенту.", act.data("o", await _sid(state)),
                   buttons=[("↩️ Как в подписке", act.data("nmr"))])
 
 

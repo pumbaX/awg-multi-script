@@ -1002,6 +1002,9 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       { state: "done", log: "√ Подписка: серверов 4\n", offset: 1, ok: true, data: null } }) }));
     try {
       await nav("/tunnels/xray/sub", "[data-name=xray-sub] >> text=не задана");
+      const heads = await page.$$eval("#app h2", (a) => a.map((x) => x.textContent));
+      if (!(heads.indexOf("Приложение") >= 0 && heads.indexOf("Приложение") < heads.indexOf("Адрес подписки")))
+        throw new Error("новая подписка: «Приложение» не над адресом: " + JSON.stringify(heads));
       const inp = "input[aria-label='Адрес подписки']";
       await page.fill(inp, "не адрес");
       await expectAlert("Нужен адрес подписки", () => page.click("button:has-text('Задать подписку')"));
@@ -1024,6 +1027,9 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
         every: 12, up: 5 * 2 ** 30, down: 5 * 2 ** 30, total: 10 * 2 ** 30, expire: Math.floor(Date.now() / 1000) + 86400,
         error: "Подписка не скачалась: сервер ответил ошибкой 404" });
       await nav("/tunnels/xray/sub", "[data-name=xray-sub] >> text=Мой VPN · sub.example.org");
+      const heads2 = await page.$$eval("#app h2", (a) => a.map((x) => x.textContent));
+      if (!(heads2.indexOf("Сменить адрес") >= 0 && heads2.indexOf("Сменить адрес") < heads2.indexOf("Приложение")))
+        throw new Error("заданная подписка: адрес над приложением: " + JSON.stringify(heads2));
       await page.waitForSelector("[data-name=xray-sub] >> text=4 (пропущено 1)");
       await page.waitForSelector("[data-name=xray-sub] >> text=раз в 12 ч");
       await page.waitForSelector("[data-name=xray-sub] .warn >> text=ошибкой 404");
@@ -2394,16 +2400,21 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
     await nav("/bot", "text=Уведомления");
     await page.click("text=Уведомления");
     await page.waitForSelector("h1:has-text('Уведомления')");
-    if (await page.locator(".switch.on").count() !== 11) throw new Error("ждали 11 включённых уведомлений");
+    if (await page.locator(".switch.on").count() !== 12) throw new Error("ждали 11 включённых уведомлений и чистку чата");
+    await page.waitForSelector(".card.item:has-text('🧹 Чистка чата') >> text=старше 25 часов");
     await page.waitForSelector(".card.item:has-text('Xray: через выход трафик не идёт и снова работает')");
     await page.waitForSelector(".card.item:has-text('Exit-нода не отвечает и снова работает')");
     await page.waitForSelector(".card.item:has-text('WARP упал или не отвечает и снова работает')");
     await page.waitForSelector(".card.item:has-text('Пятница: поддержать проект') >> text=только владельцу");
     await page.waitForSelector(".card.item:has-text('1 января в 00:01: поздравление с Новым годом') >> text=по их времени");
     await page.click(".card.item >> text=Диск заполнен");
+    await page.waitForFunction(() => document.querySelectorAll(".switch.on").length === 11);
+    await page.click(".card.item >> text=Чистка чата");
     await page.waitForFunction(() => document.querySelectorAll(".switch.on").length === 10);
     await nav("/bot/alerts", ".switch");
-    if (await page.locator(".switch.on").count() !== 10) throw new Error("выключенное уведомление не сохранилось");
+    if (await page.locator(".switch.on").count() !== 10) throw new Error("выключенное уведомление и чистка не сохранились");
+    await page.click(".card.item >> text=Чистка чата");
+    await page.waitForFunction(() => document.querySelectorAll(".switch.on").length === 11);
     await shot("52a-alerts");
   });
   await step("меню бота в чат", async () => {

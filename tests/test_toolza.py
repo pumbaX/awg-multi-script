@@ -132,6 +132,15 @@ with open(os.path.join(ROOT, "admins.json"), "w") as f:
     json.dump({"version": 1, "admins": {"33": {}, "22": {}}, "invites": {}}, f)
 rc, out, _ = bash('py tg-targets "$BOT_CONF" "$BOT_ADMINS"')
 chk("уведомления: владельцы, приглашённые, прокси", out.split("\n")[:5] == ["1:AA", "socks5://127.0.0.1:1080", "11", "22", "33"], out)
+# Номер ушедшего уведомления — в журнал бота (старые он удаляет из чата); не ушло — не пишется
+rc, out, _ = bash(r"""curl() { local c; c=$(cat); [[ "$c" =~ chat_id=([0-9]+) ]] || return 1
+  [[ "${BASH_REMATCH[1]}" == 22 ]] && return 22
+  printf '{"ok":true,"result":{"message_id":5%s,"chat":{"id":1}}}' "${BASH_REMATCH[1]}"; }
+rm -f "$BOT_SENT_LOG"; _expire_notify "🚫 тест"; echo "rc=$?"; cat "$BOT_SENT_LOG" """)
+rows = [ln.split("\t") for ln in out.splitlines() if "\t" in ln]
+chk("сроки клиентов: номера сообщений — в журнал чистки бота, вид expire, id бота из токена",
+    "rc=0" in out and [tuple(r[1:]) for r in rows] == [("11", "511", "expire", "1"), ("33", "533", "expire", "1")]
+    and all(r[0].isdigit() for r in rows), out)
 os.remove(os.path.join(ROOT, "bot.conf"))
 
 EXIT = os.path.join(TMP, "exit.conf")
@@ -2363,6 +2372,8 @@ c = calls()
 chk("сертификат на IP: Let's Encrypt, http-01 на 80-м порту, профиль shortlived, продление через 3 дня",
     r.get("ok") and "--issue --server letsencrypt -d 203.0.113.10 --standalone --httpport 80" in c
     and "--cert-profile shortlived --days 3" in c, [r.get("log"), c[-500:]])
+chk("в выводе выпуска — ход, без служебных строк Le_… (адреса заказа)",
+    "Cert success." in (r.get("log") or "") and "Le_" not in (r.get("log") or ""), r.get("log"))
 st = api("cert", "status").get("data") or {}
 chk("сертификат на месте, срок читается",
     st.get("installed") and st.get("kind") == "ip" and st.get("name") == "203.0.113.10"

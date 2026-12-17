@@ -36,7 +36,7 @@ except ImportError:
 
 import aiohttp  # noqa: E402
 from aiogram.client.session.base import BaseSession  # noqa: E402
-from aiogram.exceptions import TelegramBadRequest  # noqa: E402
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter  # noqa: E402
 from aiogram.fsm.storage.base import StorageKey  # noqa: E402
 from aiogram.types import (CallbackQuery, Chat, ChatMemberLeft, ChatMemberMember, ChatMemberUpdated,  # noqa: E402
                            InlineKeyboardMarkup, Message, MessageEntity, Sticker, StickerSet, Update, User)
@@ -46,6 +46,7 @@ from aiogram.types import (CallbackQuery, Chat, ChatMemberLeft, ChatMemberMember
 PREMIUM = {"mode": "strip"}
 # Telegram не принимает адрес Mini App (например, IP вместо домена)
 WEBAPP_REJECT = [False]
+DELETE_FAIL = [None]        # исключение на deleteMessages (чистка уведомлений)
 PACK = {"🖥": "111", "👥": "222", "🌐": "333", "🗑": "444", "⭐": "555", "💿": "666", "🟢": "777"}
 
 # ── Окружение бота ────────────────────────────────────────
@@ -116,6 +117,13 @@ class FakeSession(BaseSession):
         if name == "DeleteMessage":
             self.deleted.add(method.message_id)
             self.chat.pop(method.message_id, None)
+            return True
+        if name == "DeleteMessages":
+            if DELETE_FAIL[0]:
+                raise DELETE_FAIL[0](method)
+            self.deleted |= set(method.message_ids)
+            for m in method.message_ids:
+                self.chat.pop(m, None)
             return True
         if name == "SetChatMenuButton" and WEBAPP_REJECT[0] and method.menu_button.type == "web_app":
             raise TelegramBadRequest(method=method, message="Bad Request: BUTTON_URL_INVALID")
@@ -1524,7 +1532,7 @@ async def run():
         and bst["last"] > t0 + 86400, bst)
     real_deliver = al._deliver
 
-    async def undelivered(fn, uid):
+    async def undelivered(fn, uid, kind=""):
         return False
     al._deliver = undelivered
     before = al.backup_info()["last"]
@@ -1570,6 +1578,65 @@ async def run():
     chk("выключение уведомления", not al.enabled("kernel") and al.enabled("update"), al.config())
     await press("ntf:t:kernel")
     await press("abk:m:off")
+
+    print("Чистка уведомлений")
+    from awgbot import sentlog
+    sentlog.PATH.unlink(missing_ok=True)
+    admins.add(333, 111)
+    mark = len(SESSION.sent)
+    await al.notify(BOT, "🔴 проверка чистки")
+    out = [m for n, m in SESSION.sent[mark:] if n == "SendMessage"]
+    rows = sentlog.read()
+    chk("уведомление — в журнал чистки: каждому получателю, вид alert, id этого бота",
+        len(out) == 2 and sorted(e[1] for e in rows if e[3] == "alert" and e[4] == BOT.id) == [111, 333], rows)
+    sentlog.PATH.unlink(missing_ok=True)
+    now = 2_000_000_000
+    h, me = 3600, BOT.id
+    for age, msg in ((1, 901), (24, 902), (26, 903), (27, 904), (28, 905), (29, 906), (30, 907)):
+        sentlog.record(me, 111, msg, "ping", now - age * h)
+    sentlog.record(me, 333, 950, "web", now - 40 * h)
+    sentlog.record(me, 333, 951, "web", now - 47 * h)
+    sentlog.record(me + 1, 111, 960, "web", now - 40 * h)        # прежний бот (токен сменили)
+    with open(sentlog.PATH, "a") as f:
+        f.write("мусор\n1\t2\n")
+    chk("отбор: старше 25 ч, кроме трёх свежих из них, — по каждому чату",
+        sorted(e[2] for e in sentlog.due([e for e in sentlog.read() if e[4] == me], now)) == [906, 907],
+        sentlog.due(sentlog.read(), now))
+    mark = len(SESSION.sent)
+    n = await sentlog.clean(BOT, now)
+    dels = [(m.chat_id, list(m.message_ids)) for x, m in SESSION.sent[mark:] if x == "DeleteMessages"]
+    left = sorted(e[2] for e in sentlog.read())
+    chk("чистка: одним deleteMessages на чат, из журнала — удалённые; записи другого бота — забыты, не удалены",
+        n == 2 and dels == [(111, [906, 907])] and left == [901, 902, 903, 904, 905, 950, 951]
+        and "мусор" not in sentlog.PATH.read_text(), [n, dels, left])
+    mark = len(SESSION.sent)
+    chk("повторный проход — ничего", await sentlog.clean(BOT, now) == 0
+        and not [x for x, _ in SESSION.sent[mark:] if x == "DeleteMessages"])
+    sentlog.record(me, 111, 908, "alert", now - 25 * h - 60)
+    DELETE_FAIL[0] = lambda m: TelegramRetryAfter(method=m, message="Too Many Requests", retry_after=5)
+    n = await sentlog.clean(BOT, now)
+    chk("Telegram просит подождать — записи остаются до следующего прохода",
+        n == 0 and 905 in [e[2] for e in sentlog.read()], sentlog.read())
+    DELETE_FAIL[0] = lambda m: TelegramForbiddenError(method=m, message="Forbidden: bot was blocked by the user")
+    n = await sentlog.clean(BOT, now)
+    chk("чат закрыт — записи уходят из журнала", n == 1 and 905 not in [e[2] for e in sentlog.read()],
+        sentlog.read())
+    DELETE_FAIL[0] = None
+    text, buttons = screen(await press("ntf"))
+    chk("экран уведомлений: «Чистка чата» включена, с пояснением",
+        ("✅ 🧹 Чистка чата", "ntf:cl") in buttons and "старше 25 часов" in text, [text[-300:], buttons])
+    denied = alerts(await press("ntf:cl", User(id=333, is_bot=False, first_name="Admin")))
+    chk("чистку переключает только владелец", denied and "только владелец" in denied[0] and sentlog.enabled(), denied)
+    text, buttons = screen(await press("ntf:cl"))
+    sentlog.record(me, 111, 909, "alert", now - 30 * h)
+    sentlog.record(me, 111, 910, "alert", now - 31 * h)
+    mark = len(SESSION.sent)
+    chk("выключена — ничего не удаляет", not sentlog.enabled() and ("⬜️ 🧹 Чистка чата", "ntf:cl") in buttons
+        and await sentlog.clean(BOT, now) == 0 and not [x for x, _ in SESSION.sent[mark:] if x == "DeleteMessages"],
+        buttons)
+    await press("ntf:cl")
+    admins.remove(333, removed_by=111)
+    sentlog.PATH.unlink(missing_ok=True)
 
     print("Кэш вызовов awg2")
     from awgbot import api as apimod
@@ -1967,10 +2034,15 @@ async def run():
         "wgobf:clus" not in st and store.monitored("wgobf:clus"), [st, store.notes()])
     wg_dump(900)
     mark = len(SESSION.sent)
+    from awgbot import sentlog as _sl
+    _sl.PATH.unlink(missing_ok=True)
     await _mon.tick(BOT, st, True)
     off = [m.text or "" for n, m in SESSION.sent[mark:] if n == "SendMessage"]
     chk("пропал больше 5 минут — «офлайн» с пометкой обфускатора", any("офлайн" in t and "clus · WG + обфускатор" in t
                                                                         for t in off) and "wgobf:clus" in st, [off, st])
+    chk("«офлайн» — в журнал чистки, вид ping", [e[3] for e in _sl.read()] == ["ping"] * len(off) and off,
+        _sl.read())
+    _sl.PATH.unlink(missing_ok=True)
     wg_dump(5)
     mark = len(SESSION.sent)
     await _mon.tick(BOT, st, True)
@@ -2346,6 +2418,11 @@ async def run():
         st3, _ = await api_("/api/settings", {"sort": ["x"]})
         st4, _ = await api_("/api/job/status", {"id": "20250101-000000-abcd", "offset": "²"})
         chk("панель: списки и «²» вместо строк/чисел — не 500", (st1, st2, st3, st4) == (400, 200, 200, 200), [st1, st2, st3, st4])
+        from awgbot import sentlog as _sl2
+        st5, b5 = await api_("/api/alerts", {"clean": False})
+        st6, b6 = await api_("/api/alerts", {"clean": True})
+        chk("панель: «Чистка чата» выключается и включается", st5 == st6 == 200 and b5.get("clean") is False
+            and b6.get("clean") is True and _sl2.enabled(), [st5, b5.get("clean"), st6, b6.get("clean")])
         st, body = await api_("/api/call", {"args": ["job", "list"]})
         chk("панель: команды вне белого списка — 403", st == 403, [st, body])
         st, body = await api_("/api/call", {"args": "status"})
@@ -3032,9 +3109,10 @@ async def run():
     text, buttons = screen(await press("xr"))
     chk("Xray: кнопка «📡 Подписка» и подсказка", ("📡 Подписка", "xs") in buttons and "Подписка — серверы" in text, buttons)
     text, buttons = screen(await press("xs"))
-    chk("подписки нет: что это, «➕ Задать адрес», назад в Xray",
+    chk("подписки нет: что это, сначала «📱 Приложение», потом «➕ Задать адрес», назад в Xray",
         "⚪️ Подписка не задана" in text and ("➕ Задать адрес", "xs:set") in buttons and ("◀️ Назад", "xr") in buttons
         and ("📱 Приложение", "xs:app") in buttons and "Приложение:" not in text
+        and buttons.index(("📱 Приложение", "xs:app")) < buttons.index(("➕ Задать адрес", "xs:set"))
         and not any(d in ("xs:upd", "xs:off") for _, d in buttons), [text, buttons])
     await press("xs:set")
     TOKEN = "https://sub.example.org/sub/SECRETTOKEN42"

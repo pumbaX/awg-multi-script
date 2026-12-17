@@ -24,7 +24,7 @@ from typing import Any
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
 
-from . import access, api, store, ui
+from . import access, api, sentlog, store, ui
 from .ui import esc
 
 log = logging.getLogger("awgbot.monitor")
@@ -51,7 +51,8 @@ async def _send(bot: Bot, text: str) -> None:
     for uid in access.all_ids():
         for attempt in (1, 2):
             try:
-                await bot.send_message(uid, text)
+                msg = await bot.send_message(uid, text)
+                sentlog.note(uid, msg, "ping", bot)
                 break
             except TelegramRetryAfter as e:
                 if attempt == 2:
