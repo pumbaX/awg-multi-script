@@ -4798,6 +4798,27 @@ const OBS_URLS = [["Google", "https://www.google.com/generate_204"],
   ["Cloudflare", "http://cp.cloudflare.com/generate_204"]];
 const OBS_INTERVALS = ["10s", "15s", "30s", "1m", "2m"];
 
+// Выходы Xray списком: выход по умолчанию, свои, потом серверы подписки. Их бывает
+// под сотню — показаны первые XO_MAX, «Показать все» раскрывает (запоминается, пока открыта панель)
+const XO_MAX = 5;
+function xrayOuts(d, tags, item) {
+  const order = [...tags].sort((a, b) => ((b === d.main) - (a === d.main)) || (isSubTag(a) - isSubTag(b)));
+  const box = h("div", { class: "card list", "data-name": "xray-outs" });
+  const draw = () => {
+    const all = S.xoAll || order.length <= XO_MAX;
+    // replaceChildren(null) вывел бы «null» — пустых узлов в списке нет
+    box.replaceChildren(...[...(order.length ? (all ? order : order.slice(0, XO_MAX)).map(item)
+      : [h("div", { class: "empty" }, "Выходов нет — добавь ссылкой или подпиской")]),
+    order.length > XO_MAX ? h("div", { class: "item", "data-name": "xo-more", role: "button",
+      onclick: () => { S.xoAll = !S.xoAll; draw(); } },
+    h("div", { class: "main" }, h("div", { class: "title" }, S.xoAll ? "Свернуть" : `Показать все (${order.length})`),
+      S.xoAll ? null : h("div", { class: "sub" }, `ещё ${order.length - XO_MAX}`)),
+    h("div", { class: "side" }, icon("chevron-down"))) : null].filter(Boolean));
+  };
+  draw();
+  return box;
+}
+
 route(/^\/tunnels\/xray$/, async (ctx) => {
   const r = await callR(["xray", "status"]);
   const d = r.data || {}, inst = d.installed, tags = d.tags || [];
@@ -4822,17 +4843,16 @@ route(/^\/tunnels\/xray$/, async (ctx) => {
       + "ссылку, старую удали и перезапусти Xray. Подробности — «📜 Журнал».") : null,
     inst ? switchRow("🇷🇺 РФ напрямую", "российские сайты мимо Xray", d.ru,
       (on) => runJob(ctx, `РФ-сайты напрямую: ${on ? "вкл" : "выкл"}`, ["xray", "ru", on ? "on" : "off"])) : null,
-    inst ? [h("h2", {}, "Выходы"),
-      h("div", { class: "card list" }, tags.length ? tags.map((t) => {
+    inst ? [h("h2", {}, "Выходы"), xrayOuts(d, tags, (t) => {
         const own = (d.clients || []).filter((c) => c.out === t).map((c) => c.name);
         // Сервер подписки — с именем из неё, тег — строкой ниже
         const name = ((d.outs || []).find((o) => o.tag === t) || {}).name || "";
         return h("div", { class: "item", "data-name": "xo-" + t, onclick: () => outbound(t) },
           h("div", { class: "main" }, h("div", { class: "title" }, name || t, d.main === t ? " " : null, d.main === t ? pill("по умолчанию", "ok") : null),
-            name ? h("div", { class: "sub" }, "📡 из подписки · " + t) : null,
+            isSubTag(t) ? h("div", { class: "sub" }, "📡 из подписки · " + t) : name ? h("div", { class: "sub" }, t) : null,
             own.length ? h("div", { class: "sub" }, "свой выход: " + own.join(", ")) : null),
           h("div", { class: "side" }, icon("chevron-right")));
-      }) : h("div", { class: "empty" }, "Выходов нет — добавь ссылкой или подпиской")),
+      }),
       tags.length > 1 ? hint(d.per_client ? "Клиенту можно закрепить свой выход: Клиенты → клиент → Маршрут. "
         + "Остальные идут через выход по умолчанию или балансировщик."
         : "Свой выход клиенту — только с inbound tun в самом Xray: обнови Xray.") : null,
@@ -4933,26 +4953,24 @@ route(/^\/tunnels\/xray\/sub$/, async (ctx) => {
   const s = (await call("xray", "sub", "status")) || {};
   const url = h("input", { type: "url", autocomplete: "off", autocapitalize: "off", spellcheck: "false",
     placeholder: "https://…", "aria-label": "Адрес подписки" });
-  // Название и свой HWID — необязательные: уходят в awg2 строками stdin после адреса
+  // Название — необязательное: уходит в awg2 второй строкой stdin после адреса
   const nameIn = h("input", { maxlength: 32, autocomplete: "off", placeholder: s.set ? "как сейчас" : "как в подписке",
     "aria-label": "Название подписки" });
-  const hwIn = h("input", { maxlength: 64, autocomplete: "off", autocapitalize: "off", spellcheck: "false",
-    placeholder: "необязательно — HWID телефона с приложением", "aria-label": "Свой HWID" });
-  const here = { onBack: () => replace("/tunnels/xray/sub") };
+  // «Назад» из задачи — этот же экран заново (replace на тот же адрес не перерисовывал)
+  const here = { onBack: () => render() };
   const save = btn(s.set ? "✏️ Сменить адрес" : "📡 Задать подписку", async () => {
-    const v = url.value.replace(/\s+/g, ""), nm = nameIn.value.trim(), hw = hwIn.value.replace(/\s+/g, "");
+    const v = url.value.replace(/\s+/g, ""), nm = nameIn.value.trim();
     // Ссылки приложений (happ://add/https://…) awg2 разбирает сам
     if (!/^[a-z][a-z0-9+.-]*:\/\/./i.test(v) || v.length > 2048 || /["\\]/.test(v)) return fail(new Error("Нужен адрес подписки: https://…"));
-    if (hw && !/^[A-Za-z0-9_-]{4,64}$/.test(hw)) return fail(new Error("HWID — латиница, цифры, - и _, от 4 до 64 знаков"));
     let extra = [];
     if (/^http:\/\//i.test(v)) {
       if (!await confirmTg("Адрес по http: подписку могут подменить по дороге и подсунуть свои серверы. Лучше адрес "
         + "https. Всё равно использовать?")) return;
       extra = ["insecure"];
     }
-    url.value = ""; hwIn.value = "";
+    url.value = "";
     await runJob(ctx, "Подписка Xray", ["xray", "sub", "set", ...extra], null,
-      Object.assign({ stdin: [v, nm, hw].join("\n").replace(/\n+$/, "") + "\n" }, here));
+      Object.assign({ stdin: (nm ? v + "\n" + nm : v) + "\n" }, here));
   }, "btn-primary btn-block");
   const used = (+s.up || 0) + (+s.down || 0), left = (+s.expire || 0) - Date.now() / 1000;
   const curApp = s.app || "auto", appTitle = "Подписка: приложение";
@@ -4965,16 +4983,6 @@ route(/^\/tunnels\/xray\/sub$/, async (ctx) => {
     await runJob(ctx, appTitle, ["xray", "sub", "app", "custom"], null, Object.assign({ stdin: v + "\n" }, here));
   }, "btn-primary btn-block");
   const hdrBox = h("div");
-  // Свой HWID: поле по кнопке; «случайный» — если сейчас свой
-  const hwSet = h("input", { maxlength: 64, autocomplete: "off", autocapitalize: "off", spellcheck: "false",
-    placeholder: "HWID телефона с приложением провайдера", "aria-label": "Новый HWID" });
-  const hwBox = h("div");
-  const hwSave = btn("🆔 Применить HWID", async () => {
-    const v = hwSet.value.replace(/\s+/g, "");
-    if (!/^[A-Za-z0-9_-]{4,64}$/.test(v)) return fail(new Error("HWID — латиница, цифры, - и _, от 4 до 64 знаков"));
-    hwSet.value = "";
-    await runJob(ctx, appTitle, ["xray", "sub", "hwid", "set"], null, Object.assign({ stdin: v + "\n" }, here));
-  }, "btn-primary btn-block");
   const nameSave = btn("✏️ Сохранить название", (b) => busy(b, async () => {
     await call("xray", "sub", "name", nameIn.value.trim()); haptic(); toast("Название сохранено"); replace("/tunnels/xray/sub");
   }));
@@ -5009,7 +5017,6 @@ route(/^\/tunnels\/xray\/sub$/, async (ctx) => {
     s.set ? nameIn : null, s.set ? h("div", { style: "margin-top:8px" }, nameSave) : null,
     h("h2", {}, s.set ? "Сменить адрес" : "Адрес подписки"), url,
     s.set ? null : h("label", {}, "Название — его видно в Обзоре и в выборе выхода клиенту"), s.set ? null : nameIn,
-    h("label", {}, "Свой HWID"), hwIn,
     h("div", { style: "margin-top:8px" }, enterTo(save, url)),
     hint("Ссылка «для приложения» из панели провайдера; подойдёт и ссылка приложения вида happ://add/https://…. "
       + "Адрес — секрет (в нём ключ доступа): Тулза хранит его только на сервере, на экранах показывает только сайт."),
@@ -5018,14 +5025,9 @@ route(/^\/tunnels\/xray\/sub$/, async (ctx) => {
       + "выбранным приложением; «Авто» перебирает v2rayN, Happ (iOS), INCY и v2RayTun (Android), пока не придут серверы."),
     appChips, hdrBox,
     hdrs.length ? h("pre", { class: "small", "data-name": "xray-sub-headers" }, hdrs.join("\n")) : null,
-    s.hwid_id ? h("div", { class: "small muted", "data-name": "xray-sub-hwid" }, `HWID: ${s.hwid_id} · ${s.hwid_own ? "свой" : "случайный"}`) : null,
-    h("div", { class: "actions" },
-      btn("🆔 Свой HWID", () => hwBox.replaceChildren(hwSet, h("div", { style: "margin-top:8px" }, hwSave))),
-      s.hwid_own ? btn("🎲 Случайный HWID", () => runJob(ctx, appTitle, ["xray", "sub", "hwid", "auto"], null, here)) : null),
-    hwBox,
-    hint("Happ и INCY — сперва без HWID; если провайдер без него серверов не даёт — с постоянным HWID: он займёт "
-      + "одно устройство в подписке. Свой HWID — того телефона, где стоит приложение провайдера: провайдер засчитает "
-      + "тот же телефон, а не новое устройство."));
+    s.hwid_id ? h("div", { class: "small muted", "data-name": "xray-sub-hwid" }, `HWID: ${s.hwid_id}`) : null,
+    hint("Happ, INCY и v2RayTun — с HWID, как настоящие: у каждого свой и постоянный, удаление подписки его не "
+      + "сбрасывает — провайдер видит одно устройство."));
 });
 
 // tun2socks

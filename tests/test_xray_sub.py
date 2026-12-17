@@ -464,13 +464,12 @@ open(os.path.join(SUBSRV, "agents"), "w").close()
 reset_calls()
 r = api("xray", "sub", "set", stdin=PICKY + "\n")
 sc, ag, log = sconf(), agents(), r.get("log", "")
-hw = sc.get("HWID", "")
-chk("авто, провайдер отдаёт серверы только Happ с HWID: перебор v2rayN → Happ → INCY → v2RayTun → Happ + HWID, серверы пришли",
-    r.get("ok") and [a.split("/")[0] for a in ag] == ["v2rayN", "Happ", "INCY", "v2raytun", "Happ"]
-    and "sub_nl1_example_net_443" in tags() and sc.get("APPGOT") == "happ-hwid", [log, ag, tags()])
+hw = sc.get("HWID_happ", "")
+chk("авто, провайдер отдаёт серверы только Happ с HWID: перебор v2rayN → Happ (сразу с HWID, как настоящий), серверы пришли",
+    r.get("ok") and [a.split("/")[0] for a in ag] == ["v2rayN", "Happ"]
+    and "sub_nl1_example_net_443" in tags() and sc.get("APPGOT") == "happ", [log, ag, tags()])
 chk("по ходу перебора — что ответил каждый вариант, с текстом заглушек", "v2rayN: в подписке нет серверов" in log
-    and "«Обновите приложение»" in log and "Happ iOS:" in log and "«Включите отправку HWID»" in log
-    and "Серверы пришли: Happ iOS + HWID" in log, log)
+    and "«Обновите приложение»" in log and "Серверы пришли: Happ iOS" in log, log)
 hdrs = base64.b64decode(sc.get("HEADERS", "")).decode()
 chk("Happ: User-Agent Happ/5.5.0/ios/метка, устройство iOS; HWID — 16 hex, сохранён, в заголовках сохранённого запроса",
     len(hw) == 16 and all(c in "0123456789abcdef" for c in hw) and hdrs.startswith("User-Agent: Happ/5.5.0/ios/")
@@ -479,8 +478,9 @@ logs = "".join(open(p, errors="replace").read() for p in [os.path.join(ROOT, "aw
 chk("HWID и адрес — не в аргументах curl и не в журнале", hw not in calls() and hw not in logs
     and "PICKYTOKEN" not in calls() and "PICKYTOKEN" not in logs, calls()[-300:])
 d = api("xray", "sub")["data"]
-chk("api xray sub: приложение auto, подобрано happ-hwid, подпись, HWID в заголовках — только начало",
-    d.get("app") == "auto" and d.get("got") == "happ-hwid" and d.get("app_label") == "Авто → Happ iOS + HWID"
+chk("api xray sub: приложение auto, подобран Happ, подпись, HWID в заголовках и в статусе — только начало",
+    d.get("app") == "auto" and d.get("got") == "happ" and d.get("app_label") == "Авто → Happ iOS"
+    and d.get("hwid_id") == "%s…%s" % (hw[:4], hw[-2:])
     and d.get("hwid") is True and "X-HWID: %s…" % hw[:4] in d.get("headers", []) and hw not in json.dumps(d), d)
 first = last_conf()
 open(os.path.join(SUBSRV, "agents"), "w").close()
@@ -490,7 +490,7 @@ chk("обновление — сохранёнными заголовками, �
 open(os.path.join(SUBSRV, "agents"), "w").close()
 r = api("xray", "sub", "app", "auto")
 chk("подобрать заново — HWID и метка те же: провайдер видит то же устройство",
-    r.get("ok") and sconf().get("HWID") == hw and len(agents()) == 5 and last_conf() == first, [r.get("log"), agents()])
+    r.get("ok") and sconf().get("HWID_happ") == hw and len(agents()) == 2 and last_conf() == first, [r.get("log"), agents()])
 rc, out, _ = sh("_api_readonly xray sub app auto || echo RW; _api_wants_stdin xray sub app custom && echo IN; "
                 "_api_wants_stdin xray sub app happ || echo NOIN")
 chk("xray sub app — запись (через очередь); stdin — только для своих заголовков", all(k in out for k in ("RW", "IN", "NOIN")), out)
@@ -506,9 +506,9 @@ serve("HONLYTOKEN.happ", b64(L_TROJAN), H)
 open(os.path.join(SUBSRV, "agents"), "w").close()
 r = api("xray", "sub", "set", stdin="happ://add/" + HONLY + "\n")
 d = api("xray", "sub")["data"]
-chk("ссылка happ://add/… — взят адрес; приложение Happ: v2rayN не пробуется, хватило Happ без HWID — устройство не занято",
+chk("ссылка happ://add/… — взят адрес; приложение Happ: v2rayN не пробуется, Happ — один запрос, с HWID",
     r.get("ok") and sconf().get("URL") == HONLY and [a.split("/")[0] for a in agents()] == ["Happ"]
-    and d.get("got") == "happ" and d.get("hwid") is False and "X-HWID" not in last_conf(), [r.get("log"), agents(), d])
+    and d.get("got") == "happ" and d.get("hwid") is True and "X-HWID" in last_conf(), [r.get("log"), agents(), d])
 CUST = "# мой провайдер\nUser-Agent: Happ/9.9.9/custom\nX-Token: abc 123\nX-Empty:\nAccept-Encoding: gzip\n"
 r = api("xray", "sub", "app", "custom", stdin=CUST)
 lc = last_conf()
@@ -603,53 +603,45 @@ chk("своё название меняется; «|» и управляющие
 r = api("xray", "sub", "name")
 chk("пустое название — как в подписке (profile-title)", r.get("ok") and api("xray", "sub")["data"].get("name") == "Мой VPN", r)
 
-print("── Свой HWID ──")
-api("xray", "sub", "off")
-OWN = "MyPhone-0011aa"
-open(os.path.join(SUBSRV, "agents"), "w").close()
-r = api("xray", "sub", "set", stdin=PICKY + "\n\n" + OWN + "\n")
-d = api("xray", "sub")["data"]
-lc = last_conf()
-chk("свой HWID третьей строкой stdin: с ним скачана подписка, он сохранён и помечен своим; модель — и для HWID не из hex",
-    r.get("ok") and sconf().get("HWID") == OWN and sconf().get("HWOWN") == "1" and 'header = "X-HWID: %s"' % OWN in lc
-    and 'header = "X-Device-Model: iPhone' in lc and d.get("hwid_own") is True and d.get("hwid_id") == "MyPh…aa", [r.get("log"), lc, d])
-open(os.path.join(SUBSRV, "agents"), "w").close()
-r = api("xray", "sub", "hwid", "set", stdin="0123456789abcdef\n")
-chk("сменить HWID: подписка (скачана с HWID) сразу скачивается с новым — одним запросом, тем же вариантом",
-    r.get("ok") and len(agents()) == 1 and 'header = "X-HWID: 0123456789abcdef"' in last_conf()
-    and sconf().get("HWID") == "0123456789abcdef", [r.get("log"), agents()])
-serve("PICKYTOKEN.happ-hwid", None, rc=22, err="curl: (22) The requested URL returned error: 403")
-r = api("xray", "sub", "hwid", "set", stdin="ffffeeeeddddcccc\n")
-chk("с новым HWID провайдер не ответил — HWID прежний, подписка как была",
-    not r.get("ok") and "не сменился" in r.get("log", "") and sconf().get("HWID") == "0123456789abcdef", r.get("log"))
-serve("PICKYTOKEN.happ-hwid", b64(FIVE), H)
-for bad in ("abc", "has.dot.here", "x" * 65, 'q"uote'):
-    r = api("xray", "sub", "hwid", "set", stdin=bad + "\n")
-    chk(f"HWID «{bad[:12]}» — отказ", not r.get("ok") and sconf().get("HWID") == "0123456789abcdef", r.get("log"))
-r = api("xray", "sub", "hwid", "auto")
-hw = sconf().get("HWID", "")
-chk("случайный HWID вместо своего: 16 hex, не свой", r.get("ok") and len(hw) == 16 and hw != "0123456789abcdef"
-    and sconf().get("HWOWN") == "0" and api("xray", "sub")["data"].get("hwid_own") is False, [r.get("log"), sconf()])
-rc, out, _ = sh('_xsub_set HWOWN=0 "HWID=0a1b2c3d4e5f6a7b"; _xsub_hdrs v2raytun-hwid; echo ---; _xsub_hdrs v2raytun')
-a, _, b = out.partition("---")
-chk("v2RayTun Android: как его видит провайдер — v2raytun/android, Android 17, модель телефона; HWID заглавными; без HWID — без него",
-    a.split("\n")[:3] == ["User-Agent: v2raytun/android", "X-HWID: 0A1B2C3D4E5F6A7B", "X-Device-OS: Android"]
-    and "X-Ver-OS: Android 17" in a and "X-Device-Model: " in a and "X-HWID" not in b and "v2raytun/android" in b, out)
-rc, out, _ = sh('_xsub_set HWOWN=0 "HWID=0a1b2c3d4e5f6a7b"; _xsub_hdrs incy-hwid; echo ---; _xsub_hdrs incy; echo ---; '
-                '_xsub_set HWOWN=1 "HWID=My-Own-Id"; _xsub_hdrs incy-hwid')
-a, b, c = (out.split("---") + ["", "", ""])[:3]
+print("── HWID приложений ──")
+hk = sconf().get("HWID_happ")
+r = api("xray", "sub", "off")
+chk("подписка убрана, а «устройство» осталось: HWID приложений и метка — в sub.conf, адреса нет",
+    r.get("ok") and hk and sconf().get("HWID_happ") == hk and "URL" not in sconf() and "STAMP" in sconf()
+    and api("xray", "sub")["data"]["set"] is False, sconf())
+r = api("xray", "sub", "set", stdin=PICKY + "\n")
+chk("подписка задана снова — тот же HWID и та же метка: провайдер видит то же устройство, а не новое",
+    r.get("ok") and 'header = "X-HWID: %s"' % hk in last_conf(), [r.get("log"), last_conf()])
+r = api("xray", "sub", "set", stdin=PICKY + "\n\nIGNORED-HWID\n")
+chk("лишняя (третья) строка stdin — не HWID: свой HWID задать нельзя", r.get("ok") and "IGNORED-HWID" not in open(SUBCONF).read()
+    and "IGNORED-HWID" not in last_conf(), sconf())
 import re as _re
-chk("INCY Android: как его видит провайдер — INCY/4.0.6/android Dalvik, «Android / 17»; HWID — UUID заглавными, "
-    "всегда тот же; свой HWID — как есть",
+rc, out, _ = sh('_xsub_hdrs v2raytun; echo ---; _xsub_hdrs v2raytun-hwid')
+a, _, a2 = out.partition("---")
+vh = (_re.search(r"^X-HWID: (.*)$", a, _re.M) or [None, ""])[1]
+chk("v2RayTun Android: как его видит провайдер — v2raytun/android, Android 17, модель телефона; HWID — свой, 16 HEX "
+    "как Android ID, всегда тот же, не тот, что у Happ",
+    a.split("\n")[0] == "User-Agent: v2raytun/android" and _re.fullmatch(r"[0-9A-F]{16}", vh) and vh.lower() != hk
+    and "X-Device-OS: Android" in a and "X-Ver-OS: Android 17" in a and "X-Device-Model: " in a
+    and a2.strip() == a.strip() and sconf().get("HWID_v2raytun") == vh, out)
+rc, out, _ = sh('_xsub_hdrs incy; echo ---; _xsub_hdrs incy')
+a, _, a2 = out.partition("---")
+chk("INCY Android: как его видит провайдер — INCY/4.0.6/android Dalvik, «Android / 17»; HWID — свой UUID заглавными, "
+    "всегда тот же",
     a.split("\n")[0] == "User-Agent: INCY/4.0.6/android Dalvik/2.1.0"
     and _re.search(r"^X-HWID: [0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$", a, _re.M)
-    and "X-Device-OS: Android" in a and "X-Ver-OS: 17" in a and "X-HWID" not in b
-    and "X-HWID: My-Own-Id" in c and a.split("X-HWID: ")[1][:36] == sh('_xsub_uuid 0a1b2c3d4e5f6a7b')[1].strip(), out)
-rc, out, _ = sh("_xsub_tries auto; _xsub_tries v2raytun")
-chk("авто перебирает и v2RayTun: сперва все без HWID, потом с HWID",
-    out.split("\n")[:2] == ["v2rayn happ incy v2raytun happ-hwid incy-hwid v2raytun-hwid", "v2raytun v2raytun-hwid"], out)
-rc, out, _ = sh("_api_wants_stdin xray sub hwid set && echo IN; _api_wants_stdin xray sub hwid auto || echo NOIN; "
-                "_api_readonly xray sub hwid auto || echo RW; _api_readonly xray sub name x || echo RW2")
-chk("hwid set — stdin; hwid и name — запись через очередь", all(k in out for k in ("IN", "NOIN", "RW", "RW2")), out)
+    and "X-Device-OS: Android" in a and "X-Ver-OS: 17" in a and a2.strip() == a.strip(), out)
+rc, out, _ = sh('_xsub_set HWID_happ= HWOWN= "HWID=00aa11bb22cc33dd"; _xsub_hdrs happ | grep HWID; '
+                '_xsub_set HWID_happ= HWOWN=1; _xsub_hdrs happ | grep HWID')
+chk("сборки до разделения: общий HWID — у Happ (провайдер его так и знает); заданный тогда «свой» — не берётся",
+    out.split("\n")[0] == "X-HWID: 00aa11bb22cc33dd" and "00aa11bb22cc33dd" not in out.split("\n")[1], out)
+rc, out, _ = sh('_xsub_set APPGOT=happ-hwid; _xsub_got; _xsub_label happ-hwid')
+chk("подписка из тестовой сборки (вариант …-hwid) — то же приложение", out.split("\n")[:2] == ["happ", "Happ iOS"], out)
+rc, out, _ = sh("_xsub_tries auto; _xsub_tries v2raytun; _xsub_tries happ")
+chk("авто: сперва v2rayN без HWID, потом приложения с HWID; выбранное приложение — один вариант",
+    out.split("\n")[:3] == ["v2rayn happ incy v2raytun", "v2raytun", "happ"], out)
+rc, out, _ = sh("_api_wants_stdin xray sub hwid set || echo NOIN; _api_readonly xray sub name x || echo RW2; "
+                "type xray_sub_hwid 2>/dev/null || echo NOHW")
+chk("своего HWID нет: ни команды, ни stdin для неё; name — запись через очередь", all(k in out for k in ("NOIN", "RW2", "NOHW")), out)
 
 summary()

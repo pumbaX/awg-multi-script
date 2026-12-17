@@ -154,41 +154,15 @@ async def _app(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     hdrs = [h for h in d.get("headers") or [] if h]
     if hdrs:
         text.append("<code>" + esc("\n".join(hdrs)) + "</code>")
-    own = bool(d.get("hwid_own"))
     if d.get("hwid_id"):
-        text.append(f"HWID: <code>{esc(d['hwid_id'])}</code> · {'свой' if own else 'случайный'}")
-    text += ["", "<i>Happ и INCY — сперва без HWID; если провайдер без него серверов не даёт — с постоянным "
-                 "HWID: он займёт одно устройство в подписке. Свой HWID — того телефона, где стоит приложение "
-                 "провайдера: провайдер засчитает тот же телефон.</i>"]
+        text.append(f"HWID: <code>{esc(d['hwid_id'])}</code>")
+    text += ["", "<i>Happ, INCY и v2RayTun — с HWID, как настоящие: у каждого свой и постоянный, удаление "
+                 "подписки его не сбрасывает — провайдер видит одно устройство.</i>"]
     cur = d.get("app") or "auto"
     await ui.render(cb, "\n".join(text), ui.kb(
         [(("✅ " if cur == k else "") + label, act.data("ap", k)) for label, k in APPS],
         (("✅ " if cur == "custom" else "") + "✍️ Свои заголовки", act.data("hdr")),
-        ("🆔 Свой HWID", act.data("hw")),
-        ("🎲 Случайный HWID", act.data("hwa")) if own else None,
         ui.back(act.data())))
-
-
-@act("hw")
-async def _hw(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    await ask.ask(cb, state, "xs_hwid", "Пришли HWID — например, из приложения провайдера на телефоне "
-                                        "(латиница, цифры, - и _). Сообщение я сразу удалю.", act.data("app"))
-
-
-@ask.on("xs_hwid")
-async def _hw_text(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
-    v = "".join((msg.text or "").split())
-    with contextlib.suppress(TelegramAPIError):
-        await msg.delete()
-    if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", v):
-        await ask.retry(msg, state, ctx, "HWID — латиница, цифры, - и _, от 4 до 64 знаков")
-        return
-    await jobs.start(msg, APP_TITLE, "xray", "sub", "hwid", "set", stdin=v + "\n", back_to="xs")
-
-
-@act("hwa")
-async def _hw_auto(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    await jobs.start(cb, APP_TITLE, "xray", "sub", "hwid", "auto", back_to="xs")
 
 
 @act("nm")

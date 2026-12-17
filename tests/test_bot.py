@@ -3071,7 +3071,7 @@ async def run():
     text, buttons = screen(await press("xs:app"))
     chk("экран приложения: что подобрано, заголовки (экранированы), про HWID; выбор с отметкой текущего, свои, назад",
         "Авто → Happ iOS + HWID" in text and "X-HWID: 1a2b…" in text and "&lt;b&gt;" in text and "HWID" in text
-        and [d for _, d in buttons] == ["xs:ap:auto", "xs:ap:v2rayn", "xs:ap:happ", "xs:ap:incy", "xs:ap:v2raytun", "xs:hdr", "xs:hw", "xs"]
+        and [d for _, d in buttons] == ["xs:ap:auto", "xs:ap:v2rayn", "xs:ap:happ", "xs:ap:incy", "xs:ap:v2raytun", "xs:hdr", "xs"]
         and buttons[0][0] == "✅ 🤖 Авто", [text, buttons])
     xs_jobs.clear()
     await press("xs:ap:happ")
@@ -3084,19 +3084,11 @@ async def run():
         LAST_SAID[0] in SESSION.deleted and xs_jobs[-1] == (("xray", "sub", "app", "custom"), HDR + "\n"), xs_jobs)
     fsm = await DP.storage.get_data(key=StorageKey(bot_id=BOT.id, chat_id=OWNER.id, user_id=OWNER.id))
     chk("заголовки в памяти бота не остались", "SECRETHDR" not in json.dumps(fsm, ensure_ascii=False), fsm)
-    XS.update(hwid_id="0123…ef", hwid_own=True)
+    XS.update(hwid_id="0123…ef")
     text, buttons = screen(await press("xs:app"))
-    chk("свой HWID: виден коротко, есть «случайный»", "0123…ef</code> · свой" in text and ("🎲 Случайный HWID", "xs:hwa") in buttons,
-        [text, buttons])
-    xs_jobs.clear()
-    await press("xs:hw")
-    text, _ = screen(await say("bad id!"))
-    chk("неверный HWID — переспрашивает, задачи нет", "латиница" in text and not xs_jobs, text)
-    await say("MyPhone-0011aa")
-    await press("xs:hwa")
-    chk("свой HWID — задачей через stdin (неверный — переспрашивает); случайный — задачей",
-        xs_jobs == [(("xray", "sub", "hwid", "set"), "MyPhone-0011aa\n"), (("xray", "sub", "hwid", "auto"), None)], xs_jobs)
-    XS.update(app="auto", got="", app_label="Авто", hwid=False, headers=[], hwid_id="", hwid_own=False)
+    chk("HWID приложения — коротко; своего HWID нет (ни кнопки, ни ввода)", "HWID: <code>0123…ef</code>" in text
+        and not any(d in ("xs:hw", "xs:hwa") for _, d in buttons), [text, buttons])
+    XS.update(app="auto", got="", app_label="Авто", hwid=False, headers=[], hwid_id="")
     xs_jobs.clear()
     await press("xs:upd")
     text, buttons = screen(await press("xs:off"))

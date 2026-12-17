@@ -71,7 +71,7 @@ _api_wants_stdin() {
     "backup key") [[ "${3:-}" == set ]] ;;
     # Адрес подписки — секрет: через stdin, не в аргументах (их видно в ps);
     # свои заголовки подписки — тоже
-    "xray sub") [[ "${3:-}" == set || "${3:-} ${4:-}" == "app custom" || "${3:-} ${4:-}" == "hwid set" ]] ;;
+    "xray sub") [[ "${3:-}" == set || "${3:-} ${4:-}" == "app custom" ]] ;;
     *) return 1 ;;
   esac
 }
@@ -760,10 +760,9 @@ _api_xray() {
   esac
 }
 
-# Подписка Xray. set — адрес первой строкой stdin (второй — название, третьей —
-# свой HWID; можно без них); insecure — согласие на http; app — каким
-# приложением представляться (custom — заголовки строками stdin); name — своё
-# название; hwid set — свой HWID (stdin), hwid auto — случайный
+# Подписка Xray. set — адрес первой строкой stdin (второй — название, можно без
+# него); insecure — согласие на http; app — каким приложением представляться
+# (custom — заголовки строками stdin); name — своё название
 _api_xray_sub() {
   local a="${1:-status}" url=""
   shift || true
@@ -780,30 +779,18 @@ _api_xray_sub() {
         _kv expire:n "$(_xsub_num EXPIRE)"
         local got; got=$(_xsub_got)
         _kv app "$(_xsub_app)"; _kv got "$got"; _kv app_label "$(xray_sub_app_label)"
-        _kv hwid:b "$([[ "$got" == *-hwid ]] && echo 1 || echo 0)"
-        _kv hwid_id "$(_xsub_hwid_show)"; _kv hwid_own:b "$([[ "$(_xsub_get HWOWN)" == 1 ]] && echo 1 || echo 0)"
+        _kv hwid:b "$([[ "$got" =~ ^(happ|incy|v2raytun)$ ]] && echo 1 || echo 0)"; _kv hwid_id "$(_xsub_hwid_show)"
         _xsub_hdr_show | _kvl headers; } | api_obj ;;
     set)
-      local name="" hw=""
+      local name=""
       _api_stdin
-      { IFS= read -r url; IFS= read -r name; IFS= read -r hw; } < "$API_IN" || true
+      { IFS= read -r url; IFS= read -r name; } < "$API_IN" || true
       url="${url%$'\r'}"; url="${url#"${url%%[![:space:]]*}"}"; url="${url%"${url##*[![:space:]]}"}"
       [[ -n "$url" ]] || { err "Адрес подписки передаётся первой строкой stdin"; return 1; }
       name=$(_xsub_name_ok "${name%$'\r'}") || { echo "$name"; return 1; }
-      hw="${hw//[[:space:]]/}"
-      if [[ -n "$hw" ]]; then
-        _xsub_hwid_ok "$hw" || { err "HWID: латиница, цифры, - и _, от 4 до 64 знаков"; return 1; }
-        _xsub_set "HWID=$hw" "HWOWN=1"
-      fi
       xray_sub_set "$url" "${1:-}" || return $?
       [[ -z "$name" ]] || xray_sub_name_set "$name" ;;
     name) xray_sub_name_set "${1:-}" ;;
-    hwid)
-      case "${1:-}" in
-        set) _api_stdin; IFS= read -r url < "$API_IN" || true; xray_sub_hwid set "${url%$'\r'}" ;;
-        auto) xray_sub_hwid auto ;;
-        *) _api_usage "xray sub hwid set (HWID — stdin)|auto" ;;
-      esac ;;
     update) xray_sub_update "${1:-}" ;;
     off) [[ -z "${1:-}" || "$1" == down ]] || { _api_usage "xray sub off [down]"; return; }
          xray_sub_off "${1:-}" ;;
@@ -813,7 +800,7 @@ _api_xray_sub() {
         custom) _api_stdin; xray_sub_app custom "$API_IN" ;;
         *) _api_usage "xray sub app auto|v2rayn|happ|incy|v2raytun|custom (заголовки — stdin)" ;;
       esac ;;
-    *) _api_usage "xray sub [status]|set [insecure] (адрес, название, HWID — stdin)|update|off [down]|app ПРИЛОЖЕНИЕ|name [НАЗВАНИЕ]|hwid set|auto" ;;
+    *) _api_usage "xray sub [status]|set [insecure] (адрес и название — stdin)|update|off [down]|app ПРИЛОЖЕНИЕ|name [НАЗВАНИЕ]" ;;
   esac
 }
 

@@ -1041,7 +1041,10 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       await page.waitForSelector("[data-name=xray-sub-app] .chip.on >> text=Авто");
       await page.click("[data-name=xray-sub-app] .chip >> text=Happ");
       await page.waitForSelector(".jobhead .pill.ok");
-      await nav("/tunnels/xray/sub", "[data-name=xray-sub-app]");
+      // «Назад» из задачи — снова экран подписки (раньше вёл на тот же адрес и не перерисовывал)
+      await page.click("button:has-text('Назад')");
+      await page.waitForSelector("[data-name=xray-sub-app]", { timeout: 5000 });
+      if (await page.$(".jobhead")) throw new Error("«Назад» из задачи подписки не вернул на экран");
       if (await page.$("textarea[aria-label='Свои заголовки']")) throw new Error("поле заголовков открыто без нажатия");
       await page.click("[data-name=xray-sub-app] .chip >> text=Свои заголовки");
       await page.fill("textarea[aria-label='Свои заголовки']", "User-Agent: MyApp/1.0\nX-Token: abc");
@@ -1054,6 +1057,28 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
     } finally {
       await page.unroute(/\/api\/call$/); await page.unroute("**/api/job"); await page.unroute("**/api/job/status");
     }
+  });
+
+  await step("выходы Xray: много — первые 5 (по умолчанию, свои, потом подписка), «Показать все» раскрывает", async () => {
+    const tags = ["sub_a_443", "sub_b_443", "mine", "sub_c_443", "sub_d_443", "sub_e_443", "sub_f_443", "sub_g_443"];
+    const st = { installed: true, up: true, tags, main: "sub_c_443", balancer: "off", per_client: true, clients: [],
+      outs: tags.map((t) => ({ tag: t, name: t.startsWith("sub_") ? "Сервер " + t[4] : "мой выход" })), sub: true, obs: {} };
+    await page.route(/\/api\/call$/, (route) => {
+      const b = JSON.parse(route.request().postData() || "{}");
+      if (b.args && b.args[0] === "xray" && b.args[1] === "status")
+        return route.fulfill({ contentType: "application/json", body: JSON.stringify({ ok: true, log: "", error: "", data: st }) });
+      return route.continue();
+    });
+    try {
+      await nav("/tunnels/xray", "[data-name=xray-outs]");
+      const first = await page.$$eval("[data-name=xray-outs] .item[data-name^=xo-]", (els) => els.map((e) => e.dataset.name));
+      if (JSON.stringify(first.slice(0, 2)) !== JSON.stringify(["xo-sub_c_443", "xo-mine"]) || first.length !== 6 || first[5] !== "xo-more")
+        throw new Error("первые 5: " + JSON.stringify(first));
+      await page.waitForSelector("[data-name=xo-more] >> text=Показать все (8)");
+      await page.click("[data-name=xo-more]");
+      await page.waitForSelector("[data-name=xo-sub_g_443]");
+      await page.waitForSelector("[data-name=xo-more] >> text=Свернуть");
+    } finally { await page.unroute(/\/api\/call$/); }
   });
 
   // ── РФ напрямую, если туннель упал, куда идёт адрес ──

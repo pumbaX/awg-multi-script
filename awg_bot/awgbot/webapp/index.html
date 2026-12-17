@@ -549,7 +549,7 @@
   .rhead { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
   .rhead .legend { margin: 6px 0 0; min-width: 0; }
   .rseg { flex: none; padding: 3px; gap: 2px; }
-  .rsegs { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+  .rsegs { display: flex; flex: 0 1 auto; flex-wrap: wrap; justify-content: flex-end; gap: 6px; min-width: 0; }
   .subgrp { margin-top: 8px; }
   .subgrp > summary { cursor: pointer; font-size: 13px; font-weight: 600; padding: 6px 0; color: var(--text); }
   .subgrp > .chips { max-height: 260px; overflow-y: auto; }
@@ -817,6 +817,10 @@
     .sgrid { grid-template-columns: 1fr 1fr; }
     .sgrid b { font-size: 19px; }
     .ctools .search { min-width: 0; flex: 1 1 100%; order: -1; }
+    /* Маршруты: два переключателя (подписка группой / по серверам, схема / список) на
+       телефоне шире экрана — строкой над легендой, при нужде в две строки */
+    .rhead { flex-wrap: wrap; }
+    .rhead .rsegs { flex: 1 1 100%; justify-content: flex-start; order: -1; }
     .clist { grid-template-columns: 1fr; }
     .drawer { top: auto; width: 100vw; max-width: none; height: 90vh; border-radius: 20px 20px 0 0; border-left: 0; border-top: 1px solid var(--line2);
               transform: translateY(105%); }
