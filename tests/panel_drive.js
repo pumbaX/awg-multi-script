@@ -1016,10 +1016,10 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       const asked = (await page.evaluate(() => window.__log)).filter((l) => l.startsWith("confirm:Адрес по http"));
       const j2 = jobsSeen[1] || {};
       if (!asked.length || JSON.stringify(j2.args) !== JSON.stringify(["xray", "sub", "set", "insecure"])) throw new Error("http: " + JSON.stringify([asked, j2]));
-      st = Object.assign(st, { set: true, site: "sub.example.org", title: "Мой VPN", count: 4, skipped: 1, updated: 1790000000,
+      st = Object.assign(st, { set: true, site: "sub.example.org", title: "Мой VPN", name: "Мой VPN", count: 4, skipped: 1, updated: 1790000000,
         every: 12, up: 5 * 2 ** 30, down: 5 * 2 ** 30, total: 10 * 2 ** 30, expire: Math.floor(Date.now() / 1000) + 86400,
         error: "Подписка не скачалась: сервер ответил ошибкой 404" });
-      await nav("/tunnels/xray/sub", "[data-name=xray-sub] >> text=sub.example.org · Мой VPN");
+      await nav("/tunnels/xray/sub", "[data-name=xray-sub] >> text=Мой VPN · sub.example.org");
       await page.waitForSelector("[data-name=xray-sub] >> text=4 (пропущено 1)");
       await page.waitForSelector("[data-name=xray-sub] >> text=раз в 12 ч");
       await page.waitForSelector("[data-name=xray-sub] .warn >> text=ошибкой 404");

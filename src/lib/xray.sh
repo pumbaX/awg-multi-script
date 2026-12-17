@@ -523,8 +523,9 @@ xray_ru_set() {
 #
 # Приложение: провайдер смотрит на заголовки запроса (User-Agent, X-HWID…) и
 # серверы отдаёт только «своим» приложениям, остальным — заглушки или ошибку.
-# Варианты: v2rayn — как раньше; happ, incy — приложения для iOS: сперва без
-# HWID, потом с постоянным HWID (провайдер с лимитом устройств засчитает одно);
+# Варианты: v2rayn — как раньше; happ — приложение для iOS, incy и v2raytun —
+# для Android: сперва без HWID, потом с постоянным HWID (провайдер с лимитом
+# устройств засчитает одно);
 # custom — свои заголовки. auto перебирает их, пока не придут серверы. Удачные
 # заголовки — в sub.conf (HEADERS): плановое обновление идёт ими же, без
 # перебора, — HWID и «устройство» не меняются.
@@ -544,6 +545,29 @@ _xsub_set() {  # КЛЮЧ=ЗНАЧЕНИЕ...
 _xsub_fail() { XSUB_WHY="$1"; err "$1"; return 1; }
 
 xray_sub_on() { [[ -n "$(_xsub_get URL)" ]]; }
+
+# Название подписки для экранов: своё, иначе из самой подписки (profile-title), иначе сайт
+xray_sub_name() {
+  local n; n=$(_xsub_get NAME)
+  [[ -n "$n" ]] || n=$(_xsub_get TITLE)
+  [[ -n "$n" ]] || n=$(xray_sub_site)
+  printf '%s\n' "$n"
+}
+
+# Своё название подписки; пустое — как в подписке. Не длиннее 32 знаков.
+_xsub_name_ok() {  # название → печатает очищенное (без управляющих символов, «\» и «|»)
+  local n="${1//[[:cntrl:]\\|]/ }"
+  n="${n#"${n%%[![:space:]]*}"}"; n="${n%"${n##*[![:space:]]}"}"
+  (( ${#n} <= 32 )) || { err "Название подписки — не длиннее 32 знаков"; return 1; }
+  printf '%s\n' "$n"
+}
+xray_sub_name_set() {  # [название]
+  local n
+  xray_sub_on || { err "Подписка не задана"; return 1; }
+  n=$(_xsub_name_ok "${1:-}") || { echo "$n"; return 1; }
+  _xsub_set "NAME=$n"
+  ok "Название подписки: $(xray_sub_name)"
+}
 
 # Сайт подписки для показа — адрес целиком секрет
 xray_sub_site() {  # [адрес]
@@ -603,8 +627,10 @@ _xsub_label() {  # вариант
     auto) echo "Авто" ;;
     happ) echo "Happ iOS" ;;
     happ-hwid) echo "Happ iOS + HWID" ;;
-    incy) echo "INCY iOS" ;;
-    incy-hwid) echo "INCY iOS + HWID" ;;
+    incy) echo "INCY Android" ;;
+    incy-hwid) echo "INCY Android + HWID" ;;
+    v2raytun) echo "v2RayTun Android" ;;
+    v2raytun-hwid) echo "v2RayTun Android + HWID" ;;
     custom) echo "свои заголовки" ;;
     *) echo "v2rayN" ;;
   esac
@@ -616,21 +642,22 @@ _xsub_tries() {  # приложение
     v2rayn|custom) echo "$1" ;;
     happ) echo "happ happ-hwid" ;;
     incy) echo "incy incy-hwid" ;;
-    *) echo "v2rayn happ incy happ-hwid incy-hwid" ;;
+    v2raytun) echo "v2raytun v2raytun-hwid" ;;
+    *) echo "v2rayn happ incy v2raytun happ-hwid incy-hwid v2raytun-hwid" ;;
   esac
 }
 
 # Выбранное приложение (по умолчанию — подобрать)
 _xsub_app() {
   local a; a=$(_xsub_get APP)
-  case "$a" in v2rayn|happ|incy|custom) echo "$a" ;; *) echo auto ;; esac
+  case "$a" in v2rayn|happ|incy|v2raytun|custom) echo "$a" ;; *) echo auto ;; esac
 }
 
 # С какими заголовками подписка скачалась в последний раз (старые установки — v2rayN)
 _xsub_got() {
   local g; g=$(_xsub_get APPGOT)
   case "$g" in
-    v2rayn|happ|happ-hwid|incy|incy-hwid|custom) echo "$g" ;;
+    v2rayn|happ|happ-hwid|incy|incy-hwid|v2raytun|v2raytun-hwid|custom) echo "$g" ;;
     *) if xray_sub_on; then echo v2rayn; fi ;;
   esac
 }
@@ -643,21 +670,66 @@ xray_sub_app_label() {
 }
 
 # HWID и метка сборки — создаются один раз и хранятся: провайдер с лимитом
-# устройств видит одно устройство, сколько бы раз подписка ни скачивалась
+# устройств видит одно устройство, сколько бы раз подписка ни скачивалась.
+# HWID можно задать свой (xray_sub_hwid) — любой из латиницы, цифр, - и _.
+_xsub_hwid_ok() { [[ "$1" =~ ^[A-Za-z0-9_-]{4,64}$ ]]; }
+_xsub_hwid_new() { od -An -tx1 -N8 /dev/urandom | tr -d ' \n'; }
 _xsub_device() {
   XSUB_HWID=$(_xsub_get HWID); XSUB_STAMP=$(_xsub_get STAMP)
-  [[ "$XSUB_HWID" =~ ^[0-9a-f]{16}$ && "$XSUB_STAMP" =~ ^[0-9]{9,11}$ ]] && return 0
-  [[ "$XSUB_HWID" =~ ^[0-9a-f]{16}$ ]] || XSUB_HWID=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
+  _xsub_hwid_ok "$XSUB_HWID" && [[ "$XSUB_STAMP" =~ ^[0-9]{9,11}$ ]] && return 0
+  _xsub_hwid_ok "$XSUB_HWID" || XSUB_HWID=$(_xsub_hwid_new)
   [[ "$XSUB_STAMP" =~ ^[0-9]{9,11}$ ]] || XSUB_STAMP=$(date +%s)
-  [[ "$XSUB_HWID" =~ ^[0-9a-f]{16}$ ]] || return 1
+  _xsub_hwid_ok "$XSUB_HWID" || return 1
   _xsub_set "HWID=$XSUB_HWID" "STAMP=$XSUB_STAMP"
+}
+
+# HWID в виде UUID заглавными (так его шлёт INCY для Android) — всегда тот же для HWID
+_xsub_uuid() {
+  local x; x=$(printf '%s' "$1" | sha256sum); x="${x:0:32}"; x="${x^^}"
+  echo "${x:0:8}-${x:8:4}-${x:12:4}-${x:16:4}-${x:20:12}"
+}
+
+# HWID для показа: начало и конец
+_xsub_hwid_show() {
+  local h; h=$(_xsub_get HWID)
+  _xsub_hwid_ok "$h" || return 0
+  if (( ${#h} > 8 )); then echo "${h:0:4}…${h: -2}"; else echo "${h:0:2}…"; fi
+}
+
+# Свой HWID — например, того телефона, где стоит приложение провайдера: тогда
+# провайдер с лимитом устройств засчитает этот телефон, а не новое устройство.
+# auto — снова случайный. Подписка скачана с HWID — сразу скачивается заново
+# с новым; не вышло — остаётся прежний.
+xray_sub_hwid() {  # set ЗНАЧЕНИЕ | auto
+  local v="${2:-}" old oldown got url ins
+  case "${1:-}" in
+    set) v="${v//[[:space:]]/}"
+         _xsub_hwid_ok "$v" || { _xsub_fail "HWID: латиница, цифры, - и _, от 4 до 64 знаков"; return 1; } ;;
+    auto) v=$(_xsub_hwid_new) ;;
+    *) err "HWID: set ЗНАЧЕНИЕ | auto"; return 1 ;;
+  esac
+  old=$(_xsub_get HWID); oldown=$(_xsub_get HWOWN)
+  _xsub_set "HWID=$v" "HWOWN=$([[ "$1" == set ]] && echo 1 || echo 0)"
+  got=$(_xsub_got)
+  if xray_sub_on && [[ "$got" == *-hwid ]]; then
+    xray_installed || { err "Xray не установлен"; return 1; }
+    url=$(_xsub_get URL); ins=0; [[ "$(_xsub_get INSECURE)" == 1 ]] && ins=1
+    if ! _xsub_url_ok "$url" "$ins" || ! _xray_sub_sync "$url" "$ins" "$got"; then
+      _xsub_set "HWID=$old" "HWOWN=$oldown"
+      warn "HWID не сменился — подписка как была"
+      return 1
+    fi
+  fi
+  log_info "xray: подписка — HWID $([[ "$1" == set ]] && echo свой || echo случайный)"
+  ok "HWID: $(_xsub_hwid_show)$([[ "$1" == set ]] && echo " (свой)")"
 }
 
 # Заголовки варианта — строки «Имя: значение». saved — с которыми подписка
 # скачалась в последний раз; custom — свои (файлом или из sub.conf).
 _xsub_hdrs() {  # вариант [файл своих заголовков]
-  local v="$1" b model ios
+  local v="$1" b model ios a
   local models=("iPhone 15 Pro" "iPhone 15 Pro Max" "iPhone 16" "iPhone 16 Pro" "iPhone 16 Pro Max")
+  local droids=("samsung SM-S911B" "samsung SM-S918B" "samsung SM-S921B" "samsung SM-S938B" "samsung SM-A556B" "Google Pixel 8")
   case "$v" in
     v2rayn) echo "User-Agent: $XRAY_SUB_UA"; return 0 ;;
     custom) if [[ -n "${2:-}" ]]; then cat "$2"; return; fi
@@ -668,8 +740,11 @@ _xsub_hdrs() {  # вариант [файл своих заголовков]
             return 0 ;;
   esac
   _xsub_device || return 1
-  model="${models[$(( 16#${XSUB_HWID:0:2} % ${#models[@]} ))]}"
-  ios="18.$(( 16#${XSUB_HWID:2:1} % 6 + 1 ))"
+  # Модель и версия iOS — от HWID, всегда одни и те же для него
+  if [[ "${XSUB_HWID:0:3}" =~ ^[0-9a-fA-F]{3}$ ]]; then a=$((16#${XSUB_HWID:0:2})); b=$((16#${XSUB_HWID:2:1}))
+  else a=$(printf '%s' "$XSUB_HWID" | cksum); a=${a%% *}; b=$((a / 7)); fi
+  model="${models[$(( a % ${#models[@]} ))]}"
+  ios="18.$(( b % 6 + 1 ))"
   case "$v" in
     happ|happ-hwid)
       echo "User-Agent: Happ/$XRAY_SUB_HAPP/ios/$XSUB_STAMP"
@@ -677,9 +752,22 @@ _xsub_hdrs() {  # вариант [файл своих заголовков]
       if [[ "$v" == *-hwid ]]; then echo "X-HWID: $XSUB_HWID"; fi
       printf '%s\n' "X-Device-Locale: ru" "X-Ver-OS: $ios" "X-App-Version: $XRAY_SUB_HAPP" "X-Device-Model: $model" ;;
     incy|incy-hwid)
-      echo "User-Agent: INCY/$XRAY_SUB_INCY/ios CFNetwork/3826.500.131 Darwin/24.5.0"
-      if [[ "$v" == *-hwid ]]; then echo "X-HWID: $XSUB_HWID"; fi
-      printf '%s\n' "X-Device-OS: iOS" "X-Ver-OS: $ios" "X-Device-Model: $model" ;;
+      # Так его видит провайдер: «Android / 17»; HWID — UUID заглавными (свой — как есть)
+      echo "User-Agent: INCY/$XRAY_SUB_INCY/android Dalvik/2.1.0"
+      if [[ "$v" == *-hwid ]]; then
+        if [[ "$(_xsub_get HWOWN)" == 1 ]]; then echo "X-HWID: $XSUB_HWID"; else echo "X-HWID: $(_xsub_uuid "$XSUB_HWID")"; fi
+      fi
+      printf '%s\n' "X-Device-OS: Android" "X-Ver-OS: $XRAY_SUB_ANDROID" \
+        "X-Device-Model: ${droids[$(( (a + 1) % ${#droids[@]} ))]}" ;;
+    v2raytun|v2raytun-hwid)
+      # Так его видит провайдер: «Android / Android 17», модель телефона; свой
+      # HWID — как есть, случайный — заглавными (как у самого приложения)
+      echo "User-Agent: v2raytun/android"
+      if [[ "$v" == *-hwid ]]; then
+        if [[ "$(_xsub_get HWOWN)" == 1 ]]; then echo "X-HWID: $XSUB_HWID"; else echo "X-HWID: ${XSUB_HWID^^}"; fi
+      fi
+      printf '%s\n' "X-Device-OS: Android" "X-Ver-OS: Android $XRAY_SUB_ANDROID" \
+        "X-Device-Model: ${droids[$(( a % ${#droids[@]} ))]}" ;;
     *) return 1 ;;
   esac
 }
@@ -881,8 +969,8 @@ xray_sub_set() {  # адрес [insecure]
 xray_sub_app() {  # приложение [файл заголовков]
   local m="$1" d="" url ins cb=""
   case "$m" in
-    auto|v2rayn|happ|incy|custom) ;;
-    *) err "Приложение: auto|v2rayn|happ|incy|custom"; return 1 ;;
+    auto|v2rayn|happ|incy|v2raytun|custom) ;;
+    *) err "Приложение: auto|v2rayn|happ|incy|v2raytun|custom"; return 1 ;;
   esac
   if [[ "$m" == custom ]]; then
     mktmp d -d || return 1
@@ -933,14 +1021,23 @@ xray_sub_update() {  # [auto] — auto: только если подошёл с�
   return 1
 }
 
-# Убрать подписку и её серверы. Если туннель держится только на них — отказ.
-xray_sub_off() {
+# Туннель Xray включён и держится только на серверах подписки
+xray_sub_only() { xray_sub_on && _xray_enabled && ! xray_tags | grep -qv '^sub_'; }
+
+# Убрать подписку и её серверы. Если туннель держится только на них — отказ,
+# а с down — туннель выключается (клиенты идут напрямую) и подписка убирается.
+xray_sub_off() {  # [down]
   local res changed gone=() subs=() moved=""
   xray_installed || { err "Xray не установлен"; return 1; }
   xray_sub_on || [[ -s "$XRAY_SUB_LIST" ]] || { info "Подписки нет"; return 0; }
   if ! xray_tags | grep -qv '^sub_' && _xray_enabled; then
-    err "Туннель Xray работает только на серверах подписки — сначала выключи его или добавь свой выход ссылкой"
-    return 1
+    if [[ "${1:-}" != down ]]; then
+      err "Туннель Xray работает только на серверах подписки — сначала выключи его или добавь свой выход ссылкой"
+      info "Или убери подписку вместе с туннелем: он выключится, клиенты пойдут напрямую"
+      return 1
+    fi
+    info "Туннель Xray держится только на подписке — выключаю его"
+    xray_down
   fi
   res=$(py xray-sub-apply "$XRAY_CONF" - "$XRAY_SUB_LIST") || { err "Конфиг Xray не записан"; return 1; }
   changed=$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(int(d["changed"])); print("\n".join(d["gone"]))' "$res")
@@ -1005,7 +1102,7 @@ xray_sub_status() {
   local upd err tot exp
   if ! xray_sub_on; then echo -e "  Подписка  : ${D}○ не задана${N}"; return 0; fi
   upd=$(_xsub_num UPDATED); err=$(_xsub_get ERROR)
-  echo -e "  Подписка  : ${W}$(xray_sub_site)${N}$([[ -n "$(_xsub_get TITLE)" ]] && echo " ${D}($(_xsub_get TITLE))${N}") — серверов $(_xsub_num COUNT)"
+  echo -e "  Подписка  : ${W}$(xray_sub_name)${N} ${D}($(xray_sub_site))${N} — серверов $(_xsub_num COUNT)"
   (( upd )) && echo -e "  ${D}  обновлена $(date -d "@$upd" '+%d.%m %H:%M'), раз в $(xray_sub_every) ч${N}"
   echo -e "  ${D}  приложение: $(xray_sub_app_label)${N}"
   tot=$(_xsub_num TOTAL); exp=$(_xsub_num EXPIRE)
@@ -1027,10 +1124,11 @@ do_xray_sub_menu() {
   echo ""
   echo -e "  ${C}1)${N} $(xray_sub_on && echo "Сменить адрес" || echo "Задать адрес")"
   echo -e "  ${C}2)${N} Приложение ${D}($(xray_sub_app_label))${N}"
-  xray_sub_on && echo -e "  ${C}3)${N} Обновить сейчас"
-  xray_sub_on && echo -e "  ${C}4)${N} Убрать подписку ${D}(и её серверы)${N}"
+  xray_sub_on && echo -e "  ${C}3)${N} Название ${D}($(xray_sub_name))${N}"
+  xray_sub_on && echo -e "  ${C}4)${N} Обновить сейчас"
+  xray_sub_on && echo -e "  ${C}5)${N} Убрать подписку ${D}(и её серверы$(xray_sub_only && echo ", туннель выключится"))${N}"
   echo -e "  ${W}0)${N} ← Назад"
-  read_choice c "${C}  Выбор: ${N}" 0 "$(xray_sub_on && echo 4 || echo 2)" 0
+  read_choice c "${C}  Выбор: ${N}" 0 "$(xray_sub_on && echo 5 || echo 2)" 0
   case "$c" in
     1) read_line url "${C}  Адрес подписки (https://…): ${N}"
        url="${url//[[:space:]]/}"
@@ -1045,14 +1143,22 @@ do_xray_sub_menu() {
          xray_sub_set "$url"
        fi ;;
     2) xray_sub_app_menu ;;
-    3) xray_sub_update ;;
-    4) read_confirm "${R}  Убрать подписку и её серверы? (введи yes): ${N}" || return 0
-       xray_sub_off ;;
+    3) read_line url "${C}  Название (Enter — как в подписке): ${N}"
+       xray_sub_name_set "$url" ;;
+    4) xray_sub_update ;;
+    5) if xray_sub_only; then
+         warn "Туннель Xray держится только на подписке: он выключится, клиенты пойдут напрямую"
+         read_confirm "${R}  Убрать подписку и выключить туннель? (введи yes): ${N}" || return 0
+         xray_sub_off down
+       else
+         read_confirm "${R}  Убрать подписку и её серверы? (введи yes): ${N}" || return 0
+         xray_sub_off
+       fi ;;
   esac
 }
 
 xray_sub_app_menu() {
-  local c apps=(auto v2rayn happ incy custom) f line n=0
+  local c apps=(auto v2rayn happ incy v2raytun custom) f line n=0
   echo ""
   hdr "Подписка: приложение"
   echo -e "  ${D}Провайдер отдаёт серверы только «своим» приложениям — остальным заглушки"
@@ -1060,17 +1166,28 @@ xray_sub_app_menu() {
   echo -e "  Сейчас: ${W}$(xray_sub_app_label)${N}"
   _xsub_hdr_show | sed "s/^/    /"
   echo ""
-  echo -e "  ${C}1)${N} Авто ${D}— подобрать: v2rayN, Happ, INCY${N}"
+  echo -e "  ${C}1)${N} Авто ${D}— подобрать: v2rayN, Happ, INCY, v2RayTun${N}"
   echo -e "  ${C}2)${N} v2rayN"
   echo -e "  ${C}3)${N} Happ ${D}(iOS)${N}"
-  echo -e "  ${C}4)${N} INCY ${D}(iOS)${N}"
-  echo -e "  ${C}5)${N} Свои заголовки"
+  echo -e "  ${C}4)${N} INCY ${D}(Android)${N}"
+  echo -e "  ${C}5)${N} v2RayTun ${D}(Android)${N}"
+  echo -e "  ${C}6)${N} Свои заголовки"
+  echo -e "  ${C}7)${N} Свой HWID ${D}(сейчас: $(_xsub_hwid_show || true)$([[ "$(_xsub_get HWOWN)" == 1 ]] && echo ", свой" || echo ", случайный"))${N}"
+  [[ "$(_xsub_get HWOWN)" == 1 ]] && echo -e "  ${C}8)${N} Случайный HWID вместо своего"
   echo -e "  ${W}0)${N} ← Назад"
   echo -e "  ${D}Happ и INCY — сперва без HWID; если провайдер без него серверов не даёт —"
-  echo -e "  с постоянным HWID: он займёт одно устройство в подписке.${N}"
-  read_choice c "${C}  Выбор: ${N}" 0 5 0
+  echo -e "  с постоянным HWID: он займёт одно устройство в подписке. Свой HWID (телефона,"
+  echo -e "  где стоит приложение провайдера) — провайдер засчитает тот же телефон.${N}"
+  read_choice c "${C}  Выбор: ${N}" 0 "$([[ "$(_xsub_get HWOWN)" == 1 ]] && echo 8 || echo 7)" 0
   (( c )) || return 0
-  if (( c == 5 )); then
+  if (( c == 7 )); then
+    read_line line "${C}  HWID (латиница, цифры, - и _): ${N}"
+    [[ -n "${line//[[:space:]]/}" ]] || return 0
+    xray_sub_hwid set "$line"
+    return
+  fi
+  (( c == 8 )) && { xray_sub_hwid auto; return; }
+  if (( c == 6 )); then
     mktmp f || return 1
     echo -e "  ${D}По строке «Имя: значение», например User-Agent: Happ/5.5.0. Пустая строка — конец.${N}"
     while (( n < 20 )); do

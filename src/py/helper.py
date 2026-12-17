@@ -1998,6 +1998,15 @@ def _sub_name(text, n=64):
     return re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).replace("\\", "/").strip()[:n]
 
 
+def _sub_short(text, n=60):
+    """Длинный текст — до n знаков по границе слова, с «…»."""
+    t = _sub_name(text, 1000)
+    if len(t) <= n:
+        return t
+    cut = t[:n - 1]
+    return (cut.rsplit(" ", 1)[0] if " " in cut[n // 2:] else cut).rstrip(" ,.;:—-") + "…"
+
+
 def _sub_link_name(link):
     if link.startswith("vmess://"):
         raw = link[8:]
@@ -2066,8 +2075,34 @@ def _sub_b64(text):
         return None
 
 
+def _sub_ident(ob):
+    """Один и тот же сервер, даже если выход записан чуть иначе (тот же сервер в
+    конфиге-балансировщике и в своём конфиге): протокол, адрес и порт, ключ
+    пользователя, транспорт и его путь, защита, SNI и ключ Reality."""
+    st = ob.get("settings") if isinstance(ob.get("settings"), dict) else {}
+    users = []
+    for srv in st.get("vnext") or st.get("servers") or [st]:
+        if not isinstance(srv, dict):
+            continue
+        for u in srv.get("users") if isinstance(srv.get("users"), list) else [srv]:
+            if isinstance(u, dict):
+                users.append(str(u.get("id") or u.get("password") or u.get("pass") or ""))
+    ss = ob.get("streamSettings") if isinstance(ob.get("streamSettings"), dict) else {}
+    net = str(ss.get("network") or "tcp")
+    sec = ss.get("realitySettings") or ss.get("tlsSettings") or {}
+    tr = ss.get(net + "Settings") or {}
+    sec = sec if isinstance(sec, dict) else {}
+    tr = tr if isinstance(tr, dict) else {}
+    return json.dumps([ob.get("protocol"), sorted(map(str, _sub_servers(ob))), sorted(users), net,
+                       ss.get("security") or "none", sec.get("serverName"), sec.get("publicKey"),
+                       tr.get("path"), tr.get("host"), tr.get("serviceName"), tr.get("mode")],
+                      sort_keys=True, default=str)
+
+
 def _sub_from_json(data):
-    """Массив конфигов Xray (или один конфиг) → [(имя, outbound)]."""
+    """Массив конфигов Xray (или один конфиг) → [(имя, outbound, слабое имя)].
+    Конфиг с несколькими серверами (балансировщик «Оптимальная локация») —
+    имена «remarks · адрес», слабые: тот же сервер своим конфигом даст своё."""
     confs = data if isinstance(data, list) else [data]
     found = []
     for i, c in enumerate(confs, 1):
@@ -2081,7 +2116,12 @@ def _sub_from_json(data):
         proxies = [o for o in outs if isinstance(o, dict) and o.get("protocol") in SUB_PROTO]
         name = _sub_name(c.get("remarks")) or "сервер %d" % i
         for j, o in enumerate(proxies):
-            found.append((name if len(proxies) == 1 else "%s · %s" % (name, _sub_name(o.get("tag"), 20) or j + 1), o))
+            if len(proxies) == 1:
+                found.append((name, o, False))
+                continue
+            srv = _sub_servers(o)
+            where = _sub_name(srv[0][0], 40) if srv and srv[0][0] else ""
+            found.append(("%s · %s" % (name, where or _sub_name(o.get("tag"), 20) or j + 1), o, True))
     return found
 
 
@@ -2150,9 +2190,9 @@ def cmd_xray_sub_parse(body, out):
             skipped += 1
             stubs.append(_sub_link_name(ln))
             continue
-        pairs.append((_sub_link_name(ln), ob))
-    items, seen = [], set()
-    for name, ob in pairs:
+        pairs.append((_sub_link_name(ln), ob, False))
+    items, seen = [], {}
+    for name, ob, weak in pairs:
         ob = _sub_clean(ob)
         servers = _sub_servers(ob) if ob else []
         if not ob or not servers or not all(_sub_addr_ok(h) for h, _ in servers):
@@ -2161,18 +2201,23 @@ def cmd_xray_sub_parse(body, out):
             if ob and len(notes) < 5:
                 notes.append("%s: адрес сервера внутренний или пустой" % (name or "сервер"))
             continue
-        key = json.dumps(ob, sort_keys=True)
+        key = _sub_ident(ob)
         if key in seen:
+            # Тот же сервер своим конфигом после балансировщика — его имя и выход
+            if seen[key]["weak"] and not weak:
+                seen[key].update(name=name, ob=ob, weak=False)
             continue
-        seen.add(key)
         if len(items) >= SUB_MAX:
             notes.append("серверов больше %d — взяты первые %d" % (SUB_MAX, SUB_MAX))
             break
-        items.append({"name": name, "ob": ob})
+        seen[key] = {"name": name, "ob": ob, "weak": weak}
+        items.append(seen[key])
+    for it in items:
+        it.pop("weak", None)
     if not items:
         said = []
         for t in stubs:
-            t = _sub_name(t, 40)
+            t = _sub_short(t, 60)
             if t and t not in said:
                 said.append(t)
         die("в подписке нет серверов, которые понимает Xray" + (" (пропущено: %d)" % skipped if skipped else "")

@@ -33,7 +33,7 @@ PROMPT = ("Пришли адрес подписки: <code>https://…</code> �
           "(3x-ui, Marzban, Remnawave…). Подойдёт и ссылка приложения вида <code>happ://add/https://…</code>. "
           "Сообщение с адресом я сразу удалю: в нём ключ доступа.")
 APP_TITLE = "Подписка: приложение"
-APPS = (("🤖 Авто", "auto"), ("v2rayN", "v2rayn"), ("Happ", "happ"), ("INCY", "incy"))
+APPS = (("🤖 Авто", "auto"), ("v2rayN", "v2rayn"), ("Happ", "happ"), ("INCY", "incy"), ("v2RayTun", "v2raytun"))
 HDR_PROMPT = ("Пришли заголовки запроса — по строке <code>Имя: значение</code>, например:\n"
               "<code>User-Agent: Happ/5.5.0/ios/1797000000\nX-HWID: 0123456789abcdef</code>\n"
               "Строки на <code>#</code> и без значения пропускаются. Сообщение я сразу удалю.")
@@ -48,7 +48,8 @@ def lines_of(d: dict) -> list[str]:
     if not d.get("set"):
         app = d.get("app") or "auto"
         return ["⚪️ Подписка не задана"] + ([f"📱 Приложение: {esc(d.get('app_label') or app)}"] if app != "auto" else [])
-    out = [f"🟢 <b>{esc(d.get('site', ''))}</b>" + (f" · {esc(d['title'])}" if d.get("title") else "")
+    name, site = d.get("name") or d.get("site") or "", d.get("site") or ""
+    out = [f"🟢 <b>{esc(name)}</b>" + (f" · {esc(site)}" if site and site != name else "")
            + f" · серверов {int(d.get('count') or 0)}"
            + (f" (пропущено {int(d['skipped'])})" if d.get("skipped") else "")]
     if d.get("app_label"):
@@ -96,6 +97,7 @@ async def screen(target: ui.Target, note: str = "") -> None:
         ("🔄 Обновить сейчас", act.data("upd")) if on else None,
         ("✏️ Сменить адрес" if on else "➕ Задать адрес", act.data("set")),
         ("📱 Приложение", act.data("app")),
+        ("✏️ Название", act.data("nm")) if on else None,
         ("⚖️ Балансировщик", "xr:bal") if on and int(d.get("count") or 0) > 1 else None,
         ("🗑 Убрать", act.data("off")) if on else None,
         ui.back("xr")))
@@ -145,19 +147,71 @@ async def _app(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     d = r.data
     text = [f"<b>📱 {APP_TITLE}</b>",
             "Провайдер отдаёт серверы только «своим» приложениям, остальным — заглушки или ошибку. "
-            "Тулза представится выбранным приложением; «Авто» перебирает v2rayN, Happ и INCY, пока не придут серверы.",
+            "Тулза представится выбранным приложением; «Авто» перебирает v2rayN, Happ (iOS), INCY и v2RayTun "
+            "(Android), пока не придут серверы.",
             "",
             f"Сейчас: <b>{esc(d.get('app_label') or 'Авто')}</b>"]
     hdrs = [h for h in d.get("headers") or [] if h]
     if hdrs:
         text.append("<code>" + esc("\n".join(hdrs)) + "</code>")
+    own = bool(d.get("hwid_own"))
+    if d.get("hwid_id"):
+        text.append(f"HWID: <code>{esc(d['hwid_id'])}</code> · {'свой' if own else 'случайный'}")
     text += ["", "<i>Happ и INCY — сперва без HWID; если провайдер без него серверов не даёт — с постоянным "
-                 "HWID: он займёт одно устройство в подписке.</i>"]
+                 "HWID: он займёт одно устройство в подписке. Свой HWID — того телефона, где стоит приложение "
+                 "провайдера: провайдер засчитает тот же телефон.</i>"]
     cur = d.get("app") or "auto"
     await ui.render(cb, "\n".join(text), ui.kb(
         [(("✅ " if cur == k else "") + label, act.data("ap", k)) for label, k in APPS],
         (("✅ " if cur == "custom" else "") + "✍️ Свои заголовки", act.data("hdr")),
+        ("🆔 Свой HWID", act.data("hw")),
+        ("🎲 Случайный HWID", act.data("hwa")) if own else None,
         ui.back(act.data())))
+
+
+@act("hw")
+async def _hw(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    await ask.ask(cb, state, "xs_hwid", "Пришли HWID — например, из приложения провайдера на телефоне "
+                                        "(латиница, цифры, - и _). Сообщение я сразу удалю.", act.data("app"))
+
+
+@ask.on("xs_hwid")
+async def _hw_text(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
+    v = "".join((msg.text or "").split())
+    with contextlib.suppress(TelegramAPIError):
+        await msg.delete()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", v):
+        await ask.retry(msg, state, ctx, "HWID — латиница, цифры, - и _, от 4 до 64 знаков")
+        return
+    await jobs.start(msg, APP_TITLE, "xray", "sub", "hwid", "set", stdin=v + "\n", back_to="xs")
+
+
+@act("hwa")
+async def _hw_auto(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    await jobs.start(cb, APP_TITLE, "xray", "sub", "hwid", "auto", back_to="xs")
+
+
+@act("nm")
+async def _nm(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    await ask.ask(cb, state, "xs_name", "Пришли название подписки — до 32 знаков. Его видно в Обзоре и в "
+                                        "выборе выхода клиенту.", act.data(),
+                  buttons=[("↩️ Как в подписке", act.data("nmr"))])
+
+
+@ask.on("xs_name")
+async def _nm_text(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
+    v = " ".join((msg.text or "").split())
+    if not v or len(v) > 32:
+        await ask.retry(msg, state, ctx, "Название — от 1 до 32 знаков")
+        return
+    r = await api.call("xray", "sub", "name", v)
+    await screen(msg, "" if r.ok else ui.fail(r, "Название"))
+
+
+@act("nmr")
+async def _nm_reset(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    r = await api.call("xray", "sub", "name", "")
+    await screen(cb, "" if r.ok else ui.fail(r, "Название"))
 
 
 @act("ap")
@@ -191,10 +245,17 @@ async def _upd(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 
 @act("off")
 async def _off(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    r = await api.call("xray", "sub", "status")
+    if r.ok and isinstance(r.data, dict) and r.data.get("only"):
+        # Туннель держится только на подписке — убрать её можно только вместе с ним
+        await ui.confirm(cb, "Убрать подписку? Туннель Xray держится только на её серверах — он выключится, "
+                             "клиенты пойдут напрямую. Включить снова — со своим выходом (ссылкой) или новой подпиской.",
+                         ("🗑 Убрать и выключить", act.data("offok", "down")), act.data())
+        return
     await ui.confirm(cb, "Убрать подписку? Её серверы уйдут из выходов Xray, клиенты, закреплённые за ними, — на "
                          "выход по умолчанию. Свои выходы останутся.", ("🗑 Убрать", act.data("offok")), act.data())
 
 
 @act("offok")
 async def _off_ok(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    await jobs.start(cb, "Подписка убирается", "xray", "sub", "off", back_to="xs")
+    await jobs.start(cb, "Подписка убирается", "xray", "sub", "off", *(["down"] if arg == "down" else []), back_to="xs")

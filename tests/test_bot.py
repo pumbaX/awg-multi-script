@@ -74,7 +74,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "awg_bot"))
 from awgbot import admins, api as botapi, bot as botmod, jobs, store, ui, webapp  # noqa: E402
 
 USER_NAMED = ("cl:v:", "tc:t:", "ex:pick:", "xr:delok:", "xr:delq:", "wo:v:", "adm:rm:", "diag:sn:", "mod:tag:",
-              "ent:e:", "cl:ents:", "ex:ordup:")
+              "ent:e:", "cl:ents:", "ex:ordup:", "cl:rt:", "cl:rts:")    # cl:rt — имена выходов и серверов подписки
 
 logging.getLogger("aiogram").setLevel(logging.WARNING)
 
@@ -763,6 +763,30 @@ async def run():
     with open(os.path.join(ROOT, "xray.peers")) as f:
         peers = f.read().split()
     chk("обратно на выход по умолчанию", "🔘 По умолчанию" in [t for t, _ in buttons] and "10.23.45.2" in peers, peers)
+    # Серверы подписки — одной кнопкой «📡 название», выбор — на своём экране, по именам
+    bash(f"py xray-add \"$XRAY_CONF\" <<< '{vless % 'sub_a_443'}'; py xray-add \"$XRAY_CONF\" <<< '{vless % 'sub_b_443'}'; "
+         "printf 'sub_a_443\\t🇩🇪 Германия #1\\nsub_b_443\\t🇫🇮 Финляндия #1\\n' > \"$XRAY_SUB_LIST\"; "
+         "printf 'URL=https://sub.example.org/x\\nNAME=Мой VPN\\n' > \"$XRAY_SUB_CONF\"; "
+         'py xray-prepare "$XRAY_CONF" native "$XRAY_PEERS"')
+    text, buttons = screen(await press("cl:tun:alice"))
+    labels = [t for t, _ in buttons]
+    chk("маршрут: свои выходы по одному, серверы подписки — одной кнопкой с названием",
+        labels[:5] == ["🔘 По умолчанию", "⚪️ de", "⚪️ nl", "⚪️ 📡 Мой VPN ›", "⚪️ Напрямую"]
+        and not any("sub_" in t for t in labels), labels)
+    text, buttons = screen(await press("cl:rts:alice"))
+    chk("экран подписки: серверы по именам, назад — в маршрут",
+        [t for t, _ in buttons][:2] == ["⚪️ 🇩🇪 Германия #1", "⚪️ 🇫🇮 Финляндия #1"] and ("◀️ Назад", "cl:tun:alice") in buttons
+        and "Мой VPN" in text, [text, buttons])
+    text, buttons = screen(await press(buttons[1][1]))
+    with open(os.path.join(ROOT, "xray.peers")) as f:
+        peers = f.read().split()
+    text2, _ = screen(await press("cl:v:alice"))
+    chk("выбран сервер подписки: кнопка подписки отмечена с именем сервера, в карточке — имя, а не тег",
+        "🔘 📡 Мой VPN: 🇫🇮 Финляндия #1 ›" in [t for t, _ in buttons] and "10.23.45.2|sub_b_443" in peers
+        and "выход 🇫🇮 Финляндия #1" in text2, [[t for t, _ in buttons], peers, text2])
+    await press("cl:rt:xray|alice|on")
+    bash('rm -f "$XRAY_SUB_LIST" "$XRAY_SUB_CONF"; py xray-del "$XRAY_CONF" sub_a_443; py xray-del "$XRAY_CONF" sub_b_443; '
+         'py xray-prepare "$XRAY_CONF" native "$XRAY_PEERS"')
     _, buttons = screen(await press("xr:del"))
     out = next(d for t, d in buttons if t == "nl")
     text, buttons = screen(await press(out))
@@ -1722,7 +1746,7 @@ async def run():
         store.set_setting("route_hint", "")
         r = await clmod.active_route()
         chk("без подсказки — как раньше: статус Xray после «tunnels status», подсказка запомнена",
-            r == {"kind": "xray", "tags": ["nl"], "main": "nl", "per_client": True}
+            r == {"kind": "xray", "tags": ["nl"], "main": "nl", "per_client": True, "names": {}, "sub_name": ""}
             and not overlapped(("tunnels", "status"), ("xray", "status")) and store.setting("route_hint") == "xray", [r, ev])
         ev.clear()
         r = await clmod.active_route()
@@ -3030,7 +3054,7 @@ async def run():
     chk("подтвердил http — задача с insecure, адрес через stdin; в памяти бота не остался",
         xs_jobs == [(("xray", "sub", "set", "insecure"), "http://plain.example.org/sub/HTTPTOKEN\n")]
         and "HTTPTOKEN" not in json.dumps(fsm, ensure_ascii=False), [xs_jobs, fsm])
-    XS.update(set=True, site="sub.example.org", title="Мой <VPN>", count=4, skipped=1, updated=1791500000, every=12,
+    XS.update(set=True, site="sub.example.org", title="Мой <VPN>", name="Мой <VPN>", count=4, skipped=1, updated=1791500000, every=12,
               up=5 * 2 ** 30, down=5 * 2 ** 30, total=10 * 2 ** 30, expire=int(time.time()) + 86400,
               error="Подписка не скачалась: сервер ответил ошибкой 404")
     text, buttons = screen(await press("xs"))
@@ -3038,8 +3062,8 @@ async def run():
         "sub.example.org" in text and "Мой &lt;VPN&gt;" in text and "серверов 4 (пропущено 1)" in text
         and "раз в 12 ч" in text and "Трафик: 10.0 ГБ из 10.0 ГБ ⚠️" in text and "Действует до" in text and "⚠️" in text
         and "ответил ошибкой 404" in text and "SECRETTOKEN42" not in text, text)
-    chk("кнопки: обновить, сменить адрес, приложение, балансировщик (серверов несколько), убрать",
-        [d for _, d in buttons] == ["xs:upd", "xs:set", "xs:app", "xr:bal", "xs:off", "xr"], buttons)
+    chk("кнопки: обновить, сменить адрес, приложение, название, балансировщик (серверов несколько), убрать",
+        [d for _, d in buttons] == ["xs:upd", "xs:set", "xs:app", "xs:nm", "xr:bal", "xs:off", "xr"], buttons)
     XS.update(app="auto", got="happ-hwid", app_label="Авто → Happ iOS + HWID", hwid=True,
               headers=["User-Agent: Happ/5.5.0/ios/1797000000", "X-Device-OS: iOS", "X-HWID: 1a2b…", "X-Tag: <b>"])
     text, buttons = screen(await press("xs"))
@@ -3047,7 +3071,7 @@ async def run():
     text, buttons = screen(await press("xs:app"))
     chk("экран приложения: что подобрано, заголовки (экранированы), про HWID; выбор с отметкой текущего, свои, назад",
         "Авто → Happ iOS + HWID" in text and "X-HWID: 1a2b…" in text and "&lt;b&gt;" in text and "HWID" in text
-        and [d for _, d in buttons] == ["xs:ap:auto", "xs:ap:v2rayn", "xs:ap:happ", "xs:ap:incy", "xs:hdr", "xs"]
+        and [d for _, d in buttons] == ["xs:ap:auto", "xs:ap:v2rayn", "xs:ap:happ", "xs:ap:incy", "xs:ap:v2raytun", "xs:hdr", "xs:hw", "xs"]
         and buttons[0][0] == "✅ 🤖 Авто", [text, buttons])
     xs_jobs.clear()
     await press("xs:ap:happ")
@@ -3060,7 +3084,19 @@ async def run():
         LAST_SAID[0] in SESSION.deleted and xs_jobs[-1] == (("xray", "sub", "app", "custom"), HDR + "\n"), xs_jobs)
     fsm = await DP.storage.get_data(key=StorageKey(bot_id=BOT.id, chat_id=OWNER.id, user_id=OWNER.id))
     chk("заголовки в памяти бота не остались", "SECRETHDR" not in json.dumps(fsm, ensure_ascii=False), fsm)
-    XS.update(app="auto", got="", app_label="Авто", hwid=False, headers=[])
+    XS.update(hwid_id="0123…ef", hwid_own=True)
+    text, buttons = screen(await press("xs:app"))
+    chk("свой HWID: виден коротко, есть «случайный»", "0123…ef</code> · свой" in text and ("🎲 Случайный HWID", "xs:hwa") in buttons,
+        [text, buttons])
+    xs_jobs.clear()
+    await press("xs:hw")
+    text, _ = screen(await say("bad id!"))
+    chk("неверный HWID — переспрашивает, задачи нет", "латиница" in text and not xs_jobs, text)
+    await say("MyPhone-0011aa")
+    await press("xs:hwa")
+    chk("свой HWID — задачей через stdin (неверный — переспрашивает); случайный — задачей",
+        xs_jobs == [(("xray", "sub", "hwid", "set"), "MyPhone-0011aa\n"), (("xray", "sub", "hwid", "auto"), None)], xs_jobs)
+    XS.update(app="auto", got="", app_label="Авто", hwid=False, headers=[], hwid_id="", hwid_own=False)
     xs_jobs.clear()
     await press("xs:upd")
     text, buttons = screen(await press("xs:off"))
@@ -3068,6 +3104,13 @@ async def run():
         buttons)
     await press("xs:offok")
     chk("обновить и убрать — задачами", [j[0] for j in xs_jobs] == [("xray", "sub", "update"), ("xray", "sub", "off")], xs_jobs)
+    XS.update(only=True)
+    text, buttons = screen(await press("xs:off"))
+    chk("туннель держится только на подписке — предупреждение, что он выключится", "выключится" in text
+        and ("🗑 Убрать и выключить", "xs:offok:down") in buttons, [text, buttons])
+    await press("xs:offok:down")
+    chk("убрать вместе с туннелем — задачей с down", xs_jobs[-1][0] == ("xray", "sub", "off", "down"), xs_jobs)
+    XS.update(only=False)
     botapi.call = real_call_
     botapi.job_start = real_job_start
 

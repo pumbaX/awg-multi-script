@@ -165,7 +165,7 @@ XRAY_SUB_CONF="$XRAY_DIR/sub.conf"; XRAY_SUB_LIST="$XRAY_DIR/sub.list"; XRAY_SUB
 XRAY_SUB_UA="v2rayN/7.0" XRAY_SUB_MAX=2097152 XRAY_SUB_EVERY=6
 # Версии приложений, которыми подписка может представиться (провайдер узнаёт
 # Happ и INCY по User-Agent)
-XRAY_SUB_HAPP="5.5.0" XRAY_SUB_INCY="2.5.1"
+XRAY_SUB_HAPP="5.5.0" XRAY_SUB_INCY="4.0.6" XRAY_SUB_ANDROID="17"
 
 T2S_BIN="/usr/local/bin/tun2socks"
 T2S_DIR="/etc/tun2socks"
