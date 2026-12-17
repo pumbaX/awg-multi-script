@@ -2373,6 +2373,17 @@ chk("таймер продления: acme.sh --cron со своим катал�
     "--cron --home" in unit and os.path.exists(os.path.join(ROOT, "units", "awg2-cert.timer")), unit)
 r = api("cert", "issue", "ip")
 chk("повторный выпуск: acme.sh ответил «рано продлевать» — не ошибка", r.get("ok"), r)
+chk("ключ ec-384: свежий acme.sh ec-256 без --force не выпускает", "--keylength ec-384" in c and "ec-256" not in c, c[-500:])
+for msg, want, bad in (
+        ("Verify error:203.0.113.10:Invalid response from http://203.0.113.10/.well-known/acme-challenge/x: 404",
+         "порт 80 открыт", "причина в ответе"),
+        ("Error creating new order :: too many certificates (5) already issued for this exact set of identifiers",
+         "лимит выдачи", "порт 80"),
+        ("Unsupported --cert-profile value: shortlived", "причина в ответе acme.sh выше", "порт 80")):
+    r = api("cert", "issue", "ip", env={"ACME_FAIL_MSG": msg})
+    out = (r.get("log") or "") + (r.get("error") or "")
+    chk(f"не выдал ({want}): причина по ответу acme.sh, его строка — в выводе",
+        not r.get("ok") and want in out and bad not in out and msg[:30] in out, out)
 r = api("cert", "issue", "domain", "bad_domain")
 chk("домен проверяется", not r.get("ok") and "домен" in (r.get("error") or ""), r)
 r = api("cert", "issue", "domain", "nothing.invalid")

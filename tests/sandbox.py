@@ -299,13 +299,21 @@ def fake_xray(tun=True):
 
 def fake_acme():
     """acme.sh-заглушка: пишет вызовы в журнал, на --issue выпускает
-    самоподписанный сертификат (openssl) на -d, на --install-cert копирует его."""
+    самоподписанный сертификат (openssl) на -d, на --install-cert копирует его.
+    Как acme.sh с декабря 2026 года: ec-256 без --force — отказ. ACME_FAIL_MSG —
+    выпуск не удался с этим ответом."""
     d = os.path.join(ROOT, "acme.sh")
     os.makedirs(d, exist_ok=True)
     path = os.path.join(d, "acme.sh")
     with open(path, "w") as f:
         f.write(r'''#!/usr/bin/env bash
 echo "acme.sh $*" >> "$CALLS"
+if [[ " $* " == *" --keylength ec-256 "* && " $* " != *" --force "* ]]; then
+  echo "--keylength ec-256 is no longer recommended, please use ec-384 instead."
+  echo "Add '--force' if you really want to use ec-256."
+  exit 1
+fi
+[[ -n "${ACME_FAIL_MSG:-}" && " $* " == *" --issue "* ]] && { printf '%s\n' "$ACME_FAIL_MSG"; exit 1; }
 home="" name="" key="" full="" cmd=""
 while (( $# )); do
   case "$1" in
@@ -322,7 +330,7 @@ case "$cmd" in
   --issue)
     [[ -f "$dir/fullchain.cer" ]] && { echo "Skip, Next renewal time is: soon"; exit 2; }
     mkdir -p "$dir"
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 6 -subj "/CN=$name" \
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes -days 6 -subj "/CN=$name" \
       -keyout "$dir/$name.key" -out "$dir/fullchain.cer" 2>/dev/null || exit 1
     echo "Cert success." ;;
   --install-cert) cp "$dir/$name.key" "$key" && cp "$dir/fullchain.cer" "$full" ;;
