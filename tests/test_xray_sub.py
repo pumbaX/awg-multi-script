@@ -38,6 +38,8 @@ XSTUB = os.path.join(TMP, "xray-stub")
 with open(XSTUB, "w") as f:
     f.write(r"""#!/usr/bin/env bash
 [[ "$1" == version ]] && { echo "Xray 26.3.27 (stub)"; exit 0; }
+# Проверка выходов: «run -c» без -test — работает, пока не убьют
+[[ "$1" == run && " $* " != *" -test "* ]] && { echo "$*" >> "${SUBSRV:-/tmp}/xray-runs"; exec sleep 30; }
 f=""; while (( $# )); do [[ "$1" == -c ]] && { f="$2"; shift; }; shift; done
 grep -q REJECTME "$f" && { echo "failed: REJECTME"; exit 23; }
 grep -q '"protocol": "hysteria"' "$f" && { echo "infra/conf: unknown config id: hysteria"; exit 23; }
@@ -96,9 +98,9 @@ with open(os.path.join(ROOT, "etc/amnezia/amneziawg/awg0.conf"), "w") as f:
     f.write(OLD20)
 
 
-def api(*args, stdin=None):
+def api(*args, stdin=None, env=None):
     r = subprocess.run([WRAP, *args], input=stdin if stdin is not None else "", capture_output=True, text=True,
-                       env=ENV, timeout=120)
+                       env=dict(ENV, **(env or {})), timeout=120)
     try:
         res = json.loads(r.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
@@ -640,6 +642,164 @@ chk("подписка из тестовой сборки (вариант …-hwi
 rc, out, _ = sh("_xsub_tries auto; _xsub_tries v2raytun; _xsub_tries happ")
 chk("авто: сперва v2rayN без HWID, потом приложения с HWID; выбранное приложение — один вариант",
     out.split("\n")[:3] == ["v2rayn happ incy v2raytun", "v2raytun", "happ"], out)
+print("── Проверка выходов ──")
+# curl для Python-помощника — файл в PATH (функция curl из EXTRA — только для оболочки):
+# порт входа → ответ; FAKE_DEAD — порты, где выход не отвечает; задержка — по номеру
+CHK = os.path.join(TMP, "chkbin")
+os.makedirs(CHK, exist_ok=True)
+with open(os.path.join(CHK, "curl"), "w") as f:
+    f.write("""#!/usr/bin/env bash
+p=""; while (( $# )); do [[ "$1" == --socks5-hostname ]] && { p="${2##*:}"; shift; }; shift; done
+echo "$p" >> "$SUBSRV/chk-calls"
+[[ " $FAKE_DEAD " == *" $p "* ]] && { printf '000 0.000'; exit 7; }
+printf '204 0.%03d' $(( 100 + (p - 45000) * 10 ))
+""")
+os.chmod(os.path.join(CHK, "curl"), 0o755)
+
+
+def capi(*a, dead=""):
+    return api(*a, env={"PATH": CHK + ":" + ENV["PATH"], "XRAY_CHECK_BASE": "45000", "FAKE_DEAD": dead})
+
+
+CHECKF = os.path.join(XDIR, "check.tsv")
+xt = tags()
+open(CHECKF, "w").write("sub_gone_example_net_443\t50\t0\t1700000000\n")
+r = capi("xray", "check", dead="45001")
+rows = [ln.split("\t") for ln in open(CHECKF).read().splitlines()] if os.path.exists(CHECKF) else []
+names = dict(ln.split("\t", 1) for ln in open(SUBLIST).read().splitlines() if "\t" in ln)
+chk("xray check: каждый выход своим входом во временном Xray, запрос через каждый; итог — отвечают, быстрее всех, "
+    "не отвечают — по именам",
+    r.get("ok") and len(rows) == len(xt) and [x[0] for x in rows] == xt and rows[1][1] == "0" and rows[0][1] == "100"
+    and ("Отвечают %d из %d" % (len(xt) - 1, len(xt))) in r.get("log", "")
+    and names.get(xt[0], xt[0]) + " (100 мс)" in r.get("log", "") and "Не отвечают: " + names.get(xt[1], xt[1]) in r.get("log", ""),
+    [r.get("log"), rows, xt])
+chk("TCP до сервера: адрес не находится — 0, проверка не падает; итога ушедшего выхода нет",
+    all(x[2] == "0" for x in rows) and not any(x[0] == "sub_gone_example_net_443" for x in rows), rows)
+outs = {o["tag"]: o for o in api("xray", "status")["data"]["outs"]}
+chk("xray status: у выходов мс, TCP и время проверки", outs[xt[0]]["ms"] == 100 and outs[xt[1]]["ms"] == 0
+    and outs[xt[0]]["at"] > 0, outs)
+log = api("xray", "status").get("log", "")
+chk("текстовый статус: «Проверка: отвечают N из M · быстрее всех …» (пустое имя у своего выхода не сбивает)",
+    ("отвечают %d из %d" % (len(xt) - 1, len(xt))) in log and "быстрее всех %s (100 мс)" % names.get(xt[0], xt[0]) in log, log)
+at0 = {x[0]: x[3] for x in rows}
+time.sleep(1.1)
+r = capi("xray", "check", xt[1])
+rows2 = {x.split("\t")[0]: x.split("\t") for x in open(CHECKF).read().splitlines()}
+chk("проверить один выход: его итог новый, остальные — как были", r.get("ok") and rows2[xt[1]][1] != "0"
+    and rows2[xt[1]][3] != at0[xt[1]] and rows2[xt[0]][3] == at0[xt[0]] and len(rows2) == len(xt), [r.get("log"), rows2])
+calls_before = open(os.path.join(SUBSRV, "chk-calls")).read().count("\n")
+r = capi("xray", "check", "auto")
+chk("check auto (таймер): проверка была меньше 50 минут назад — не повторяется", r.get("ok")
+    and open(os.path.join(SUBSRV, "chk-calls")).read().count("\n") == calls_before, r)
+os.utime(CHECKF, (time.time() - 3600,) * 2)
+r = capi("xray", "check", "auto")
+chk("check auto: час прошёл — проверяет, молча, итог — в журнал", r.get("ok")
+    and open(os.path.join(SUBSRV, "chk-calls")).read().count("\n") > calls_before and "Отвечают" not in r.get("log", ""), r)
+svc = open(os.path.join(UNITS, "awg-xray-sub.service")).read()
+chk("таймер подписки: после обновления — проверка выходов (сбой проверки не роняет службу)",
+    "ExecStartPost=-" in svc and "api xray check auto" in svc, svc)
+open(os.path.join(UNITS, "awg-xray-sub.service"), "w").write(svc.replace("ExecStartPost=-" , "#"))
+reset_calls()
+sh("xray_sub_watchdog")
+chk("служба из прежней версии (без проверки) — сторож переписывает", "api xray check auto"
+    in open(os.path.join(UNITS, "awg-xray-sub.service")).read(), calls())
+rc, out, _ = sh("_api_readonly xray check || echo RW")
+chk("xray check — через очередь (пишет итог)", "RW" in out, out)
+
+print("── Исключить серверы ──")
+tg = tags()
+open(PEERS, "w").write("10.23.45.7|sub_de1_example_net_8443\n")
+r = api("xray", "sub", "skip", stdin="trojan, нет-такого\nsub_de1_example_net_8443\n")
+d = api("xray", "sub")["data"]
+srv = {x["tag"]: x for x in d.get("servers", [])}
+chk("исключить: руками (тег) и фильтром по имени (часть имени, без регистра) — не выходы; одним запросом, сохранёнными "
+    "заголовками; клиент исключённого — на выход по умолчанию",
+    r.get("ok") and "sub_de1_example_net_8443" not in tags() and "sub_fi1_example_net_443" not in tags()
+    and "sub_nl1_example_net_443" in tags() and d.get("excluded") == 2 and d.get("filter") == "trojan, нет-такого"
+    and "исключено 2" in r.get("log", "") and open(PEERS).read() == "10.23.45.7\n", [r.get("log"), tags(), d])
+chk("список всех серверов — с пометкой, кто исключён руками, кто фильтром (выбор в боте и панели)",
+    srv.get("sub_de1_example_net_8443", {}).get("skip") is True and srv.get("sub_fi1_example_net_443", {}).get("filt") is True
+    and srv.get("sub_nl1_example_net_443", {}).get("skip") is False and srv["sub_nl1_example_net_443"]["name"] == "🇳🇱 Нидерланды",
+    d.get("servers"))
+r = api("xray", "sub", "update")
+chk("обновление — исключённые не возвращаются", r.get("ok") and "sub_de1_example_net_8443" not in tags()
+    and "sub_fi1_example_net_443" not in tags(), tags())
+before = sconf()
+r = api("xray", "sub", "skip", stdin="нидерланды, vmess, trojan, ss, hy2\n")
+chk("исключить все — отказ, исключения как были", not r.get("ok") and "все серверы подписки исключены" in r.get("log", "")
+    and sconf().get("SKIP") == before.get("SKIP") and sconf().get("FILTER") == before.get("FILTER"), r.get("log"))
+r = api("xray", "sub", "skip", stdin="\nsub_x;rm -rf /\n")
+chk("тег не сервера подписки — отказ", not r.get("ok") and "Не тег сервера" in r.get("log", ""), r.get("log"))
+r = api("xray", "sub", "skip", stdin="\n")
+chk("пусто — исключений нет, серверы вернулись", r.get("ok") and set(tg) <= set(tags()) and api("xray", "sub")["data"].get("excluded") == 0,
+    [r.get("log"), tags()])
+rc, out, _ = sh("xray_sub_skip_menu", stdin="1 9\nf\nvmess\n\n")
+d = api("xray", "sub")["data"]
+first = (open(os.path.join(XDIR, "sub.all")).read().splitlines() or [""])[0].split("\t")[0]
+chk("меню awg2: номер — снять, f — фильтр, Enter — применить (номер вне списка — пропуск)",
+    "[~] DE vmess" in out and d.get("filter") == "vmess" and first and first not in tags() and d.get("excluded") == 2, [out[-600:], d])
+api("xray", "sub", "skip", stdin="\n")
+rc, out, _ = sh("_api_wants_stdin xray sub skip && echo IN; _api_readonly xray sub skip || echo RW")
+chk("skip — stdin и запись через очередь", "IN" in out and "RW" in out, out)
+
+print("── Время обновления ──")
+r = api("xray", "sub", "every", "3")
+d = api("xray", "sub")["data"]
+chk("своё время обновления: раз в 3 ч — вместо интервала из подписки", r.get("ok") and d.get("every") == 3 and d.get("every_set") == "3", d)
+r = api("xray", "sub", "every", "0")
+rc, out, _ = sh('_xsub_set "CHECKED=1" "UPDATED=1"; _xsub_due && echo DUE || echo NODUE')
+d = api("xray", "sub")["data"]
+chk("только вручную: таймер не обновляет, срок не наступает никогда", r.get("ok") and "NODUE" in out and d.get("every") == 0
+    and d.get("next") == 0 and "только вручную" in r.get("log", ""), [r.get("log"), out, d])
+r = api("xray", "sub", "every", "25")
+chk("больше суток — отказ", not r.get("ok") and api("xray", "sub")["data"].get("every_set") == "0", r.get("log"))
+r = api("xray", "sub", "every", "auto")
+d = api("xray", "sub")["data"]
+chk("авто — снова как велит подписка", r.get("ok") and d.get("every_set") == "" and d.get("every") == 12, d)
+
+print("── Несколько подписок ──")
+L = api("xray", "sub", "list")["data"]
+chk("xray sub list: заданные подписки и номер для новой", [x["id"] for x in L.get("subs", [])] == [1] and L.get("next") == 2, L)
+TWO = "\n".join(["trojan://p@two.example.net:443?security=tls&sni=two.example.net#Two A",
+                 "trojan://p@three.example.net:443?security=tls&sni=three.example.net#Three"])
+serve("SECONDTOKEN", b64(TWO), "HTTP/1.1 200 OK\r\nprofile-title: Второй\r\n\r\n")
+t1 = [t for t in tags() if t.startswith("sub_")]
+r = api("xray", "sub", "2", "set", stdin="https://two.example.org/sub/SECONDTOKEN\nРабочая\n")
+d2 = api("xray", "sub", "2")["data"]
+chk("вторая подписка (xray sub 2 set): свои теги sub2_…, свои файлы; серверы первой не тронуты",
+    r.get("ok") and "sub2_two_example_net_443" in tags() and "sub2_three_example_net_443" in tags()
+    and [t for t in tags() if t.startswith("sub_")] == t1 and os.path.exists(os.path.join(XDIR, "sub2.conf"))
+    and d2.get("id") == 2 and d2.get("name") == "Рабочая" and d2.get("count") == 2, [r.get("log"), tags(), d2])
+st = api("xray", "status")["data"]
+outs = {o["tag"]: o for o in st.get("outs", [])}
+chk("xray status: подписки списком (номер, начало тегов, название), имена серверов — из обеих",
+    [(x["id"], x["pfx"]) for x in st.get("subs", [])] == [(1, "sub_"), (2, "sub2_")] and st["subs"][1]["name"] == "Рабочая"
+    and outs["sub2_two_example_net_443"]["name"] == "Two A" and outs[t1[0]]["name"], st.get("subs"))
+L = api("xray", "sub", "list")["data"]
+chk("list: обе, номер для новой — 3", [x["id"] for x in L.get("subs", [])] == [1, 2] and L.get("next") == 3
+    and L["subs"][1]["count"] == 2, L)
+open(os.path.join(SUBSRV, "agents"), "w").close()
+r = api("xray", "sub", "update")
+chk("обновление первой — серверы второй на месте", r.get("ok") and "sub2_two_example_net_443" in tags() and len(agents()) == 1, r.get("log"))
+r = api("xray", "sub", "2", "skip", stdin="\n" + t1[0] + "\n")
+chk("исключить у второй сервер первой — отказ", not r.get("ok") and "этой подписки" in r.get("log", ""), r.get("log"))
+sh('for id in 1 2; do _xsub_use "$id"; _xsub_set "CHECKED=$(( $(date +%s) - 4000 ))" "UPDATED=$(( $(date +%s) - 25 * 3600 ))"; done')
+open(os.path.join(SUBSRV, "agents"), "w").close()
+r = api("xray", "sub", "update", "auto")
+chk("таймер (update auto без номера) — обновляет все подписки, у которых подошёл срок", r.get("ok") and len(agents()) == 2,
+    [r.get("log"), agents()])
+rc, out, _ = sh("_api_readonly xray sub 2 && echo R1; _api_readonly xray sub 2 status && echo R2; _api_readonly xray sub list && echo R3; "
+                "_api_readonly xray sub 2 set || echo W1; _api_readonly xray sub 2 status x || echo W2; "
+                "_api_wants_stdin xray sub 2 set && echo I1; _api_wants_stdin xray sub 2 skip && echo I2; "
+                "_api_wants_stdin xray sub 2 app custom && echo I3; _api_wants_stdin xray sub 2 update || echo I4")
+chk("номер подписки: статус и список — чтение, set/skip/app custom — stdin, лишнее слово — запись",
+    all(k in out for k in ("R1", "R2", "R3", "W1", "W2", "I1", "I2", "I3", "I4")), out)
+r = api("xray", "sub", "2", "off")
+chk("убрать вторую: её серверы и файлы ушли, первая и таймер остались", r.get("ok") and not any(t.startswith("sub2_") for t in tags())
+    and [t for t in tags() if t.startswith("sub_")] == t1 and not os.path.exists(os.path.join(XDIR, "sub2.list"))
+    and os.path.exists(os.path.join(UNITS, "awg-xray-sub.timer")) and api("xray", "sub", "list")["data"]["next"] == 2,
+    [r.get("log"), tags()])
+
 rc, out, _ = sh("_api_wants_stdin xray sub hwid set || echo NOIN; _api_readonly xray sub name x || echo RW2; "
                 "type xray_sub_hwid 2>/dev/null || echo NOHW")
 chk("своего HWID нет: ни команды, ни stdin для неё; name — запись через очередь", all(k in out for k in ("NOIN", "RW2", "NOHW")), out)

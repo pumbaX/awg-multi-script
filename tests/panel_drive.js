@@ -346,6 +346,10 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       await page.waitForSelector(".head .eyebrow >> text=/обновляю… данные .+ назад/", { timeout: 5000 });
     } finally { release2(); await page.unroute(/\/api\/status$/, slow2); }
     await page.waitForFunction(() => !/обновляю/.test(document.querySelector(".head .eyebrow").textContent), null, { timeout: 20000 });
+    // Сводки (трафик, события) догружаются после экрана и сохраняют снимок заново — ждём их,
+    // иначе свежий снимок затрёт состаренный и проверка упадёт сама по себе
+    await page.waitForLoadState("networkidle").catch(() => {});
+    await page.waitForTimeout(300);
     await page.evaluate(() => { const s = JSON.parse(localStorage.getItem("awg-home-snap")); s.at -= 25 * 3600000; localStorage.setItem("awg-home-snap", JSON.stringify(s)); });
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.waitForSelector(".head h1");
@@ -1006,7 +1010,7 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       await page.press(inp, "Enter");
       await page.waitForSelector(".jobhead .pill.ok");
       const j = jobsSeen[0] || {};
-      if (JSON.stringify(j.args) !== JSON.stringify(["xray", "sub", "set"]) || j.stdin !== "https://sub.example.org/sub/SECRETTOKEN42\n")
+      if (JSON.stringify(j.args) !== JSON.stringify(["xray", "sub", "1", "set"]) || j.stdin !== "https://sub.example.org/sub/SECRETTOKEN42\n")
         throw new Error("задача: " + JSON.stringify(j));
       await nav("/tunnels/xray/sub", "[data-name=xray-sub]");
       if (await page.inputValue(inp) !== "") throw new Error("адрес остался в поле");
@@ -1015,7 +1019,7 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       await page.waitForSelector(".jobhead .pill.ok");
       const asked = (await page.evaluate(() => window.__log)).filter((l) => l.startsWith("confirm:Адрес по http"));
       const j2 = jobsSeen[1] || {};
-      if (!asked.length || JSON.stringify(j2.args) !== JSON.stringify(["xray", "sub", "set", "insecure"])) throw new Error("http: " + JSON.stringify([asked, j2]));
+      if (!asked.length || JSON.stringify(j2.args) !== JSON.stringify(["xray", "sub", "1", "set", "insecure"])) throw new Error("http: " + JSON.stringify([asked, j2]));
       st = Object.assign(st, { set: true, site: "sub.example.org", title: "Мой VPN", name: "Мой VPN", count: 4, skipped: 1, updated: 1790000000,
         every: 12, up: 5 * 2 ** 30, down: 5 * 2 ** 30, total: 10 * 2 ** 30, expire: Math.floor(Date.now() / 1000) + 86400,
         error: "Подписка не скачалась: сервер ответил ошибкой 404" });
@@ -1032,7 +1036,7 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       await page.waitForSelector(".jobhead .pill.ok");
       const asked2 = (await page.evaluate(() => window.__log)).filter((l) => l.startsWith("confirm:Убрать подписку?"));
       const seq = jobsSeen.map((x) => (x.args || []).join(" "));
-      if (!asked2.length || seq[2] !== "xray sub update" || seq[3] !== "xray sub off") throw new Error("задачи: " + JSON.stringify(seq));
+      if (!asked2.length || seq[2] !== "xray sub 1 update" || seq[3] !== "xray sub 1 off") throw new Error("задачи: " + JSON.stringify(seq));
       // Приложение: что подобрано, заголовки, выбор — задачей; свои заголовки — через stdin
       st = Object.assign(st, { app: "auto", got: "happ-hwid", app_label: "Авто → Happ iOS + HWID", hwid: true,
         headers: ["User-Agent: Happ/5.5.0/ios/1797000000", "X-HWID: 1a2b…"] });
@@ -1051,8 +1055,8 @@ const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2)
       await page.click("button:has-text('Применить заголовки')");
       await page.waitForSelector(".jobhead .pill.ok");
       const ja = jobsSeen[4] || {}, jc = jobsSeen[5] || {};
-      if (JSON.stringify(ja.args) !== JSON.stringify(["xray", "sub", "app", "happ"]) || ja.stdin
-        || JSON.stringify(jc.args) !== JSON.stringify(["xray", "sub", "app", "custom"]) || jc.stdin !== "User-Agent: MyApp/1.0\nX-Token: abc\n")
+      if (JSON.stringify(ja.args) !== JSON.stringify(["xray", "sub", "1", "app", "happ"]) || ja.stdin
+        || JSON.stringify(jc.args) !== JSON.stringify(["xray", "sub", "1", "app", "custom"]) || jc.stdin !== "User-Agent: MyApp/1.0\nX-Token: abc\n")
         throw new Error("приложение: " + JSON.stringify([ja, jc]));
     } finally {
       await page.unroute(/\/api\/call$/); await page.unroute("**/api/job"); await page.unroute("**/api/job/status");

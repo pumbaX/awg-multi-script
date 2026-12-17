@@ -44,7 +44,8 @@ _XF_ON=0 _XF_BAL=off _XF_MAIN="" _XF_OBS='{}' _XF_LINE=""
 _XF_TAGS=() _XF_OUTS=()
 _xray_facts() {
   [[ -n "${API_RO:-}" && "$_XF_ON" == 1 ]] && return 0
-  local k v
+  local k v lists
+  lists=$(_xsub_lists)
   _XF_ON=1 _XF_BAL=off _XF_MAIN="" _XF_OBS='{}' _XF_LINE="" _XF_TAGS=() _XF_OUTS=()
   [[ -f "$XRAY_CONF" ]] || return 0
   while IFS= read -r v; do
@@ -53,7 +54,8 @@ _xray_facts() {
       bal) _XF_BAL=$v ;; main) _XF_MAIN=$v ;; obs) _XF_OBS=$v ;; line) _XF_LINE=$v ;;
       tag) _XF_TAGS+=("$v") ;; out) _XF_OUTS+=("$v") ;;
     esac
-  done < <(pyc xray-facts "$XRAY_CONF $XRAY_SUB_LIST" xray-facts "$XRAY_CONF" "$XRAY_SUB_LIST" 2>/dev/null)
+  done < <(pyc xray-facts "$XRAY_CONF ${lists//:/ } $XRAY_DIR/check.tsv" xray-facts "$XRAY_CONF" "$lists" \
+             "$XRAY_DIR/check.tsv" 2>/dev/null)
   return 0
 }
 # Версия Xray (26.3.27). Запомнена в $STATE_DIR/xray_ver до смены бинаря:
@@ -244,7 +246,7 @@ xray_del_tag() {  # тег
   n=$(_xray_peers_untag "$1")
   _xray_prepare
   ok "Выход $1 удалён"
-  [[ "$1" == sub_* ]] && xray_sub_on && info "Это сервер подписки — при её обновлении он вернётся"
+  [[ -n "$(_xsub_tag_id "$1")" ]] && info "Это сервер подписки — при её обновлении он вернётся (насовсем — «Серверы» подписки)"
   (( ${n:-0} )) && info "Его клиенты ($n) — теперь на выходе по умолчанию"
   xray_is_up && xray_restart
   return 0
@@ -530,6 +532,51 @@ xray_ru_set() {
 # заголовки — в sub.conf (HEADERS): плановое обновление идёт ими же, без
 # перебора, — HWID и «устройство» не меняются.
 XSUB_WHY="" XSUB_URL="" XSUB_HWID="" XSUB_STAMP=""
+
+# Несколько подписок: №1 — sub.conf, sub.list, sub.all, теги sub_…; №2…9 — sub2.conf,
+# sub2.list, sub2.all, теги sub2_… (у каждой — свой адрес, приложение и HWID,
+# название, исключения). Функции ниже работают с текущей (_xsub_use N): её
+# файлы — в XRAY_SUB_CONF и XRAY_SUB_LIST, номер — в XSUB_ID.
+XSUB_ID=1
+_xsub_use() {  # номер 1…9
+  local n="${1:-1}" sfx=""
+  [[ "$n" =~ ^[1-9]$ ]] || n=1
+  [[ "$n" == 1 ]] || sfx=$n
+  XSUB_ID=$n XRAY_SUB_CONF="$XRAY_DIR/sub$sfx.conf" XRAY_SUB_LIST="$XRAY_DIR/sub$sfx.list"
+}
+_xsub_pfx() { if [[ "$XSUB_ID" == 1 ]]; then echo sub_; else echo "sub${XSUB_ID}_"; fi; }
+_xsub_all() { echo "${XRAY_SUB_LIST%.list}.all"; }
+# Номера заданных подписок (с адресом)
+xray_sub_ids() {
+  local n sfx
+  for n in 1 2 3 4 5 6 7 8 9; do
+    sfx=""; [[ "$n" == 1 ]] || sfx=$n
+    grep -q '^URL=.' "$XRAY_DIR/sub$sfx.conf" 2>/dev/null && echo "$n"
+  done
+  return 0
+}
+xray_sub_any() { [[ -n "$(xray_sub_ids)" ]]; }
+# Номер для новой подписки — первый свободный (у него могло остаться «устройство» прежней)
+xray_sub_next() {
+  local n sfx
+  for n in 1 2 3 4 5 6 7 8 9; do
+    sfx=""; [[ "$n" == 1 ]] || sfx=$n
+    grep -q '^URL=.' "$XRAY_DIR/sub$sfx.conf" 2>/dev/null || { echo "$n"; return 0; }
+  done
+  return 1
+}
+# Списки имён серверов всех подписок — через «:» (имена выходов)
+_xsub_lists() {
+  local f out=()
+  # Текущий список — первым (его путь могут переопределить), без повторов
+  for f in "$XRAY_SUB_LIST" "$XRAY_DIR"/sub.list "$XRAY_DIR"/sub[2-9].list; do
+    [[ -f "$f" && " ${out[*]} " != *" $f "* ]] && out+=("$f")
+  done
+  (IFS=:; echo "${out[*]}")
+}
+# Номер подписки по тегу выхода; не сервер подписки — пусто
+_xsub_tag_id() { [[ "$1" =~ ^sub([2-9]?)_ ]] && echo "${BASH_REMATCH[1]:-1}"; }
+
 _xsub_get() { sed -n "s/^$1=//p" "$XRAY_SUB_CONF" 2>/dev/null | tail -1; }
 # Число из sub.conf (файл мог прийти из чужого бэкапа — в арифметику только цифры)
 _xsub_num() { local v; v=$(_xsub_get "$1"); [[ "$v" =~ ^[0-9]{1,20}$ ]] && echo "$v" || echo 0; }
@@ -848,7 +895,7 @@ _xsub_probe() {  # parsed.json
 _xsub_rollback() {  # каталог копий
   local f
   cp -a "$1/config.json" "$XRAY_CONF"
-  if [[ -f "$1/sub.list" ]]; then cp -a "$1/sub.list" "$XRAY_SUB_LIST"; else rm -f "$XRAY_SUB_LIST"; fi
+  if [[ -f "$1/${XRAY_SUB_LIST##*/}" ]]; then cp -a "$1/${XRAY_SUB_LIST##*/}" "$XRAY_SUB_LIST"; else rm -f "$XRAY_SUB_LIST"; fi
   for f in "$XRAY_PEERS" "$XRAY_PEERS.wgobf"; do [[ -f "$1/${f##*/}" ]] && cp -a "$1/${f##*/}" "$f"; done
   return 0
 }
@@ -872,7 +919,7 @@ _xray_sub_sync() {  # адрес 0|1 варианты [файл своих за�
     _xsub_fetch "$1" "$2" "$d" "$d/h.$v"; rc=$?
     (( rc == 1 )) && { _xsub_fail "$XSUB_WHY"; return 1; }
     if (( rc == 0 )); then
-      py xray-sub-parse "$d/body" "$d/parsed.json" 2>"$d/perr" && { got="$v"; break; }
+      py xray-sub-parse "$d/body" "$d/parsed.json" "$(_xsub_pfx)" 2>"$d/perr" && { got="$v"; break; }
       why=$(tail -1 "$d/perr")
     else
       why="$XSUB_WHY"
@@ -887,13 +934,18 @@ _xray_sub_sync() {  # адрес 0|1 варианты [файл своих за�
   fi
   (( ${#tries[@]} > 1 )) && ok "Серверы пришли: $(_xsub_label "$got")"
   [[ "$got" == saved ]] || app=("APPGOT=$got" "HEADERS=$(base64 -w0 < "$d/h.$got")")
+  # Исключённые серверы (руками и фильтром по имени) — не выходы; список всех — для выбора
+  tr ',' '\n' <<< "$(_xsub_get SKIP)" > "$d/skip"
+  if ! py xray-sub-skip "$d/parsed.json" "$(_xsub_all)" "$d/skip" "$(_xsub_get FILTER)" 2>"$d/perr"; then
+    _xsub_fail "Подписка: $(tail -1 "$d/perr")"; return 1
+  fi
   bad=$(_xsub_probe "$d/parsed.json") || { _xsub_fail "Серверы подписки не проверены"; return 1; }
   [[ -n "$bad" ]] && warn "Этот Xray не принимает серверы: $(paste -sd, <<< "$bad" | sed 's/,/, /g')"
   n=$(_xsub_count "$d/parsed.json") || n=0
   (( n > 0 )) || { _xsub_fail "Ни один сервер подписки не принят этим Xray — обнови Xray (Установить / обновить)"; return 1; }
   mkdir -p "$d/bak" && cp -a "$XRAY_CONF" "$d/bak/config.json" || return 1
   for f in "$XRAY_SUB_LIST" "$XRAY_PEERS" "$XRAY_PEERS.wgobf"; do [[ -f "$f" ]] && cp -a "$f" "$d/bak/"; done
-  if ! res=$(py xray-sub-apply "$XRAY_CONF" "$d/parsed.json" "$XRAY_SUB_LIST"); then
+  if ! res=$(py xray-sub-apply "$XRAY_CONF" "$d/parsed.json" "$XRAY_SUB_LIST" "$(_xsub_pfx)"); then
     _xsub_rollback "$d/bak"; _xsub_fail "Конфиг Xray не записан"; return 1
   fi
   changed=$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(int(d["changed"])); print("\n".join(d["gone"]))' "$res")
@@ -915,8 +967,9 @@ _xray_sub_sync() {  # адрес 0|1 варианты [файл своих за�
   fi
   mapfile -t meta < <(py xray-sub-meta "$d/headers")
   _xsub_set "${meta[@]}" "${app[@]}" "COUNT=$n" "SKIPPED=$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("skipped", 0)))' "$d/parsed.json")" \
-    "UPDATED=$(date +%s)" "CHECKED=$(date +%s)" "ERROR="
-  ok "Подписка: серверов $n$( (( changed )) || echo ", без изменений")"
+    "UPDATED=$(date +%s)" "CHECKED=$(date +%s)" "ERROR=" \
+    "EXCL=$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("excluded", 0)))' "$d/parsed.json")"
+  ok "Подписка: серверов $n$( (( changed )) || echo ", без изменений")$( (( $(_xsub_num EXCL) )) && echo ", исключено $(_xsub_num EXCL)")"
   (( ${moved:-0} )) && info "Клиенты ушедших серверов ($moved) — на выходе по умолчанию"
   return 0
 }
@@ -935,10 +988,41 @@ xray_sub_set() {  # адрес [insecure]
   _xray_sub_sync "$url" "$ins" "$(_xsub_tries "$(_xsub_app)")" || return 1
   _xsub_set "URL=$url" "INSECURE=$ins"
   _xray_sub_timer on
+  xray_check || true
   touch "$XRAY_DIR/.sub-heal" 2>/dev/null || true
   log_info "xray: подписка $(xray_sub_site "$url")"
-  info "Обновляется сама раз в $(xray_sub_every) ч"
+  info "Обновление: $(xray_sub_every_text)"
   return "$rc"
+}
+
+# Исключить серверы подписки: руками (теги) и фильтром по имени (слова через
+# запятую). Подписка задана — сразу скачивается заново сохранёнными
+# заголовками; не вышло — всё как было. Исключённые не становятся выходами и
+# не возвращаются при обновлении; их клиенты — на выход по умолчанию.
+xray_sub_skip() {  # фильтр [тег…]
+  local flt="$1" t tags=() old_s old_f url ins
+  shift
+  flt="${flt//[[:cntrl:]\\]/ }"; flt="${flt#"${flt%%[![:space:]]*}"}"; flt="${flt%"${flt##*[![:space:]]}"}"
+  (( ${#flt} <= 200 )) || { err "Фильтр — не длиннее 200 знаков"; return 1; }
+  for t in "$@"; do
+    [[ "$t" == "$(_xsub_pfx)"* && "$t" =~ ^sub[2-9]?_[A-Za-z0-9_]{1,80}$ ]] || { err "Не тег сервера этой подписки: ${t:0:40}"; return 1; }
+    tags+=("$t")
+  done
+  old_s=$(_xsub_get SKIP); old_f=$(_xsub_get FILTER)
+  _xsub_set "SKIP=$(IFS=,; echo "${tags[*]}")" "FILTER=$flt"
+  if xray_sub_on; then
+    xray_installed || { err "Xray не установлен"; return 1; }
+    url=$(_xsub_get URL); ins=0; [[ "$(_xsub_get INSECURE)" == 1 ]] && ins=1
+    if ! _xsub_url_ok "$url" "$ins" || ! _xray_sub_sync "$url" "$ins" saved; then
+      _xsub_set "SKIP=$old_s" "FILTER=$old_f"
+      warn "Исключения не применены — подписка как была"
+      return 1
+    fi
+  else
+    ok "Исключения запомнены — сработают, когда задашь адрес подписки"
+  fi
+  log_info "xray: подписка — исключено руками ${#tags[@]}${flt:+, фильтр «$flt»}"
+  return 0
 }
 
 # Каким приложением представляться провайдеру: auto|v2rayn|happ|incy|custom
@@ -969,19 +1053,46 @@ xray_sub_app() {  # приложение [файл заголовков]
   fi
   _xsub_set "APP=$m" ${cb:+"CUSTOM=$cb"}
   log_info "xray: подписка — приложение $(_xsub_label "$m")"
+  xray_check || true
   return 0
 }
 
+# Как часто обновлять (ч): своё (EVERY: 1…24; 0 — только вручную), иначе — как
+# велит подписка (profile-update-interval), иначе — раз в $XRAY_SUB_EVERY ч
 xray_sub_every() {
-  local h; h=$(_xsub_num INTERVAL)
+  local h e; e=$(_xsub_get EVERY)
+  if [[ "$e" =~ ^([0-9]|1[0-9]|2[0-4])$ ]]; then echo "$((10#$e))"; return 0; fi
+  h=$(_xsub_num INTERVAL)
   (( h >= 1 && h <= 24 )) && echo "$h" || echo "$XRAY_SUB_EVERY"
+}
+# Подпись интервала: «раз в 6 ч» / «только вручную»
+xray_sub_every_text() { local h; h=$(xray_sub_every); (( h )) && echo "раз в $h ч" || echo "только вручную"; }
+
+# Своё время обновления: auto — как велит подписка; 0 — только вручную; 1…24 ч
+xray_sub_every_set() {  # auto|0…24
+  local v="${1:-}"
+  case "$v" in
+    auto|"") _xsub_set "EVERY=" ;;
+    *) [[ "$v" =~ ^([0-9]|1[0-9]|2[0-4])$ ]] || { err "Обновление: auto, 0 (только вручную) или 1…24 часа"; return 1; }
+       _xsub_set "EVERY=$((10#$v))" ;;
+  esac
+  ok "Подписка: обновление $(xray_sub_every_text)$([[ -z "$(_xsub_get EVERY)" ]] && echo " (как велит подписка)")"
 }
 
 # Срок: прошёл интервал с удачного обновления; не чаще раза в час (и после неудачи)
 _xsub_due() {
   local now; now=$(date +%s)
+  (( $(xray_sub_every) > 0 )) || return 1          # только вручную
   (( now - $(_xsub_num CHECKED) >= 3300 )) || return 1
   (( now - $(_xsub_num UPDATED) >= $(xray_sub_every) * 3600 - 300 ))
+}
+
+# Таймер: все подписки, у которых подошёл срок
+xray_sub_update_all() {
+  local id rc=0
+  for id in $(xray_sub_ids); do _xsub_use "$id"; xray_sub_update auto || rc=1; done
+  _xsub_use 1
+  return "$rc"
 }
 
 xray_sub_update() {  # [auto] — auto: только если подошёл срок (таймер)
@@ -1010,7 +1121,7 @@ _xsub_forget() {
 }
 
 # Туннель Xray включён и держится только на серверах подписки
-xray_sub_only() { xray_sub_on && _xray_enabled && ! xray_tags | grep -qv '^sub_'; }
+xray_sub_only() { xray_sub_on && _xray_enabled && ! xray_tags | grep -qv "^$(_xsub_pfx)"; }
 
 # Убрать подписку и её серверы. Если туннель держится только на них — отказ,
 # а с down — туннель выключается (клиенты идут напрямую) и подписка убирается.
@@ -1018,7 +1129,7 @@ xray_sub_off() {  # [down]
   local res changed gone=() subs=() moved=""
   xray_installed || { err "Xray не установлен"; return 1; }
   xray_sub_on || [[ -s "$XRAY_SUB_LIST" ]] || { info "Подписки нет"; return 0; }
-  if ! xray_tags | grep -qv '^sub_' && _xray_enabled; then
+  if ! xray_tags | grep -qv "^$(_xsub_pfx)" && _xray_enabled; then
     if [[ "${1:-}" != down ]]; then
       err "Туннель Xray работает только на серверах подписки — сначала выключи его или добавь свой выход ссылкой"
       info "Или убери подписку вместе с туннелем: он выключится, клиенты пойдут напрямую"
@@ -1027,17 +1138,17 @@ xray_sub_off() {  # [down]
     info "Туннель Xray держится только на подписке — выключаю его"
     xray_down
   fi
-  res=$(py xray-sub-apply "$XRAY_CONF" - "$XRAY_SUB_LIST") || { err "Конфиг Xray не записан"; return 1; }
+  res=$(py xray-sub-apply "$XRAY_CONF" - "$XRAY_SUB_LIST" "$(_xsub_pfx)") || { err "Конфиг Xray не записан"; return 1; }
   changed=$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(int(d["changed"])); print("\n".join(d["gone"]))' "$res")
   mapfile -t gone < <(tail -n +2 <<< "$changed" | grep .)
   changed=$(head -1 <<< "$changed")
   # Клиенты на любом сервере подписки (и уже удалённом руками) — на выход по умолчанию
-  mapfile -t subs < <(cat "$XRAY_PEERS" "$XRAY_PEERS.wgobf" 2>/dev/null | awk -F'|' '$2 ~ /^sub_/ {print $2}' | sort -u)
+  mapfile -t subs < <(cat "$XRAY_PEERS" "$XRAY_PEERS.wgobf" 2>/dev/null | awk -F'|' -v p="$(_xsub_pfx)" 'index($2, p) == 1 {print $2}' | sort -u)
   (( ${#subs[@]} )) && moved=$(_xray_peers_untag "${subs[@]}")
   _xray_prepare || true
   _xsub_forget
-  rm -f "$XRAY_SUB_LIST" "$XRAY_DIR/.sub-heal"
-  _xray_sub_timer off
+  rm -f "$XRAY_SUB_LIST" "$(_xsub_all)"
+  xray_sub_any || { rm -f "$XRAY_DIR/.sub-heal"; _xray_sub_timer off; }
   log_info "xray: подписка убрана"
   ok "Подписка убрана${gone[*]:+, её серверов: ${#gone[@]}}"
   (( ${moved:-0} )) && info "Клиенты её серверов ($moved) — на выходе по умолчанию"
@@ -1058,6 +1169,7 @@ Type=oneshot
 Environment=API_LOCK_WAIT=900
 TimeoutStartSec=1200
 ExecStart=$SCRIPT_PATH api xray sub update auto
+ExecStartPost=-$SCRIPT_PATH api xray check auto
 EOF
   write_unit "$XRAY_SUB_TIMER" <<'EOF'
 [Unit]
@@ -1078,8 +1190,10 @@ EOF
 # молчит больше трёх часов — перезапустить
 xray_sub_watchdog() {
   local f="$XRAY_DIR/.sub-heal" age
-  xray_sub_on && xray_installed || return 0
+  xray_sub_any && xray_installed || return 0
   if ! unit_enabled "$XRAY_SUB_TIMER"; then _xray_sub_timer on; touch "$f" 2>/dev/null; return 0; fi
+  # Служба из прежней версии — без проверки выходов после обновления: переписать
+  unit_file_has "${XRAY_SUB_TIMER%.timer}.service" "xray check auto" || _xray_sub_timer on
   [[ -f "$f" ]] || { touch "$f" 2>/dev/null; return 0; }
   age=$(( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) ))
   (( age < 10800 )) && return 0
@@ -1091,8 +1205,8 @@ xray_sub_status() {
   local upd err tot exp
   if ! xray_sub_on; then echo -e "  Подписка  : ${D}○ не задана${N}"; return 0; fi
   upd=$(_xsub_num UPDATED); err=$(_xsub_get ERROR)
-  echo -e "  Подписка  : ${W}$(xray_sub_name)${N} ${D}($(xray_sub_site))${N} — серверов $(_xsub_num COUNT)"
-  (( upd )) && echo -e "  ${D}  обновлена $(date -d "@$upd" '+%d.%m %H:%M'), раз в $(xray_sub_every) ч${N}"
+  echo -e "  Подписка$( [[ "$XSUB_ID" == 1 ]] && echo "  " || echo " $XSUB_ID"): ${W}$(xray_sub_name)${N} ${D}($(xray_sub_site))${N} — серверов $(_xsub_num COUNT)"
+  (( upd )) && echo -e "  ${D}  обновлена $(date -d "@$upd" '+%d.%m %H:%M'), $(xray_sub_every_text)${N}"
   echo -e "  ${D}  приложение: $(xray_sub_app_label)${N}"
   tot=$(_xsub_num TOTAL); exp=$(_xsub_num EXPIRE)
   (( tot )) && echo -e "  ${D}  трафик $(fmt_bytes $(( $(_xsub_num UP) + $(_xsub_num DOWN) ))) из $(fmt_bytes "$tot")${N}"
@@ -1101,11 +1215,35 @@ xray_sub_status() {
   return 0
 }
 
+# Подписки: какую открыть или добавить новую (одна и не задана — сразу её экран)
+do_xray_subs_menu() {
+  local ids=() c n i
+  xray_installed || { err "Сначала установи Xray"; return 1; }
+  mapfile -t ids < <(xray_sub_ids)
+  if (( ${#ids[@]} == 0 )); then _xsub_use "$(xray_sub_next)"; do_xray_sub_menu; _xsub_use 1; return; fi
+  echo ""
+  hdr "Подписки Xray"
+  for i in "${!ids[@]}"; do
+    _xsub_use "${ids[i]}"
+    echo -e "  ${C}$((i + 1)))${N} ${W}$(xray_sub_name)${N} ${D}($(xray_sub_site)) — серверов $(_xsub_num COUNT)${N}"
+  done
+  n=$(xray_sub_next || true)
+  [[ -n "$n" ]] && echo -e "  ${C}a)${N} Добавить подписку"
+  echo -e "  ${W}0)${N} ← Назад"
+  read_choice c "${C}  Выбор: ${N}" 0 "${#ids[@]}" 0 "$([[ -n "$n" ]] && echo a)"
+  case "$c" in
+    0) ;;
+    a) _xsub_use "$n"; do_xray_sub_menu || true ;;
+    *) _xsub_use "${ids[c - 1]}"; do_xray_sub_menu || true ;;
+  esac
+  _xsub_use 1
+}
+
 do_xray_sub_menu() {
   local c url
   xray_installed || { err "Сначала установи Xray"; return 1; }
   echo ""
-  hdr "Подписка Xray"
+  hdr "Подписка Xray$( [[ "$XSUB_ID" == 1 ]] || echo " №$XSUB_ID")"
   echo -e "  ${D}Адрес подписки провайдера (3x-ui, Marzban, Remnawave…): её серверы становятся выходами"
   echo -e "  Xray и обновляются сами. Свои выходы (ссылкой) не трогаются.${N}"
   echo ""
@@ -1116,8 +1254,10 @@ do_xray_sub_menu() {
   xray_sub_on && echo -e "  ${C}3)${N} Название ${D}($(xray_sub_name))${N}"
   xray_sub_on && echo -e "  ${C}4)${N} Обновить сейчас"
   xray_sub_on && echo -e "  ${C}5)${N} Убрать подписку ${D}(и её серверы$(xray_sub_only && echo ", туннель выключится"))${N}"
+  xray_sub_on && echo -e "  ${C}6)${N} Серверы ${D}(исключить, фильтр по имени; исключено $(_xsub_num EXCL))${N}"
+  xray_sub_on && echo -e "  ${C}7)${N} Обновление ${D}($(xray_sub_every_text)$([[ -z "$(_xsub_get EVERY)" ]] && echo ", как велит подписка"))${N}"
   echo -e "  ${W}0)${N} ← Назад"
-  read_choice c "${C}  Выбор: ${N}" 0 "$(xray_sub_on && echo 5 || echo 2)" 0
+  read_choice c "${C}  Выбор: ${N}" 0 "$(xray_sub_on && echo 7 || echo 2)" 0
   case "$c" in
     1) read_line url "${C}  Адрес подписки (https://…): ${N}"
        url="${url//[[:space:]]/}"
@@ -1135,6 +1275,9 @@ do_xray_sub_menu() {
     3) read_line url "${C}  Название (Enter — как в подписке): ${N}"
        xray_sub_name_set "$url" ;;
     4) xray_sub_update ;;
+    6) xray_sub_skip_menu ;;
+    7) read_line url "${C}  Часов между обновлениями (1–24), 0 — только вручную, Enter — как велит подписка: ${N}"
+       xray_sub_every_set "${url:-auto}" ;;
     5) if xray_sub_only; then
          warn "Туннель Xray держится только на подписке: он выключится, клиенты пойдут напрямую"
          read_confirm "${R}  Убрать подписку и выключить туннель? (введи yes): ${N}" || return 0
@@ -1144,6 +1287,40 @@ do_xray_sub_menu() {
          xray_sub_off
        fi ;;
   esac
+}
+
+# Серверы подписки: номера — снять или вернуть галочку, f — фильтр по имени
+xray_sub_skip_menu() {
+  local rows=() tags=() names=() man=() flt i ch n t skip=()
+  mapfile -t rows < "$(_xsub_all)" 2>/dev/null
+  (( ${#rows[@]} )) || { info "Список серверов появится после обновления подписки"; return 0; }
+  for i in "${!rows[@]}"; do
+    IFS=$'\x1f' read -r "tags[i]" "names[i]" "man[i]" _ <<< "${rows[i]//$'\t'/$'\x1f'}"
+  done
+  flt=$(_xsub_get FILTER)
+  while true; do
+    echo ""
+    hdr "Серверы подписки"
+    echo -e "  ${D}Снятые [ ] и скрытые фильтром [~] не становятся выходами и не возвращаются при обновлении.${N}"
+    echo -e "  Фильтр: ${W}${flt:-нет}${N}"
+    for i in "${!tags[@]}"; do
+      ch="✓"; [[ "${man[i]}" == 1 ]] && ch=" "
+      for t in $(tr ',|' '  ' <<< "${flt,,}"); do [[ "${names[i],,}" == *"$t"* ]] && ch="~"; done
+      printf "  %3d) [%s] %s\n" $((i + 1)) "$ch" "${names[i]}"
+    done
+    read_line n "${C}  Номера через пробел — снять/вернуть; f — фильтр; Enter — применить; 0 — отмена: ${N}"
+    case "$n" in
+      0) return 0 ;;
+      "") break ;;
+      f|F) read_line flt "${C}  Части имени через запятую (Enter — без фильтра): ${N}" ;;
+      *) for t in $n; do
+           [[ "$t" =~ ^[0-9]+$ ]] && (( t >= 1 && t <= ${#tags[@]} )) || continue
+           if [[ "${man[t - 1]}" == 1 ]]; then man[t - 1]=0; else man[t - 1]=1; fi
+         done ;;
+    esac
+  done
+  for i in "${!tags[@]}"; do [[ "${man[i]}" == 1 ]] && skip+=("${tags[i]}"); done
+  xray_sub_skip "$flt" "${skip[@]}"
 }
 
 xray_sub_app_menu() {
@@ -1377,7 +1554,10 @@ xray_status() {
   else
     echo -e "  Туннель   : ${D}○ выключен${N}"
   fi
-  echo -e "  Выходы    : ${W}${_XF_TAGS[*]:-нет}${N}"
+  if (( ${#_XF_TAGS[@]} > 6 )); then
+    echo -e "  Выходы    : ${W}${#_XF_TAGS[@]}${N} ${D}($(printf '%s\n' "${_XF_TAGS[@]}" | grep -cE '^sub[2-9]?_') из подписок)${N}"
+  else echo -e "  Выходы    : ${W}${_XF_TAGS[*]:-нет}${N}"; fi
+  _xray_check_line
   echo -e "  Балансир  : $_XF_BAL"
   if [[ "$_XF_BAL" == leastPing || "$_XF_BAL" == leastLoad ]] && [[ -n "$_XF_LINE" ]]; then
     echo -e "  Проверка  : ${W}$_XF_LINE${N}"
@@ -1392,8 +1572,85 @@ xray_status() {
     echo -e "  ${D}  $name → $tag$gone${N}"
   done
   xray_ru_on && echo -e "  РФ-сайты  : ${G}напрямую${N}"
-  xray_sub_on && xray_sub_status
+  local id
+  for id in $(xray_sub_ids); do _xsub_use "$id"; xray_sub_status; done
+  _xsub_use 1
   return 0
+}
+
+# ── Проверка выходов ──────────────────────────────────────
+# Каждый выход (все или названные) — своим входом SOCKS в одном временном Xray
+# на свободных портах: рабочий туннель не трогается. Через каждый — запрос к
+# XRAY_CHECK_URL (реальная задержка), до сервера — TCP (пинг); по 8 разом.
+# Итог — в $XRAY_DIR/check.tsv: «тег, мс через выход (0 — не ответил), мс TCP
+# (0 — не соединился), когда»; статус показывает его у выходов. auto — не чаще
+# раза в 50 минут (таймер подписки). XRAY_CHECK_BASE — первый порт (тесты).
+xray_check() {  # [auto] [ТЕГ…]
+  local auto=0 f="$XRAY_DIR/check.tsv" d base pid="" i try now all ok=0 tag ms best="" bms=0 dead=() nm
+  [[ "${1:-}" == auto ]] && { auto=1; shift; }
+  if ! xray_installed; then (( auto )) && return 0; err "Xray не установлен"; return 1; fi
+  if (( auto )) && [[ -f "$f" ]] && (( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) < 3000 )); then return 0; fi
+  mktmp d -d || return 1
+  for try in 1 2 3; do
+    base=${XRAY_CHECK_BASE:-$(( 41000 + RANDOM % 15000 ))}
+    py xray-check-conf "$XRAY_CONF" "$d/c.json" "$base" "$@" > "$d/map" || { err "Конфиг проверки не собран"; return 1; }
+    if [[ ! -s "$d/map" ]]; then (( auto )) || info "Выходов нет — проверять нечего"; return 0; fi
+    "$XRAY_BIN" run -c "$d/c.json" > "$d/xlog" 2>&1 &
+    pid=$!
+    for i in $(seq 1 30); do
+      kill -0 "$pid" 2>/dev/null || break
+      ss -ltnH "sport = :$base" 2>/dev/null | grep -q . && break
+      sleep 0.1
+    done
+    kill -0 "$pid" 2>/dev/null && break
+    pid=""
+  done
+  if [[ -z "$pid" ]]; then err "Xray для проверки не запустился: $(tail -1 "$d/xlog" 2>/dev/null)"; return 1; fi
+  all=$(grep -c . "$d/map")
+  (( auto )) || info "Проверяю выходы ($all): запрос через каждый и пинг до сервера…"
+  py xray-check-run "$d/map" "$XRAY_CHECK_URL" > "$d/res"
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  now=$(date +%s)
+  # Прежние итоги выходов, которых не проверяли, остаются; ушедших выходов — нет
+  xray_tags > "$d/tags"
+  { awk -F'\t' 'FILENAME == ARGV[1] {have[$1] = 1; next} FILENAME == ARGV[2] {n[$1] = 1; next}
+                 ($1 in have) && !($1 in n)' "$d/tags" "$d/res" "$f" 2>/dev/null
+    awk -F'\t' -v t="$now" 'NF == 3 {print $1 "\t" $2 "\t" $3 "\t" t}' "$d/res"; } | write_file "$f" 644
+  while IFS=$'\t' read -r tag ms _; do
+    nm=$(xray_out_name "$tag")
+    if (( ms > 0 )); then
+      ok=$((ok + 1))
+      if (( bms == 0 || ms < bms )); then bms=$ms; best=$nm; fi
+    else dead+=("$nm"); fi
+  done < "$d/res"
+  (( auto )) && { log_info "xray: проверка выходов — отвечают $ok из $all"; return 0; }
+  if (( ok )); then ok "Отвечают $ok из $all, быстрее всех — $best ($bms мс)"
+  else err "Не отвечает ни один выход из $all"; fi
+  (( ${#dead[@]} )) && warn "Не отвечают: $(printf '%s, ' "${dead[@]:0:8}" | sed 's/, $//')$( (( ${#dead[@]} > 8 )) && echo " и ещё $(( ${#dead[@]} - 8 ))")"
+  return 0
+}
+
+# Итог последней проверки выходов строкой статуса (из карточек выходов; awk —
+# пустое имя не сдвигает поля, как IFS с табуляцией)
+_xray_check_line() {
+  local all=0 ok=0 last=0 best="" bms=0 t
+  (( ${#_XF_OUTS[@]} )) || return 0
+  read -r all ok last bms best < <(printf '%s\n' "${_XF_OUTS[@]}" | awk -F'\t' '
+    $10 > 0 { all++; if ($10 > last) last = $10
+              if ($8 > 0) { ok++; if (!bms || $8 < bms) { bms = $8; best = $1 } } }
+    END { print all + 0, ok + 0, last + 0, bms + 0, best }')
+  (( all )) || return 0
+  t=$(date -d "@$last" '+%d.%m %H:%M')
+  if (( ok )); then echo -e "  Проверка  : ${W}отвечают $ok из $all${N} ${D}· быстрее всех $(xray_out_name "$best") ($bms мс) · $t${N}"
+  else echo -e "  Проверка  : ${R}не отвечает ни один из $all${N} ${D}· $t${N}"; fi
+}
+
+# Имя выхода: у сервера подписки — из неё, иначе тег
+xray_out_name() {  # тег
+  local n="" l f=()
+  l=$(_xsub_lists); IFS=: read -r -a f <<< "$l"
+  (( ${#f[@]} )) && n=$(awk -F'\t' -v t="$1" '$1 == t {print $2; exit}' "${f[@]}" 2>/dev/null)
+  echo "${n:-$1}"
 }
 
 # Выходы, которых эта сборка Xray не принимает (по тегу в строке).
@@ -1454,7 +1711,7 @@ do_xray_menu() {
     echo ""
     echo -e "  ${C}1)${N} Установить / обновить"
     echo -e "  ${C}2)${N} Добавить выход (ссылка)"
-    echo -e "  ${C}s)${N} Подписка $(xray_sub_on && echo -e "${G}● $(xray_sub_site)${N}" || echo -e "${D}○ нет${N}")"
+    echo -e "  ${C}s)${N} Подписки $(n=$(xray_sub_ids | grep -c .); (( n )) && echo -e "${G}● $n${N}" || echo -e "${D}○ нет${N}")"
     echo -e "  ${C}3)${N} Удалить выход"
     echo -e "  ${C}4)${N} Балансировщик"
     echo -e "  ${C}m)${N} Выход по умолчанию"
@@ -1471,7 +1728,7 @@ do_xray_menu() {
     case "$c" in
       1) xray_install || true ;;
       2) xray_add_outbound || true ;;
-      s) do_xray_sub_menu || true ;;
+      s) do_xray_subs_menu || true ;;
       3) xray_del_outbound || true ;;
       4) xray_balancer_menu || true ;;
       m) xray_main_menu || true ;;

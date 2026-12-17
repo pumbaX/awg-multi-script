@@ -166,6 +166,8 @@ write_unit() {
   write_file "/etc/systemd/system/$1" 644 && systemctl daemon-reload
 }
 unit_file_exists() { [[ -f "/etc/systemd/system/$1" ]]; }
+# В файле юнита есть строка (юнит из прежней версии — переписать)
+unit_file_has() { grep -qF -- "$2" "/etc/systemd/system/$1" 2>/dev/null; }
 
 # Таймер в состоянии «active (elapsed)» больше не сработает никогда, хотя
 # is-active отвечает «active». Так глох таймер сроков и лимитов (v1.2.0-1.2.2):

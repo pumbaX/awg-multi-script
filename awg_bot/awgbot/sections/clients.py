@@ -251,7 +251,7 @@ TUNNEL_NAMES = {"warp": "WARP", "xray": "Xray", "tun2socks": "tun2socks", "exits
 # настройках бота переживает его перезапуск; туннель сменился — второй вызов,
 # как раньше, и подсказка новая.
 _ROUTE_DETAIL = {"xray": ("xray", "status"), "exits": ("exits", "status")}
-SUB_TAG = "sub_"                                   # теги серверов подписки Xray
+SUB_RE = re.compile(r"^sub[2-9]?_")                 # теги серверов подписок Xray: sub_…, sub2_…
 
 
 async def active_route() -> dict:
@@ -277,11 +277,23 @@ async def active_route() -> dict:
     elif kind == "xray":
         # Имена выходов (у серверов подписки — из неё) и название подписки: её
         # серверы на экранах — одной группой
-        names = {o["tag"]: o["name"] for o in d.get("outs") or []
-                 if isinstance(o, dict) and o.get("tag") and o.get("name")}
+        outs = [o for o in d.get("outs") or [] if isinstance(o, dict) and o.get("tag")]
+        names = {o["tag"]: o["name"] for o in outs if o.get("name")}
+        # Последняя проверка выходов: мс через выход (0 — не ответил); непроверенных нет
+        ms = {o["tag"]: int(o.get("ms") or 0) for o in outs if o.get("at")}
+        # Подписки: номер, начало тегов, название — серверы каждой одной кнопкой
+        subs = [{"id": str(x.get("id")), "pfx": str(x.get("pfx") or ""), "name": str(x.get("name") or "")}
+                for x in d.get("subs") or [] if isinstance(x, dict) and x.get("pfx")]
         route.update(tags=list(d.get("tags") or []), main=d.get("main") or "", per_client=bool(d.get("per_client")),
-                     names=names, sub_name=str(d.get("sub_name") or ""))
+                     names=names, sub_name=str(d.get("sub_name") or ""), ms=ms, subs=subs)
     return route
+
+
+def xray_label(route: dict, tag: str) -> str:
+    """Имя выхода Xray с итогом проверки: «🇩🇪 Германия · 120 мс» / «… · ✕»."""
+    name = (route.get("names") or {}).get(tag) or tag
+    ms = (route.get("ms") or {}).get(tag)
+    return name if ms is None else f"{name} · {ms} мс" if ms > 0 else f"{name} · ✕"
 
 
 def xray_main(route: dict) -> str:
@@ -1013,11 +1025,11 @@ async def _tun(cb: CallbackQuery, state: FSMContext, name: str) -> None:
         names = route.get("names") or {}
         tags = route["tags"]
         buttons = [opt("По умолчанию", "on", on and not out)]
-        buttons += [opt(names.get(t) or t, f"x{i}", on and out == t) for i, t in enumerate(tags) if not t.startswith(SUB_TAG)]
-        if any(t.startswith(SUB_TAG) for t in tags):
-            cur = on and out.startswith(SUB_TAG)
-            buttons.append((("🔘 " if cur else "⚪️ ") + "📡 " + (route.get("sub_name") or "Подписка")
-                            + (f": {names.get(out) or out}" if cur else "") + " ›", act.data("rts", name)))
+        buttons += [opt(xray_label(route, t), f"x{i}", on and out == t) for i, t in enumerate(tags) if not SUB_RE.match(t)]
+        for s in _route_subs(route):
+            cur = on and out.startswith(s["pfx"])
+            buttons.append((("🔘 " if cur else "⚪️ ") + "📡 " + (s["name"] or "Подписка")
+                            + (f": {names.get(out) or out}" if cur else "") + " ›", act.data("rts", f"{s['id']}|{name}")))
         buttons.append(opt("Напрямую", "off", not on))
         note = (f"\nВыход Xray по умолчанию — {esc(xray_main(route))}; клиенту можно закрепить свой."
                 if route.get("per_client") else
@@ -1031,9 +1043,18 @@ async def _tun(cb: CallbackQuery, state: FSMContext, name: str) -> None:
                     ui.kb(buttons, ("🧭 Куда идёт", f"diag:rtc:{name}|t"), ui.back(back_to)))
 
 
+def _route_subs(route: dict) -> list[dict]:
+    """Подписки, у которых есть серверы среди выходов (старый ответ без subs — одна, №1)."""
+    tags = route.get("tags") or []
+    subs = route.get("subs") or ([{"id": "1", "pfx": "sub_", "name": route.get("sub_name") or ""}]
+                                 if any(t.startswith("sub_") for t in tags) else [])
+    return [s for s in subs if any(t.startswith(s["pfx"]) for t in tags)]
+
+
 @act("rts")
-async def _route_sub(cb: CallbackQuery, state: FSMContext, name: str) -> None:
+async def _route_sub(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     """Сервер подписки клиенту: список серверов по именам."""
+    sid, _, name = arg.partition("|") if "|" in arg else ("1", "", arg)
     c = await client(name)
     if c is None:
         await card(cb, name)
@@ -1043,11 +1064,14 @@ async def _route_sub(cb: CallbackQuery, state: FSMContext, name: str) -> None:
     if route.get("kind") != "xray" or len(tags) < 2:
         await _tun(cb, state, name)
         return
-    names = route.get("names") or {}
     on, out = c.get("xray") is not False, c.get("xray_out") or ""
-    buttons = [(f"{'🔘' if on and out == t else '⚪️'} {names.get(t) or t}", act.data("rt", f"xray|{name}|x{i}"))
-               for i, t in enumerate(tags) if t.startswith(SUB_TAG)]
-    await ui.render(cb, f"<b>📡 {esc(route.get('sub_name') or 'Подписка')}: сервер для {esc(name)}</b>\n"
+    sub = next((s for s in _route_subs(route) if s["id"] == sid), None)
+    if sub is None:
+        await _tun(cb, state, name)
+        return
+    buttons = [(f"{'🔘' if on and out == t else '⚪️'} {xray_label(route, t)}", act.data("rt", f"xray|{name}|x{i}"))
+               for i, t in enumerate(tags) if t.startswith(sub["pfx"])]
+    await ui.render(cb, f"<b>📡 {esc(sub['name'] or 'Подписка')}: сервер для {esc(name)}</b>\n"
                         "Клиент пойдёт через выбранный сервер подписки. «По умолчанию» и свои выходы — "
                         "на экране маршрута.",
                     ui.kb(buttons, ui.back(act.data("tun", name))))

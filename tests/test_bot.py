@@ -74,7 +74,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "awg_bot"))
 from awgbot import admins, api as botapi, bot as botmod, jobs, store, ui, webapp  # noqa: E402
 
 USER_NAMED = ("cl:v:", "tc:t:", "ex:pick:", "xr:delok:", "xr:delq:", "wo:v:", "adm:rm:", "diag:sn:", "mod:tag:",
-              "ent:e:", "cl:ents:", "ex:ordup:", "cl:rt:", "cl:rts:")    # cl:rt — имена выходов и серверов подписки
+              "ent:e:", "cl:ents:", "ex:ordup:", "cl:rt:", "cl:rts:", "xs:sk:")    # cl:rt, xs:sk — имена серверов
 
 logging.getLogger("aiogram").setLevel(logging.WARNING)
 
@@ -773,7 +773,7 @@ async def run():
     chk("маршрут: свои выходы по одному, серверы подписки — одной кнопкой с названием",
         labels[:5] == ["🔘 По умолчанию", "⚪️ de", "⚪️ nl", "⚪️ 📡 Мой VPN ›", "⚪️ Напрямую"]
         and not any("sub_" in t for t in labels), labels)
-    text, buttons = screen(await press("cl:rts:alice"))
+    text, buttons = screen(await press("cl:rts:1|alice"))
     chk("экран подписки: серверы по именам, назад — в маршрут",
         [t for t, _ in buttons][:2] == ["⚪️ 🇩🇪 Германия #1", "⚪️ 🇫🇮 Финляндия #1"] and ("◀️ Назад", "cl:tun:alice") in buttons
         and "Мой VPN" in text, [text, buttons])
@@ -1746,7 +1746,7 @@ async def run():
         store.set_setting("route_hint", "")
         r = await clmod.active_route()
         chk("без подсказки — как раньше: статус Xray после «tunnels status», подсказка запомнена",
-            r == {"kind": "xray", "tags": ["nl"], "main": "nl", "per_client": True, "names": {}, "sub_name": ""}
+            r == {"kind": "xray", "tags": ["nl"], "main": "nl", "per_client": True, "names": {}, "sub_name": "", "ms": {}, "subs": []}
             and not overlapped(("tunnels", "status"), ("xray", "status")) and store.setting("route_hint") == "xray", [r, ev])
         ev.clear()
         r = await clmod.active_route()
@@ -3012,7 +3012,11 @@ async def run():
     xs_jobs = []
 
     async def xs_call(*args, **kw):
-        if args[:3] == ("xray", "sub", "status"):
+        if args[:3] == ("xray", "sub", "list"):
+            return botapi.Result(True, data={"next": 2 if XS["set"] else 1, "subs": [
+                {"id": 1, "name": XS.get("name") or XS["site"], "site": XS["site"], "count": XS["count"], "excluded": 0,
+                 "expire": 0, "app_label": XS.get("app_label", ""), "error": XS["error"]}] if XS["set"] else []})
+        if args[:4] == ("xray", "sub", "1", "status"):
             return botapi.Result(True, data=json.loads(json.dumps(XS)))
         if args[:2] == ("xray", "status"):
             return botapi.Result(True, log="  Версия    : 26.3.27", data={"installed": True, "up": False, "tags": ["sub_a_443"],
@@ -3039,7 +3043,7 @@ async def run():
     sent = await say(TOKEN)
     said = LAST_SAID[0]
     chk("адрес подписки: сообщение удалено, в awg2 — задачей, адрес через stdin, не аргументом",
-        said in SESSION.deleted and xs_jobs and xs_jobs[-1][0] == ("xray", "sub", "set") and xs_jobs[-1][1] == TOKEN + "\n",
+        said in SESSION.deleted and xs_jobs and xs_jobs[-1][0] == ("xray", "sub", "1", "set") and xs_jobs[-1][1] == TOKEN + "\n",
         xs_jobs)
     chk("адреса подписки нет ни в одном сообщении бота",
         not any("SECRETTOKEN42" in (getattr(m, "text", None) or "") for _, m in SESSION.sent), "")
@@ -3052,36 +3056,40 @@ async def run():
     await press("xs:http")
     fsm = await DP.storage.get_data(key=StorageKey(bot_id=BOT.id, chat_id=OWNER.id, user_id=OWNER.id))
     chk("подтвердил http — задача с insecure, адрес через stdin; в памяти бота не остался",
-        xs_jobs == [(("xray", "sub", "set", "insecure"), "http://plain.example.org/sub/HTTPTOKEN\n")]
+        xs_jobs == [(("xray", "sub", "1", "set", "insecure"), "http://plain.example.org/sub/HTTPTOKEN\n")]
         and "HTTPTOKEN" not in json.dumps(fsm, ensure_ascii=False), [xs_jobs, fsm])
     XS.update(set=True, site="sub.example.org", title="Мой <VPN>", name="Мой <VPN>", count=4, skipped=1, updated=1791500000, every=12,
               up=5 * 2 ** 30, down=5 * 2 ** 30, total=10 * 2 ** 30, expire=int(time.time()) + 86400,
               error="Подписка не скачалась: сервер ответил ошибкой 404")
     text, buttons = screen(await press("xs"))
+    chk("подписка есть — список подписок: она и «➕ Добавить» (номер 2), назад — в Xray",
+        ("📡 Мой <VPN>", "xs:o:1") in buttons and ("➕ Добавить", "xs:o:2") in buttons and ("◀️ Назад", "xr") in buttons
+        and "Мой &lt;VPN&gt;" in text, [text, buttons])
+    text, buttons = screen(await press("xs:o:1"))
     chk("подписка есть: сайт, название (экранировано), серверов и пропущено, обновление, трафик и срок с ⚠️, ошибка",
         "sub.example.org" in text and "Мой &lt;VPN&gt;" in text and "серверов 4 (пропущено 1)" in text
         and "раз в 12 ч" in text and "Трафик: 10.0 ГБ из 10.0 ГБ ⚠️" in text and "Действует до" in text and "⚠️" in text
         and "ответил ошибкой 404" in text and "SECRETTOKEN42" not in text, text)
     chk("кнопки: обновить, сменить адрес, приложение, название, балансировщик (серверов несколько), убрать",
-        [d for _, d in buttons] == ["xs:upd", "xs:set", "xs:app", "xs:nm", "xr:bal", "xs:off", "xr"], buttons)
+        [d for _, d in buttons] == ["xs:upd", "xs:set", "xs:app", "xs:nm", "xs:ev", "xr:bal", "xs:off", "xs"], buttons)
     XS.update(app="auto", got="happ-hwid", app_label="Авто → Happ iOS + HWID", hwid=True,
               headers=["User-Agent: Happ/5.5.0/ios/1797000000", "X-Device-OS: iOS", "X-HWID: 1a2b…", "X-Tag: <b>"])
-    text, buttons = screen(await press("xs"))
+    text, buttons = screen(await press("xs:o:1"))
     chk("на экране подписки — чем она скачана", "📱 Приложение: Авто → Happ iOS + HWID" in text, text)
     text, buttons = screen(await press("xs:app"))
     chk("экран приложения: что подобрано, заголовки (экранированы), про HWID; выбор с отметкой текущего, свои, назад",
         "Авто → Happ iOS + HWID" in text and "X-HWID: 1a2b…" in text and "&lt;b&gt;" in text and "HWID" in text
-        and [d for _, d in buttons] == ["xs:ap:auto", "xs:ap:v2rayn", "xs:ap:happ", "xs:ap:incy", "xs:ap:v2raytun", "xs:hdr", "xs"]
+        and [d for _, d in buttons] == ["xs:ap:auto", "xs:ap:v2rayn", "xs:ap:happ", "xs:ap:incy", "xs:ap:v2raytun", "xs:hdr", "xs:o:1"]
         and buttons[0][0] == "✅ 🤖 Авто", [text, buttons])
     xs_jobs.clear()
     await press("xs:ap:happ")
     await press("xs:ap:evil")
-    chk("выбор приложения — задачей awg2; чужой вариант — не уходит", xs_jobs == [(("xray", "sub", "app", "happ"), None)], xs_jobs)
+    chk("выбор приложения — задачей awg2; чужой вариант — не уходит", xs_jobs == [(("xray", "sub", "1", "app", "happ"), None)], xs_jobs)
     await press("xs:hdr")
     HDR = "User-Agent: MyApp/1.0\nX-Token: SECRETHDR"
     await say(HDR)
     chk("свои заголовки: сообщение удалено, в awg2 — задачей через stdin",
-        LAST_SAID[0] in SESSION.deleted and xs_jobs[-1] == (("xray", "sub", "app", "custom"), HDR + "\n"), xs_jobs)
+        LAST_SAID[0] in SESSION.deleted and xs_jobs[-1] == (("xray", "sub", "1", "app", "custom"), HDR + "\n"), xs_jobs)
     fsm = await DP.storage.get_data(key=StorageKey(bot_id=BOT.id, chat_id=OWNER.id, user_id=OWNER.id))
     chk("заголовки в памяти бота не остались", "SECRETHDR" not in json.dumps(fsm, ensure_ascii=False), fsm)
     XS.update(hwid_id="0123…ef")
@@ -3092,16 +3100,16 @@ async def run():
     xs_jobs.clear()
     await press("xs:upd")
     text, buttons = screen(await press("xs:off"))
-    chk("убрать — с подтверждением", ("🗑 Убрать", "xs:offok") in buttons and ("xray", "sub", "off") not in [j[0] for j in xs_jobs],
+    chk("убрать — с подтверждением", ("🗑 Убрать", "xs:offok") in buttons and ("xray", "sub", "1", "off") not in [j[0] for j in xs_jobs],
         buttons)
     await press("xs:offok")
-    chk("обновить и убрать — задачами", [j[0] for j in xs_jobs] == [("xray", "sub", "update"), ("xray", "sub", "off")], xs_jobs)
+    chk("обновить и убрать — задачами", [j[0] for j in xs_jobs] == [("xray", "sub", "1", "update"), ("xray", "sub", "1", "off")], xs_jobs)
     XS.update(only=True)
     text, buttons = screen(await press("xs:off"))
     chk("туннель держится только на подписке — предупреждение, что он выключится", "выключится" in text
         and ("🗑 Убрать и выключить", "xs:offok:down") in buttons, [text, buttons])
     await press("xs:offok:down")
-    chk("убрать вместе с туннелем — задачей с down", xs_jobs[-1][0] == ("xray", "sub", "off", "down"), xs_jobs)
+    chk("убрать вместе с туннелем — задачей с down", xs_jobs[-1][0] == ("xray", "sub", "1", "off", "down"), xs_jobs)
     XS.update(only=False)
     botapi.call = real_call_
     botapi.job_start = real_job_start
