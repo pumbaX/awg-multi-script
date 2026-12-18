@@ -2,13 +2,16 @@
 """run_all.py — все наборы тестов разом, параллельно.
 
 Наборы независимы: у каждого своя песочница во временном каталоге, свои
-порты и браузер. Самые долгие стартуют первыми; браузерные (панель и
-веб-панель) — по одному, чтобы не отнимать друг у друга процессор и не
-ловить таймауты ожиданий.
+порты и браузер. Самые долгие стартуют первыми. Длинные наборы сами идут
+частями разом (панель — по профилям и разделам; toolza, бот, xray_sub и
+regress_f2f3 — tests/parts.py).
 
-Запуск:  python3 tests/run_all.py [путь/к/awg2.sh] [-j N] [--only a,b] [--skip a,b]
+Запуск:  python3 tests/run_all.py [путь/к/awg2.sh] [-j N] [--only a,b] [--skip a,b] [--changed [REF]]
          без пути — dist/awg2.sh; -j — сколько наборов разом (по умолчанию —
          число ядер); имена — без «test_» (toolza, bot, panel…)
+         --changed — быстрый прогон: только наборы, которые задевают файлы,
+         изменённые с REF (по умолчанию — с ответвления от origin/main) вместе с
+         незакоммиченными; панель — один профиль. Перед релизом — полный прогон.
 Итог — строка на набор со временем; у упавшего — его строки FAIL и хвост журнала.
 """
 import argparse
@@ -23,9 +26,10 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # По убыванию длительности: долгие — первыми, короткие заполняют промежутки
-# (веб-панель — в конце: ей всё равно ждать, пока браузер занят панелью)
-SUITES = ["panel", "toolza", "bot", "regress_f2f3", "kernel_routing", "amnezia", "xray_sub", "kernel_fix", "share_persistence",
-          "meta_menu", "cps", "deep_robustness", "api_lock", "net", "admins", "wgobf", "web"]
+SUITES = ["panel", "toolza", "xray_sub", "regress_f2f3", "bot", "web", "wgobf", "kernel_routing", "amnezia", "cps",
+          "kernel_fix", "share_persistence", "meta_menu", "deep_robustness", "api_lock", "net", "admins"]
+# Браузерные наборы ждут ответа на каждом шаге — у них обычный приоритет; остальные
+# (nice 10) берут процессор, который те не заняли: работы столько же, а таймаутов нет
 BROWSER = {"panel", "web"}
 
 ap = argparse.ArgumentParser(description="Все тесты параллельно")
@@ -34,9 +38,75 @@ ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 2)
 ap.add_argument("--only", default="")
 ap.add_argument("--skip", default="")
 ap.add_argument("--timeout", type=int, default=1500)
+ap.add_argument("--changed", nargs="?", const="", default=None, metavar="REF")
 opt = ap.parse_args()
 
-names = [s.strip().removeprefix("test_") for s in opt.only.split(",") if s.strip()] or SUITES
+# Быстрый прогон: путь файла → наборы, что его задевают (первое совпадение; нет
+# совпадения — все наборы). Бот, панель и веб зовут awg2 по-настоящему, но в
+# быстром прогоне правка src гоняет бота, только если задет API (api.sh, помощник
+# на Python, Xray, обфускатор); остальное — полным прогоном перед релизом
+SHELL = ["toolza", "regress_f2f3", "xray_sub", "kernel_fix", "kernel_routing", "amnezia", "cps", "meta_menu",
+         "api_lock", "wgobf", "deep_robustness", "share_persistence"]
+BOTPY = ["bot", "deep_robustness", "share_persistence"]
+RULES = [
+    ("awg_bot/awgbot/webapp/", ["panel", "web"]),
+    ("awg_bot/awgbot/panel.py", ["panel", "web", "bot"]),
+    ("awg_bot/awgbot/webapp.py", ["panel", "web", "bot"]),
+    ("awg_bot/awgbot/web", ["web", "panel"]),
+    ("awg_bot/awgbot/net.py", ["net"] + BOTPY),
+    ("awg_bot/awgbot/admins.py", ["admins"] + BOTPY),
+    ("awg_bot/", BOTPY),
+    ("src/lib/xray", ["xray_sub", "toolza", "bot"]),
+    ("src/lib/wgobf", ["wgobf", "toolza", "bot"]),
+    ("src/lib/amnezia", ["amnezia", "toolza"]),
+    ("src/lib/module", ["kernel_fix", "toolza"]),
+    ("src/lib/api.sh", SHELL + ["bot"]),
+    ("src/py/", SHELL + ["bot"]),
+    ("src/", SHELL),
+    ("awg2.sh", SHELL),
+    ("build.sh", SHELL),
+    ("CHANGELOG.md", ["toolza", "bot"]),
+    ("README.md", []),
+    ("LICENSE", []),
+    (".github/", []),
+    ("tests/run_all.py", []),
+    ("tests/parts.py", ["toolza", "bot"]),
+    ("tests/ipemu.py", ["toolza", "kernel_routing"]),
+    ("tests/kernel_routing.sh", ["kernel_routing"]),
+    ("tests/panel_", ["panel"]),
+    ("tests/web_", ["web"]),
+]
+
+
+def changed_suites(ref):
+    """Наборы для файлов, изменённых с ref (и незакоммиченных); причина — по первому файлу."""
+    git = lambda *a: subprocess.run(["git", "-C", os.path.join(HERE, ".."), *a], capture_output=True, text=True).stdout
+    if not ref:
+        ref = git("merge-base", "HEAD", "origin/main").strip() or "HEAD"
+    files = set(git("diff", "--name-only", ref).split()) | set(git("ls-files", "--others", "--exclude-standard").split())
+    picked = {}
+    for f in sorted(files):
+        m = re.match(r"tests/test_(\w+)\.py$", f)
+        hit = [m.group(1)] if m and m.group(1) in SUITES else next((v for k, v in RULES if f.startswith(k)), SUITES)
+        for n in hit:
+            picked.setdefault(n, f)
+    return ref, files, picked
+
+
+fast = opt.changed is not None
+if fast:
+    ref, files, picked = changed_suites(opt.changed)
+    print(f"быстрый прогон: изменено файлов с {ref[:12]}: {len(files)}")
+    for n in SUITES:
+        if n in picked:
+            print(f"  {n:<18} ← {picked[n]}")
+    if not picked:
+        sys.exit("наборы не задеты — гонять нечего")
+    # Панель — один профиль (lite: все экраны и мастер — в нём и в none)
+    os.environ.setdefault("AWG_PANEL_ONLY", "lite,none")
+
+names = [s.strip().removeprefix("test_") for s in opt.only.split(",") if s.strip()] or (
+    [n for n in SUITES if n in picked] if fast else SUITES)
 skip = {s.strip().removeprefix("test_") for s in opt.skip.split(",") if s.strip()}
 unknown = [n for n in names if n not in SUITES]
 if unknown:
@@ -47,7 +117,6 @@ if not os.path.isfile(awg2):
     sys.exit(f"нет {awg2} — собери: ./build.sh")
 
 logdir = tempfile.mkdtemp(prefix="awg2-tests.")
-browser = threading.Semaphore(1)
 lock = threading.Lock()
 start = time.time()
 
@@ -69,15 +138,12 @@ def run(name):
         try:
             with open(log, "w") as f:
                 rc = subprocess.run([sys.executable, os.path.join(HERE, f"test_{name}.py"), awg2], stdout=f,
-                                    stderr=subprocess.STDOUT, timeout=opt.timeout).returncode
+                                    stderr=subprocess.STDOUT, timeout=opt.timeout,
+                                    preexec_fn=None if name in BROWSER else lambda: os.nice(10)).returncode
         except subprocess.TimeoutExpired:
             rc = "таймаут"
         return rc, time.time() - t, log
-    if name in BROWSER:
-        with browser:
-            rc, took, log = go()
-    else:
-        rc, took, log = go()
+    rc, took, log = go()
     text = open(log, errors="replace").read()
     with lock:
         mark = "OK  " if rc == 0 else "FAIL"

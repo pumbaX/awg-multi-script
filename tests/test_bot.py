@@ -34,6 +34,11 @@ except ImportError:
     print("aiogram не установлен — тест бота пропущен (pip install -r awg_bot/requirements.txt)")
     sys.exit(0)
 
+import parts  # noqa: E402
+
+# Тест идёт частями разом (tests/parts.py): у каждой части своя песочница и свой бот.
+# Общее — окружение бота и помощники до первой метки «# ══ часть:», итог в конце
+parts.run(__file__)
 import aiohttp  # noqa: E402
 from aiogram.client.session.base import BaseSession  # noqa: E402
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter  # noqa: E402
@@ -255,6 +260,7 @@ async def wait_jobs(timeout=60):
 
 
 async def run():
+    # ══ часть: a
     print("Доступ")
     text, _ = screen(await say("/start", STRANGER))
     chk("чужой видит отказ и свой ID", "Доступ запрещён" in text and "222" in text, text)
@@ -521,6 +527,7 @@ async def run():
     text, buttons = screen(await press(first))
     chk("переключение клиента не сбрасывает страницу", "tc:pg:warp|0" in [d for _, d in buttons], buttons[:3])
 
+    # ══ часть: b
     print("Сервер и туннели")
     text, buttons = screen(await press("srv"))
     chk("экран сервера", "AWG 2.0" in text and "srv:proto" in [d for _, d in buttons], text)
@@ -1014,6 +1021,7 @@ async def run():
     text, _ = screen(await press("cl:tsrv"))
     chk("трафик сервера по дням", "Трафик сервера по дням" in text and "<pre>" in text, text)
 
+    # ══ часть: c
     print("Уведомления о сервере")
     from pathlib import Path
     from awgbot import alerts as al
@@ -1925,6 +1933,7 @@ async def run():
         botapi.job_start, botapi.job_status, botapi.job_stop = real_jstart, real_jstatus, real_jstop
     chk("после отмены незавершённых задач нет", store.jobs() == {}, store.jobs())
 
+    # ══ часть: b
     print("WG + обфускатор")
     os.makedirs(os.path.join(ROOT, "etc/awg-wgobf"), exist_ok=True)
     with open(os.path.join(ROOT, "etc/awg-wgobf/state"), "w") as f:
@@ -2155,6 +2164,7 @@ async def run():
     chk("кнопка DNS перебирает варианты", "DNS клиентов: Google" in text and ("🌐 Google", "wo:iopt:dns") in buttons,
         [text, buttons])
 
+    # ══ часть: c
     print("Mini App")
     fake_acme()
     webapp.CONF_PATH = os.path.join(ROOT, "bot.conf")        # тот же файл, что пишет awg2
@@ -2614,6 +2624,7 @@ async def run():
         styles == {"🗑 Да, удалить": None, "✖️ Отмена": None}
         and [len(r) for r in keyboard(SESSION.sent)] == [2], styles)
 
+    # ══ часть: b                          # строка «🟢» — от работающих exit-нод части b
     print("Иконки")
     icons_mod = sys.modules["awgbot.icons"]
     text, buttons = screen(await press("look"))
@@ -2678,6 +2689,8 @@ async def run():
     chk("выключение иконок", not icons_mod.active() and icons_mod.mapping(), icons_mod.mapping())
     PREMIUM["mode"] = "strip"
 
+    # ══ часть: d
+    from awgbot import alerts as al     # часть идёт и без раздела уведомлений
     print("Веб-панель")
     text, buttons = screen(await press("web"))
     chk("веб-панель не установлена — «Установить», логин admin и пароль от бота",
@@ -3734,6 +3747,7 @@ async def run():
         and not any(ui.awg_port_ok(v) for v in ("80", "53", "1023", "0", "65536", "", "44x", "١٠٢٤", "000443000")))
 
 
+# ══ часть: общее
 asyncio.run(run())
 asyncio.run(BOT.session.close())
 summary()

@@ -22,6 +22,10 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sandbox import *  # noqa: E402,F401,F403
+import parts  # noqa: E402
+
+# Тест идёт частями разом (tests/parts.py): у каждой части своя песочница
+parts.run(__file__)
 
 SUBSRV = os.path.join(TMP, "subsrv")
 os.makedirs(SUBSRV)
@@ -159,6 +163,7 @@ L_SS = "ss://" + base64.urlsafe_b64encode(b"chacha20-ietf-poly1305:pass").decode
 L_HY2 = "hysteria2://pw@hy.example.net:443?sni=hy.example.net#HY2"
 FIVE = "\n".join([L_VLESS, L_VMESS, L_TROJAN, L_SS, L_HY2])
 
+# ══ часть: a
 print("── Подписка Xray: форматы ──")
 d, out = parse(b64(FIVE))
 names = [i["name"] for i in d.get("items", [])]
@@ -226,9 +231,11 @@ chk("управляющие символы и обратная косая в и�
     [i["name"] for i in d.get("items", [])] == ["A B C/e[31m"] and d.get("skipped") == 1, [out, d])
 
 print("── Заголовки подписки ──")
+# ══ часть: общее
 H = ("HTTP/1.1 302 Found\r\nLocation: /sub2\r\nsubscription-userinfo: upload=1; download=1; total=1; expire=1\r\n\r\n"
      "HTTP/2 200\r\nSubscription-Userinfo: upload=1073741824; download=2147483648.0; total=10737418240; expire=1893456000\r\n"
      "Profile-Update-Interval: 12\r\nprofile-title: base64:" + base64.b64encode("Мой VPN".encode()).decode() + "\r\n\r\n")
+# ══ часть: a
 open(os.path.join(TMP, "h1"), "w").write(H)
 rc, out, _ = sh(f'py xray-sub-meta "{TMP}/h1"')
 chk("subscription-userinfo, интервал и название base64 — из последнего ответа после редиректа",
@@ -437,6 +444,7 @@ r = api("xray", "status")
 chk("xray status: поле sub и имена у выходов", r.get("data", {}).get("sub") is False
     and all("name" in o for o in r["data"]["outs"]), r.get("data", {}).get("outs"))
 
+# ══ часть: b
 print("── Приложение: заголовки запроса ──")
 STUB = "\n".join("vless://%s@0.0.0.0:1?security=none&type=tcp#%s" % (UUID, n) for n in
                  ("Обновите приложение", "Поддерживаются Happ и INCY", "Обновите приложение", "t.me/support"))
@@ -806,4 +814,5 @@ rc, out, _ = sh("_api_wants_stdin xray sub hwid set || echo NOIN; _api_readonly 
                 "type xray_sub_hwid 2>/dev/null || echo NOHW")
 chk("своего HWID нет: ни команды, ни stdin для неё; name — запись через очередь", all(k in out for k in ("NOIN", "RW2", "NOHW")), out)
 
+# ══ часть: общее
 summary()

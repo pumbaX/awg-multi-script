@@ -26,6 +26,7 @@ import hashlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -35,6 +36,67 @@ import zipfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sandbox import *  # noqa: E402,F401,F403
 
+import parts  # noqa: E402
+
+# Файл идёт частями разом (tests/parts.py): у каждой части своя песочница.
+# Общие помощники — до первой метки «# ══ часть:» и под меткой «общее»
+parts.run(__file__)
+os.makedirs(os.path.join(ROOT, "etc/amnezia/amneziawg"), exist_ok=True)
+conf = os.path.join(ROOT, "etc/amnezia/amneziawg/awg0.conf")
+API_WRAP = api_wrapper()
+ALICE = os.path.join(ROOT, "root", "alice_awg2.conf")
+
+
+def api_base():
+    """Сервер прежней версии с клиентами alice и bob — с него начинается раздел API
+    (и часть «бэкап», когда идёт отдельно от него)."""
+    with open(conf, "w") as f:
+        f.write(OLD20)
+    for n in ("alice", "bob"):
+        with open(os.path.join(ROOT, "root", n + "_awg2.conf"), "w") as f:
+            f.write("[Interface]\nPrivateKey = X\n")
+
+
+SCR = lambda n: os.path.join(ROOT, "scripts", n)
+
+
+def api(*args, stdin=None, env=None):
+    # stdin — открытый пайп: API обязан не ждать его без нужды
+    r = subprocess.run([API_WRAP, *args], input=stdin, capture_output=True, text=True,
+                       env=dict(ENV, **(env or {})), timeout=120)
+    lines = r.stdout.strip().splitlines()
+    try:
+        res = json.loads(lines[-1]) if len(lines) == 1 else {"raw": r.stdout}
+    except ValueError:
+        res = {"raw": r.stdout}
+    res["_rc"] = r.returncode
+    res["_err"] = r.stderr
+    return res
+
+
+def dump_with(counters):
+    pubs = {c["name"]: c["pub"] for c in api("clients", "list").get("data") or []}
+    with open(AWG_DUMP, "w") as f:
+        f.write("priv\tpub\t51820\toff\n")
+        for n, (rx, tx) in counters.items():
+            f.write(f"{pubs[n]}\t(none)\t1.2.3.4:5\t10.0.0.0/32\t0\t{rx}\t{tx}\t25\n")
+
+def tick():
+    return bash("traffic_tick 1; cat \"$TRAFFIC_DB\"")[1]
+
+def cl(name):
+    return next((c for c in api("clients", "list").get("data") or [] if c["name"] == name), {})
+
+
+SLOW = os.path.join(TMP, "slowbin")
+os.makedirs(SLOW)
+with open(os.path.join(SLOW, "curl"), "w") as f:
+    # Досидел до конца — метка SLOW_MARK: ответ API без неё — не ждал curl (при любой нагрузке)
+    f.write('#!/usr/bin/env bash\nsleep 60\n[[ -n "${SLOW_MARK:-}" ]] && : > "$SLOW_MARK"\nexit 1\n')
+os.chmod(os.path.join(SLOW, "curl"), 0o755)
+
+
+# ══ часть: основа
 # ── 1. Генератор параметров ───────────────────────────────
 print("Параметры AWG")
 N = 120
@@ -665,7 +727,7 @@ bash('client_create gina "" none "1.1.1.1, 1.0.0.1" "" >/dev/null 2>&1')
 rc, out, _ = bash('had=0; [[ -f "$WARP_PEERS" ]] && had=1 && cp "$WARP_PEERS" "$WARP_PEERS.sv"; '
                   'ip=$(clients_name_ip | awk -F"|" \'$1 == "gina" {print $2}\'); echo "$ip" >> "$WARP_PEERS"; '
                   'py meta-set "$SERVER_CONF" gina expires 1; py expire-check "$SERVER_CONF" "$EXPIRE_SUSPEND_IP" "$EXPIRE_STATE_DIR" >/dev/null; '
-                  'client_delete "$(client_pub gina)" >/dev/null 2>&1; echo "ip=$ip"; grep -c "^$ip\(|\|$\)" "$WARP_PEERS" || true; '
+                  'client_delete "$(client_pub gina)" >/dev/null 2>&1; echo "ip=$ip"; grep -c "^$ip\\(|\\|$\\)" "$WARP_PEERS" || true; '
                   'if (( had )); then mv -f "$WARP_PEERS.sv" "$WARP_PEERS"; else rm -f "$WARP_PEERS"; fi')
 gip = re.search(r"ip=(\S+)", out)
 chk("удалён заблокированный клиент — его настоящий адрес убран из списка туннеля",
@@ -695,6 +757,7 @@ chk("Xray: чужое имя устройства — снова xray0, оста
     rc == 0 and xf["inbounds"][0]["settings"] == {"name": "xray0", "mtu": 1400}, xf["inbounds"][0])
 bash("client_remove xc1 >/dev/null 2>&1")
 
+# ══ часть: общее
 # ── 4. Служебные скрипты ──────────────────────────────────
 print("Служебные скрипты")
 with open(conf, "w") as f:
@@ -726,13 +789,13 @@ emit_script "$WARP_AUTOSTART_SCRIPT" 'warp_wg_bringup' WARP_CONF WARP_IF WARP_TA
 _warp_health_emit
 emit_script "$USQUE_UP_HOOK" 'usque_on_connect' WARP_IF WARP_TABLE WARP_PEERS USQUE_LOG "${{RT_FUNCS[@]}}" usque_on_connect
 ls "{ROOT}/scripts"''')
+# ══ часть: основа
 scripts = out.split()
 chk("скрипты сгенерированы", rc == 0 and len(scripts) == 11, err + out)
 for s in scripts:
     r = subprocess.run(["bash", "-n", os.path.join(ROOT, "scripts", s)], capture_output=True, text=True)
     chk(f"bash -n {s}", r.returncode == 0, r.stderr)
 
-SCR = lambda n: os.path.join(ROOT, "scripts", n)
 NOT_FOUND = re.compile(r"command not found|unbound variable")
 
 
@@ -852,11 +915,11 @@ chk("WARP: параметры AmneziaWG из профиля — все и без
 # Прокси до Telegram: выходы проверяются разом — мёртвые exit-ноды по 8 с
 # каждая растягивали поиск на полминуты
 rc, out, _ = bash('xray_port_owners() { echo "xray (pid 1)"; }; t2s_proxy() { echo 127.0.0.1:1081; }; '
-                  'bot_proxy_probe() { sleep 2; [[ "$1" == *10808 ]]; }; s=$SECONDS; api_main bot proxy candidates; echo "took=$((SECONDS - s))"')
+                  'bot_proxy_probe() { sleep 5; [[ "$1" == *10808 ]]; }; s=$SECONDS; api_main bot proxy candidates; echo "took=$((SECONDS - s))"')
 cand = json.loads(out.strip().splitlines()[-2]) if rc == 0 else {}
 chk("прокси до Telegram: выходы проверяются разом, порядок и ответы на месте",
     [(r["url"], r["ok"]) for r in cand.get("data") or []] == [("socks5://127.0.0.1:10808", True), ("socks5://127.0.0.1:1081", False)]
-    and int(out.strip().splitlines()[-1].split("=")[1]) < 4, out)
+    and int(out.strip().splitlines()[-1].split("=")[1]) < 9, out)        # по очереди было бы 10 с
 
 # Профиль, скопированный с телефона: «[» в начале потерялась, \r, «Ключ=значение»,
 # лишние ключи генератора — импорт чинит разметку, warp0 поднимается из него
@@ -1007,41 +1070,20 @@ chk("--help", r.returncode == 0 and "--tunnel" in r.stdout and "--wgobf" in r.st
 head = open(AWG2, encoding="utf-8").read(4096)
 chk("VERSION в первых 4 КБ (самообновление и бот)", re.search(r'^VERSION="v\d+\.\d+\.\d+"$', head, re.M) is not None)
 
+# ══ часть: api
 # ── 7. Машинный API (awg2 api) ────────────────────────────
 print("API")
-API_WRAP = api_wrapper()
-with open(conf, "w") as f:
-    f.write(OLD20)
-for n in ("alice", "bob"):
-    with open(os.path.join(ROOT, "root", n + "_awg2.conf"), "w") as f:
-        f.write("[Interface]\nPrivateKey = X\n")
-
-
-def api(*args, stdin=None, env=None):
-    # stdin — открытый пайп: API обязан не ждать его без нужды
-    r = subprocess.run([API_WRAP, *args], input=stdin, capture_output=True, text=True,
-                       env=dict(ENV, **(env or {})), timeout=120)
-    lines = r.stdout.strip().splitlines()
-    try:
-        res = json.loads(lines[-1]) if len(lines) == 1 else {"raw": r.stdout}
-    except ValueError:
-        res = {"raw": r.stdout}
-    res["_rc"] = r.returncode
-    res["_err"] = r.stderr
-    return res
+api_base()
+with open(LINKS, "w") as f:         # туннели не подняты (так оставляют служебные скрипты выше)
+    f.write("awg0\n")
 
 
 r = api("version")
 chk("api version — одна строка JSON", r.get("ok") is True and r["data"]["version"].startswith("v")
     and r["data"]["api"] == 1, r)
-SLOW = os.path.join(TMP, "slowbin")
-os.makedirs(SLOW)
-with open(os.path.join(SLOW, "curl"), "w") as f:
-    f.write("#!/usr/bin/env bash\nsleep 6\nexit 1\n")
-os.chmod(os.path.join(SLOW, "curl"), 0o755)
-t0 = time.time()
-r = api("status", env={"PATH": SLOW + ":" + ENV["PATH"]})
-chk("фоновая проверка обновлений не держит ответ", r.get("ok") and time.time() - t0 < 5, time.time() - t0)
+mark = os.path.join(TMP, "slow-status")
+r = api("status", env={"PATH": SLOW + ":" + ENV["PATH"], "SLOW_MARK": mark})
+chk("фоновая проверка обновлений не держит ответ", r.get("ok") and not os.path.exists(mark), r.get("error"))
 d = r.get("data") or {}
 chk("api status", r.get("ok") and d["server"]["exists"] and d["server"]["clients"] == 2
     and d["server"]["proto"] == "2.0" and d["tunnels"]["warp"] == "none", r)
@@ -1209,19 +1251,6 @@ chk("срок заблокированному снимает блокировк
 api("client", "del", "erin")
 
 # ── Трафик по дням и лимиты (v1.2.0) ──
-def dump_with(counters):
-    pubs = {c["name"]: c["pub"] for c in api("clients", "list").get("data") or []}
-    with open(AWG_DUMP, "w") as f:
-        f.write("priv\tpub\t51820\toff\n")
-        for n, (rx, tx) in counters.items():
-            f.write(f"{pubs[n]}\t(none)\t1.2.3.4:5\t10.0.0.0/32\t0\t{rx}\t{tx}\t25\n")
-
-def tick():
-    return bash("traffic_tick 1; cat \"$TRAFFIC_DB\"")[1]
-
-def cl(name):
-    return next((c for c in api("clients", "list").get("data") or [] if c["name"] == name), {})
-
 # Первый проход по новой базе только запоминает счётчики: накопленное до
 # учёта к сегодняшнему дню не относится
 bash('rm -f "$TRAFFIC_DB"')
@@ -1662,7 +1691,6 @@ r = api("client", "add", "okabs", "expire=2027-01-01", "mimicry=none")
 chk("валидная дата работает", r.get("ok"), r)
 
 # Параметры вручную: проверка, запрет без force, применение, откат
-ALICE = os.path.join(ROOT, "root", "alice_awg2.conf")
 r = api("server", "params")
 d = r.get("data") or {}
 chk("api server params — текущие значения", r.get("ok") and d.get("proto") == "2.0" and d["values"]["Jc"] == "5"
@@ -1717,15 +1745,19 @@ reset_calls()
 t0 = time.time()
 r = api("bot", "restart")
 quick_log = calls()
-chk("api bot restart отвечает сразу, до перезапуска", r.get("ok") and time.time() - t0 < 2
+chk("api bot restart отвечает сразу, до перезапуска", r.get("ok") and time.time() - t0 < 10
     and "systemctl restart awg-bot.service" not in quick_log, [r.get("error"), quick_log[-200:]])
-time.sleep(3)
+for _ in range(100):                # перезапуск — через пару секунд; под нагрузкой позже
+    if "systemctl restart awg-bot.service" in calls():
+        break
+    time.sleep(0.1)
 chk("бот перезапускается через пару секунд", "systemctl restart awg-bot.service" in calls(), calls()[-300:])
 open(ACTIVE, "w").close()
 
 # Очередь: пока занят замок, изменяющая команда отказывает, чтение — нет
 lock = os.path.join(ROOT, "var/lib/awg2/api.lock")
-holder = subprocess.Popen(["flock", lock, "sleep", "30"])
+# Своя группа процессов: замок держит и дочерний sleep — снимаем их вместе, а не ждём его 30 с
+holder = subprocess.Popen(["flock", lock, "sleep", "30"], start_new_session=True)
 time.sleep(0.5)
 r = api("client", "del", "t-001", env={"API_LOCK_WAIT": "1"})
 chk("занятая очередь — rc 75", r.get("ok") is False and r["rc"] == 75 and "другая операция" in r["error"], r)
@@ -1772,7 +1804,7 @@ chk("запись с хвостом «info» или словом с пробел
 rr = {" ".join(a): api(*a, env={"API_LOCK_WAIT": "1"}).get("rc") for a in (
     ("antiscan", "status"), ("server", "info"), ("log", "antiscan", "5"), ("cert",), ("bot", "proxy", "get"))}
 chk("чтения бота и панели — по-прежнему мимо очереди", all(v != 75 for v in rr.values()), rr)
-holder.kill()
+os.killpg(holder.pid, signal.SIGKILL)
 holder.wait()
 r = api("batch", "status", "--", "client", "del", "t-001")
 names = [c["name"] for c in api("clients", "list").get("data") or []]
@@ -1875,19 +1907,22 @@ chk("опрос задачи (job status) — без перегенерации 
 # Перегенерация — одна за раз: занято другим вызовом — этот не ждёт и не трогает
 with open(MARK, "w") as f:
     f.write("v0.0.1 old\n")
-hl = subprocess.Popen(["flock", os.path.join(SD, "helpers.lock"), "sleep", "5"])
+hl = subprocess.Popen(["flock", os.path.join(SD, "helpers.lock"), "sleep", "5"], start_new_session=True)
 time.sleep(0.4)
 t0 = time.time()
 rc, out, _ = bash('helpers_refresh; echo "rc=$?"; cat "$STATE_DIR/version"')
 busy_s = time.time() - t0
-hl.kill()
+os.killpg(hl.pid, signal.SIGKILL)
 hl.wait()
 chk("служебные скрипты: перегенерацию держит другой вызов — не ждёт и не трогает отметку",
     "rc=0" in out and "v0.0.1 old" in out and busy_s < 4, [out, busy_s])
 with open(MARK, "w") as f:
     f.write(was_mark or after_call)
 
+# ══ часть: бэкап
 print("Бэкап")
+if not os.path.exists(ALICE):        # часть идёт без раздела API
+    api_base()
 r = api("backup", "create")
 bk_path = (r.get("data") or {}).get("path") or ""
 chk("бэкап — в каталоге песочницы, не в настоящем ~/awg_backup",
@@ -2252,16 +2287,19 @@ with open(LINKS) as f:
     links0 = f.read()
 with open(LINKS, "a") as f:
     f.write("awg-exit-n2\n")
-t0 = time.time()
-r = api("exits", "status", env={"PATH": SLOW + ":" + ENV["PATH"]})
+mark = os.path.join(TMP, "slow-exits")
+r = api("exits", "status", env={"PATH": SLOW + ":" + ENV["PATH"], "SLOW_MARK": mark})
 chk("api exits status не ждёт проверку выхода через ноды (её зовут список клиентов и обзор)",
-    r.get("ok") and time.time() - t0 < 4 and "интернет" not in r.get("log", ""), [time.time() - t0, r.get("log", "")[-300:]])
+    r.get("ok") and not os.path.exists(mark) and "интернет" not in r.get("log", ""), r.get("log", "")[-300:])
 r = api("exits", "status", "check")
 chk("api exits status check — с проверкой выхода в интернет через ноду", r.get("ok") and "интернет" in r.get("log", ""),
     r.get("log", "")[-300:])
 # Сторож exit-нод: порядок общего выхода, состояние нод, сводка для оповещений бота
 EXST, HD = os.path.join(AWGD, "exits_state"), os.path.join(ROOT, "run/exits-health")
 st_was = open(EXST).read() if os.path.exists(EXST) else None
+for f in glob.glob(os.path.join(AWGD, "awg-exit-*.conf")):     # ноды раздела — только n2 и n3 (de и nl служебных
+    if os.path.basename(f) not in ("awg-exit-n2.conf", "awg-exit-n3.conf"):     # скриптов — из другой части)
+        os.remove(f)
 with open(os.path.join(AWGD, "awg-exit-n3.conf"), "w") as f:
     f.write("[Interface]\nTable = off\n[Peer]\nEndpoint = 5.6.7.8:51820\n")
 with open(LINKS, "a") as f:
@@ -2360,6 +2398,7 @@ chk("WARP: данные аккаунта — да, скрипт автозапу
     and not os.path.exists(os.path.join(ROOT, "etc/wgcf/warp-autostart.sh")))
 chk("ничего из бэкапа не выполнилось", not os.path.exists(os.path.join(TMP, "pwned")))
 
+# ══ часть: разное
 print("Сертификат")
 fake_acme()
 CERT = os.path.join(ROOT, "etc/awg2/cert/fullchain.pem")
@@ -3251,8 +3290,10 @@ with open(os.path.join(UD, "awg-xray-routing.service"), "w") as f:
 had_xst = os.path.exists(XST)
 if had_xst:
     os.rename(XST, XST + ".keep")
+# ══ часть: общее
 REFRESH = ('server_exists() { return 1; }; cascade_count() { echo 0; }; wgobf_installed() { return 1; }; '
            'MOD_SRC_DIR=/nonexistent; echo old > "$STATE_DIR/version"; ')
+# ══ часть: разное
 reset_calls()
 rc, out, err = bash(REFRESH + 'helpers_refresh')
 uread = lambda u: open(os.path.join(UD, u)).read() if os.path.exists(os.path.join(UD, u)) else ""
@@ -3617,7 +3658,7 @@ chk("api web install (бот): логин admin, пароль сгенериро
     and conf.get("WEB_PASS", "").startswith("scrypt$") and r["data"]["url"].endswith(f":{conf['WEB_PORT']}/{conf['WEB_PATH']}/"),
     r)
 
-print("\n── Антисканер ──")
+# ══ часть: общее
 # Заглушки с состоянием: ipset (наборы — файлами), iptables/ip6tables (правила
 # filter и mangle — файлами, -I ставит первым), iptables-save -c (счётчики), curl — отдаёт
 # списки из каталога ASLISTS. Сеть не нужна.
@@ -3738,6 +3779,8 @@ def ipt(fam=4):
         return []
 
 
+# ══ часть: бэкап
+print("\n── Антисканер ──")
 rc, out, _ = bash(f'_antiscan_parse 4 < "{ASLISTS}/antiscanner.list" | head -4')
 chk("разбор IPv4: мусор, частные и слишком широкие сети отброшены",
     out.split()[:3] == ["5.6.7.0/24", "8.8.8.8/32", "31.1.0.0/16"], out)
@@ -3954,6 +3997,7 @@ chk("выключен — служба при загрузке ничего не
 rc, out, _ = bash(ASPRE + 'antiscan_remove; ls "$ANTISCAN_DIR" "$ANTISCAN_SCRIPT" 2>&1')
 chk("удаление вместе со скриптом: каталог и скрипт убраны", out.count("No such file") == 2, out)
 
+# ══ часть: основа
 print("\n── WARP: проверка для уведомлений бота ──")
 with open(LINKS, "w") as f:
     f.write("awg0\nwarp0\n")
@@ -3981,6 +4025,7 @@ with open(LINKS, "w") as f:
 rc, out, _ = bash("_api_readonly warp probe && echo RO")
 chk("warp probe — чтение без очереди api", "RO" in out, out)
 
+# ══ часть: бэкап
 print("\n── VK и Max мимо VPN ──")
 
 
@@ -3989,6 +4034,7 @@ def vk_list(n, width=22):
             + "10.0.0.0/8\n1.0.0.0/4\nfoo bar\n2a00:bdc0::/29\nfe80::/10\n")
 
 
+# ══ часть: общее
 def mangle(fam=4):
     try:
         return open(f"{IPT_RULES}.{'iptables' if fam == 4 else 'ip6tables'}.mangle").read().split("\n")[:-1]
@@ -3996,6 +4042,7 @@ def mangle(fam=4):
         return []
 
 
+# ══ часть: бэкап
 VKRULE = lambda st: (f"PREROUTING -m set --match-set {st} dst -m addrtype ! --dst-type LOCAL "
                      "-m comment --comment awg2-vkblock -j DROP")
 VKDIR = os.path.join(ROOT, "var/lib/awg2/vkblock")
@@ -4094,6 +4141,7 @@ chk("включение без годного списка — отказ, вы�
 rc, out, _ = bash(ASPRE + 'vkblock_remove; ls "$VKBLOCK_DIR" "$VKBLOCK_SCRIPT" 2>&1')
 chk("удаление вместе со скриптом: каталог и скрипт убраны", out.count("No such file") == 2, out)
 
+# ══ часть: рф
 print("\n── РФ напрямую, если туннель упал, куда идёт адрес ──")
 # ip rule / ip route — эмулятор (tests/ipemu.py): правила и таблицы в файлах,
 # route get — по приоритетам правил и меткам, как ядро; живые устройства — LINKS.
@@ -4713,6 +4761,7 @@ rc, out, _ = rbash('bash "$SMTPBLOCK_SCRIPT" apply; echo "rc=$?"')
 chk("выключено — служба при загрузке ничего не ставит", "rc=0" in out and sm_mangle(4) == [], out)
 links()
 
+# ══ часть: разное
 print("\n── Веб-панель: доступ по адресам и только через VPN ──")
 WFW = os.path.join(TMP, "awg2-web-fw")
 WNETS = os.path.join(TMP, "awg-web", "access.nets")
@@ -4877,6 +4926,7 @@ chk("VPN снова есть (новый сервер) — «только чер
     and sorted(ipset_set("awg2-web") or []) == sorted(VPN) and len(webacl()) == 1, [out, err, open(WNETS).read()])
 bash(WACC + 'web_conf_set WEB_ACCESS all; web_fw_run apply')
 
+# ══ часть: основа
 print("\n── WG + обфускатор: клиенты с трафиком ──")
 os.makedirs(os.path.join(ROOT, "etc/awg-wgobf"), exist_ok=True)
 os.makedirs(os.path.join(ROOT, "etc/wireguard"), exist_ok=True)
@@ -5266,9 +5316,19 @@ chk("канал уже бета — вопроса нет", "ASK:" not in out an
 rc, out, _ = bash('rm -f "$UPDATE_CHANNEL_FILE"')
 
 print("\n── Ctrl+C: выход от сигнала — в «awg2.sh; awg-bot-install.sh» вторая команда не запускается ──")
-rc, out, _ = bash("trap '_on_interrupt INT' INT; kill -INT $$; sleep 1; echo AFTER")
+
+
+def bash_sig(code):
+    """bash() с обычной реакцией на INT и TERM: тест, запущенный из фона, наследует их
+    игнор, а сигнал, заигнорированный при входе, bash не ловит."""
+    r = subprocess.run(["bash", "-c", PRELUDE + code], capture_output=True, text=True, env=ENV, timeout=60,
+                       preexec_fn=lambda: [signal.signal(n, signal.SIG_DFL) for n in (signal.SIGINT, signal.SIGTERM)])
+    return r.returncode, r.stdout, r.stderr
+
+
+rc, out, _ = bash_sig("trap '_on_interrupt INT' INT; kill -INT $$; sleep 1; echo AFTER")
 chk("Ctrl+C в меню — «Прервано» и смерть от SIGINT, а не exit 130", rc == -2 and "Прервано" in out and "AFTER" not in out, (rc, out))
-chk("TERM — смерть от SIGTERM", bash("trap '_on_interrupt TERM' TERM; kill -TERM $$; echo AFTER")[0] == -15)
+chk("TERM — смерть от SIGTERM", bash_sig("trap '_on_interrupt TERM' TERM; kill -TERM $$; echo AFTER")[0] == -15)
 
 # ── warpscout: поиск endpoint WARP, обфускация, автопилот ──
 print("warpscout")
@@ -5568,4 +5628,5 @@ chk("api warp status: версия сканера (scout)", '"scout": "0.16.1"' 
 rc, out, _ = bash(WSPRE + "api_main warp")
 chk("api warp: scout-update, obfs и autopilot в списке команд", "scout-update" in out and "obfs" in out and "autopilot" in out, out[-300:])
 
+# ══ часть: общее
 summary()
