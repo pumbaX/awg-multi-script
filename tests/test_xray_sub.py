@@ -2,9 +2,12 @@
 """
 test_xray_sub.py — подписка Xray: форматы, защита, обновление, откат.
 
-Поддельный сервер подписки — функция curl в песочнице: адрес она берёт из
-конфига в stdin (как настоящий `curl -K -`), отвечает файлами каталога SUBSRV
-по последнему сегменту пути (тело, заголовки, код ошибки). Заглушка Xray
+Поддельный сервер подписки — функция curl в песочнице: адрес, User-Agent и
+заголовки она берёт из конфига в stdin (как настоящий `curl -K -`; конфиг
+последнего запроса — SUBSRV/last.conf), отвечает файлами каталога SUBSRV по
+последнему сегменту пути (тело, заголовки, код ошибки). Разборчивый провайдер:
+Happ и INCY (по User-Agent) получают <имя>.happ.* / <имя>.incy.*, они же с
+X-HWID — <имя>.happ-hwid.* / <имя>.incy-hwid.*, если такие файлы есть. Заглушка Xray
 принимает конфиг, кроме выходов hysteria (как сборка без неё) и строки
 REJECTME. Перезапуск туннеля — заглушка с журналом; файл restartfail в SUBSRV —
 перезапуск не удался один раз.
@@ -19,6 +22,10 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sandbox import *  # noqa: E402,F401,F403
+import parts  # noqa: E402
+
+# Тест идёт частями разом (tests/parts.py): у каждой части своя песочница
+parts.run(__file__)
 
 SUBSRV = os.path.join(TMP, "subsrv")
 os.makedirs(SUBSRV)
@@ -35,6 +42,8 @@ XSTUB = os.path.join(TMP, "xray-stub")
 with open(XSTUB, "w") as f:
     f.write(r"""#!/usr/bin/env bash
 [[ "$1" == version ]] && { echo "Xray 26.3.27 (stub)"; exit 0; }
+# Проверка выходов: «run -c» без -test — работает, пока не убьют
+[[ "$1" == run && " $* " != *" -test "* ]] && { echo "$*" >> "${SUBSRV:-/tmp}/xray-runs"; exec sleep 30; }
 f=""; while (( $# )); do [[ "$1" == -c ]] && { f="$2"; shift; }; shift; done
 grep -q REJECTME "$f" && { echo "failed: REJECTME"; exit 23; }
 grep -q '"protocol": "hysteria"' "$f" && { echo "infra/conf: unknown config id: hysteria"; exit 23; }
@@ -46,15 +55,27 @@ EXTRA = f'''
 XRAY_BIN="{XSTUB}"
 mkdir -p "$XRAY_DIR"; [[ -f "$XRAY_CONF" ]] || py xray-default "$XRAY_CONF"
 curl() {{
-  local hdr="" proto="" url line f
+  local hdr="" proto="" url="" ua="" hw="" app="" line f
   echo "curl $*" >> "$CALLS"
   while (( $# )); do case "$1" in -D) hdr="$2"; shift ;; --proto) proto="$2"; shift ;; esac; shift; done
-  IFS= read -r line; url="${{line#url = \\"}}"; url="${{url%\\"}}"
+  : > "$SUBSRV/last.conf"
+  while IFS= read -r line; do
+    printf '%s\\n' "$line" >> "$SUBSRV/last.conf"
+    case "$line" in
+      'url = "'*) url="${{line#url = \\"}}"; url="${{url%\\"}}" ;;
+      'user-agent = "'*) ua="${{line#user-agent = \\"}}"; ua="${{ua%\\"}}" ;;
+      'header = "X-HWID:'*) hw=1 ;;
+    esac
+  done
+  echo "$ua" >> "$SUBSRV/agents"
   echo "$url" >> "$SUBSRV/requested"
   if [[ "$url" == http://* && "$proto" != *http,* && "$proto" != *,http ]]; then
     echo 'curl: (1) Protocol "http" not supported or disabled in libcurl' >&2; return 1
   fi
   f="$SUBSRV/${{url##*/}}"; f="${{f%%\\?*}}"
+  case "$ua" in Happ/*) app=happ ;; INCY/*) app=incy ;; esac
+  if [[ -n "$app" && -n "$hw" && ( -f "$f.$app-hwid.body" || -f "$f.$app-hwid.rc" ) ]]; then f="$f.$app-hwid"
+  elif [[ -n "$app" && ( -f "$f.$app.body" || -f "$f.$app.rc" ) ]]; then f="$f.$app"; fi
   if [[ -f "$f.rc" ]]; then cat "$f.err" >&2 2>/dev/null; return "$(cat "$f.rc")"; fi
   if [[ -f "$f.headers" ]]; then cat "$f.headers" > "$hdr"; else printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' > "$hdr"; fi
   cat "$f.body"
@@ -65,6 +86,7 @@ xray_restart() {{
   return 0
 }}
 xray_up() {{ echo "xray_up" >> "$CALLS"; return 0; }}
+xray_down() {{ echo "xray_down" >> "$CALLS"; rm -f "$XRAY_STATE"; }}
 xray_is_up() {{ [[ -f "$XRAY_STATE" ]]; }}
 peers_sync() {{ :; }}
 '''
@@ -80,9 +102,9 @@ with open(os.path.join(ROOT, "etc/amnezia/amneziawg/awg0.conf"), "w") as f:
     f.write(OLD20)
 
 
-def api(*args, stdin=None):
+def api(*args, stdin=None, env=None):
     r = subprocess.run([WRAP, *args], input=stdin if stdin is not None else "", capture_output=True, text=True,
-                       env=ENV, timeout=120)
+                       env=dict(ENV, **(env or {})), timeout=120)
     try:
         res = json.loads(r.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
@@ -141,6 +163,7 @@ L_SS = "ss://" + base64.urlsafe_b64encode(b"chacha20-ietf-poly1305:pass").decode
 L_HY2 = "hysteria2://pw@hy.example.net:443?sni=hy.example.net#HY2"
 FIVE = "\n".join([L_VLESS, L_VMESS, L_TROJAN, L_SS, L_HY2])
 
+# ══ часть: a
 print("── Подписка Xray: форматы ──")
 d, out = parse(b64(FIVE))
 names = [i["name"] for i in d.get("items", [])]
@@ -208,9 +231,11 @@ chk("управляющие символы и обратная косая в и�
     [i["name"] for i in d.get("items", [])] == ["A B C/e[31m"] and d.get("skipped") == 1, [out, d])
 
 print("── Заголовки подписки ──")
+# ══ часть: общее
 H = ("HTTP/1.1 302 Found\r\nLocation: /sub2\r\nsubscription-userinfo: upload=1; download=1; total=1; expire=1\r\n\r\n"
      "HTTP/2 200\r\nSubscription-Userinfo: upload=1073741824; download=2147483648.0; total=10737418240; expire=1893456000\r\n"
      "Profile-Update-Interval: 12\r\nprofile-title: base64:" + base64.b64encode("Мой VPN".encode()).decode() + "\r\n\r\n")
+# ══ часть: a
 open(os.path.join(TMP, "h1"), "w").write(H)
 rc, out, _ = sh(f'py xray-sub-meta "{TMP}/h1"')
 chk("subscription-userinfo, интервал и название base64 — из последнего ответа после редиректа",
@@ -234,9 +259,15 @@ logs = "".join(open(p, errors="replace").read() for p in [os.path.join(ROOT, "aw
 chk("адрес подписки — только в sub.conf (600): ни в аргументах curl, ни в журналах и ответе API",
     "URL=" + URL in sc and oct(os.stat(SUBCONF).st_mode & 0o777) == "0o600" and "SECRETTOKEN42" not in calls()
     and "SECRETTOKEN42" not in logs and "SECRETTOKEN42" not in json.dumps(r), [calls()[-300:], r.get("log")])
-chk("curl: только https, редиректы — только на https, не больше 3, свой User-Agent клиента",
-    "--proto =https --proto-redir =https" in calls() and "--max-redirs 3" in calls() and "-A v2rayN/" in calls(),
-    calls()[-400:])
+last = open(os.path.join(SUBSRV, "last.conf")).read()
+chk("curl: только https, редиректы — только на https, не больше 3; User-Agent v2rayN — в конфиге через stdin, "
+    "не в аргументах; сжатый ответ curl распакует сам",
+    "--proto =https --proto-redir =https" in calls() and "--max-redirs 3" in calls() and "--compressed" in calls()
+    and 'user-agent = "v2rayN/7.0"' in last and "v2rayN" not in calls(), [calls()[-400:], last])
+sc = open(SUBCONF).read()
+chk("авто: первый же вариант (v2rayN) дал серверы — дальше не перебирает, HWID не создан и не отправлен",
+    open(os.path.join(SUBSRV, "agents")).read().splitlines()[-1:] == ["v2rayN/7.0"] and "APPGOT=v2rayn" in sc
+    and "HWID=" not in sc and "X-HWID" not in last, [sc, last])
 st = api("xray", "sub")
 d = st.get("data") or {}
 chk("api xray sub: сайт без пути и ключа, серверов 4, пропущено 1, название, трафик, срок, интервал 12 ч",
@@ -383,8 +414,19 @@ api("xray", "sub", "update")
 api("xray", "del", "proxy_my_example_net")
 open(STATEF, "w").write("active\n")
 r = api("xray", "sub", "off")
-chk("убрать подписку, когда туннель держится только на ней, — отказ", not r.get("ok") and os.path.exists(SUBCONF)
-    and "только на серверах подписки" in r.get("log", ""), r.get("log"))
+chk("убрать подписку, когда туннель держится только на ней, — отказ с подсказкой; статус знает (only)",
+    not r.get("ok") and os.path.exists(SUBCONF) and "только на серверах подписки" in r.get("log", "")
+    and "вместе с туннелем" in r.get("log", "") and api("xray", "sub")["data"].get("only") is True, r.get("log"))
+r = api("xray", "sub", "off", "bogus")
+chk("xray sub off с чужим словом — не убирает", not r.get("ok") and os.path.exists(SUBCONF), r.get("log"))
+reset_calls()
+saved_conf, saved_list = open(SUBCONF).read(), open(SUBLIST).read()
+saved_x = open(XCONF).read()
+r = api("xray", "sub", "off", "down")
+chk("убрать вместе с туннелем: туннель выключен, подписка и её серверы убраны", r.get("ok") and "xray_down" in calls()
+    and not os.path.exists(SUBCONF) and not os.path.exists(STATEF) and not any(t.startswith("sub_") for t in tags()), [r.get("log"), tags()])
+open(SUBCONF, "w").write(saved_conf); open(SUBLIST, "w").write(saved_list); open(XCONF, "w").write(saved_x)
+open(STATEF, "w").write("active\n")
 os.remove(STATEF)
 api("xray", "add", "trojan://mine@my.example.net:443?security=tls&sni=my.example.net&type=tcp#mine")
 with open(PEERS, "w") as f:
@@ -402,4 +444,375 @@ r = api("xray", "status")
 chk("xray status: поле sub и имена у выходов", r.get("data", {}).get("sub") is False
     and all("name" in o for o in r["data"]["outs"]), r.get("data", {}).get("outs"))
 
+# ══ часть: b
+print("── Приложение: заголовки запроса ──")
+STUB = "\n".join("vless://%s@0.0.0.0:1?security=none&type=tcp#%s" % (UUID, n) for n in
+                 ("Обновите приложение", "Поддерживаются Happ и INCY", "Обновите приложение", "t.me/support"))
+d, out = parse(b64(STUB))
+chk("заглушки вместо серверов: в причине — их текст (без повторов), а не только «пропущено: 4»",
+    not d and "пропущено: 4" in out and "«Обновите приложение», «Поддерживаются Happ и INCY», «t.me/support»" in out, out)
+
+
+def agents():
+    p = os.path.join(SUBSRV, "agents")
+    return open(p).read().splitlines() if os.path.exists(p) else []
+
+
+def sconf():
+    return dict(ln.split("=", 1) for ln in open(SUBCONF).read().splitlines() if "=" in ln) if os.path.exists(SUBCONF) else {}
+
+
+def last_conf():
+    return open(os.path.join(SUBSRV, "last.conf")).read()
+
+
+PICKY = "https://picky.example.org/sub/PICKYTOKEN"
+serve("PICKYTOKEN", b64(STUB))
+serve("PICKYTOKEN.happ", b64(STUB.replace("Поддерживаются Happ и INCY", "Включите отправку HWID")))
+serve("PICKYTOKEN.happ-hwid", b64(FIVE), H)
+open(os.path.join(SUBSRV, "agents"), "w").close()
+reset_calls()
+r = api("xray", "sub", "set", stdin=PICKY + "\n")
+sc, ag, log = sconf(), agents(), r.get("log", "")
+hw = sc.get("HWID_happ", "")
+chk("авто, провайдер отдаёт серверы только Happ с HWID: перебор v2rayN → Happ (сразу с HWID, как настоящий), серверы пришли",
+    r.get("ok") and [a.split("/")[0] for a in ag] == ["v2rayN", "Happ"]
+    and "sub_nl1_example_net_443" in tags() and sc.get("APPGOT") == "happ", [log, ag, tags()])
+chk("по ходу перебора — что ответил каждый вариант, с текстом заглушек", "v2rayN: в подписке нет серверов" in log
+    and "«Обновите приложение»" in log and "Серверы пришли: Happ iOS" in log, log)
+hdrs = base64.b64decode(sc.get("HEADERS", "")).decode()
+chk("Happ: User-Agent Happ/5.5.0/ios/метка, устройство iOS; HWID — 16 hex, сохранён, в заголовках сохранённого запроса",
+    len(hw) == 16 and all(c in "0123456789abcdef" for c in hw) and hdrs.startswith("User-Agent: Happ/5.5.0/ios/")
+    and "X-Device-OS: iOS" in hdrs and "X-HWID: " + hw in hdrs and "X-Device-Model: iPhone" in hdrs, [sc, hdrs])
+logs = "".join(open(p, errors="replace").read() for p in [os.path.join(ROOT, "awg.log")] if os.path.exists(p))
+chk("HWID и адрес — не в аргументах curl и не в журнале", hw not in calls() and hw not in logs
+    and "PICKYTOKEN" not in calls() and "PICKYTOKEN" not in logs, calls()[-300:])
+d = api("xray", "sub")["data"]
+chk("api xray sub: приложение auto, подобран Happ, подпись, HWID в заголовках и в статусе — только начало",
+    d.get("app") == "auto" and d.get("got") == "happ" and d.get("app_label") == "Авто → Happ iOS"
+    and d.get("hwid_id") == "%s…%s" % (hw[:4], hw[-2:])
+    and d.get("hwid") is True and "X-HWID: %s…" % hw[:4] in d.get("headers", []) and hw not in json.dumps(d), d)
+first = last_conf()
+open(os.path.join(SUBSRV, "agents"), "w").close()
+r = api("xray", "sub", "update")
+chk("обновление — сохранёнными заголовками, одним запросом, без перебора: тот же User-Agent и тот же HWID",
+    r.get("ok") and len(agents()) == 1 and last_conf() == first, [agents(), last_conf(), first])
+open(os.path.join(SUBSRV, "agents"), "w").close()
+r = api("xray", "sub", "app", "auto")
+chk("подобрать заново — HWID и метка те же: провайдер видит то же устройство",
+    r.get("ok") and sconf().get("HWID_happ") == hw and len(agents()) == 2 and last_conf() == first, [r.get("log"), agents()])
+rc, out, _ = sh("_api_readonly xray sub app auto || echo RW; _api_wants_stdin xray sub app custom && echo IN; "
+                "_api_wants_stdin xray sub app happ || echo NOIN")
+chk("xray sub app — запись (через очередь); stdin — только для своих заголовков", all(k in out for k in ("RW", "IN", "NOIN")), out)
+
+print("── Приложение: выбрать заранее, свои заголовки ──")
+r = api("xray", "sub", "off")
+r = api("xray", "sub", "app", "happ")
+chk("подписки нет — приложение запоминается до адреса", r.get("ok") and "когда задашь адрес" in r.get("log", "")
+    and sconf().get("APP") == "happ" and api("xray", "sub")["data"].get("app") == "happ", [r.get("log"), sconf()])
+HONLY = "https://honly.example.org/sub/HONLYTOKEN"
+serve("HONLYTOKEN", None, rc=22, err="curl: (22) The requested URL returned error: 403")
+serve("HONLYTOKEN.happ", b64(L_TROJAN), H)
+open(os.path.join(SUBSRV, "agents"), "w").close()
+r = api("xray", "sub", "set", stdin="happ://add/" + HONLY + "\n")
+d = api("xray", "sub")["data"]
+chk("ссылка happ://add/… — взят адрес; приложение Happ: v2rayN не пробуется, Happ — один запрос, с HWID",
+    r.get("ok") and sconf().get("URL") == HONLY and [a.split("/")[0] for a in agents()] == ["Happ"]
+    and d.get("got") == "happ" and d.get("hwid") is True and "X-HWID" in last_conf(), [r.get("log"), agents(), d])
+CUST = "# мой провайдер\nUser-Agent: Happ/9.9.9/custom\nX-Token: abc 123\nX-Empty:\nAccept-Encoding: gzip\n"
+r = api("xray", "sub", "app", "custom", stdin=CUST)
+lc = last_conf()
+chk("свои заголовки: User-Agent и X-Token ушли; комментарий, пустое значение и Accept-Encoding — пропущены",
+    r.get("ok") and 'user-agent = "Happ/9.9.9/custom"' in lc and 'header = "X-Token: abc 123"' in lc
+    and "X-Empty" not in lc and "Accept-Encoding" not in lc and sconf().get("APP") == "custom"
+    and api("xray", "sub")["data"].get("got") == "custom", [r.get("log"), lc])
+before = sconf()
+for bad, want in (("Host: evil.example\n", "само соединение"), ('X-A: a"b\n', "без кавычек"),
+                  ("просто строка\n", "Имя: значение"), ("X A: b\n", "латиница"), ("\n# пусто\n", "ни одного"),
+                  ("X-A: a\\nurl = file:///etc/passwd\n", "без кавычек")):
+    r = api("xray", "sub", "app", "custom", stdin=bad)
+    chk(f"свои заголовки «{bad.strip()[:24]}» — отказ, подписка как была", not r.get("ok") and want in r.get("log", "")
+        and sconf() == before, r.get("log"))
+r = api("xray", "sub", "app", "custom", stdin="User-Agent: Nobody/1.0\n")
+chk("с новыми заголовками серверы не пришли — приложение не сменилось, подписка как была",
+    not r.get("ok") and "не сменилось" in r.get("log", "") and sconf().get("APP") == "custom"
+    and base64.b64decode(sconf().get("CUSTOM", "")).decode().startswith("User-Agent: Happ/9.9.9"), [r.get("log"), sconf()])
+
+print("── Приложение: старые установки, чужой sub.conf, сеть ──")
+legacy = {k: v for k, v in sconf().items() if k not in ("APP", "APPGOT", "HEADERS", "CUSTOM", "HWID", "STAMP")}
+serve("HONLYTOKEN", b64(L_TROJAN), H)
+open(SUBCONF, "w").write("".join("%s=%s\n" % kv for kv in legacy.items()))
+open(os.path.join(SUBSRV, "agents"), "w").close()
+r = api("xray", "sub", "update")
+d = api("xray", "sub")["data"]
+chk("подписка из прошлой версии (без заголовков) — обновляется как раньше, v2rayN; в статусе — v2rayN",
+    r.get("ok") and agents() == ["v2rayN/7.0"] and d.get("got") == "v2rayn" and d.get("app_label") == "Авто → v2rayN"
+    and "APPGOT" not in sconf(), [agents(), d])
+bad = base64.b64encode(b'X-A: x"\nurl = "file:///etc/passwd').decode()
+open(SUBCONF, "a").write("HEADERS=%s\n" % bad)
+open(os.path.join(SUBSRV, "agents"), "w").close()
+r = api("xray", "sub", "update")
+chk("sub.conf из чужого бэкапа с подсунутыми заголовками — отказ до curl, в конфиг curl ничего не попало",
+    not r.get("ok") and "Заголовки запроса" in r.get("log", "") and not agents(), [r.get("log"), agents()])
+open(SUBCONF, "w").write("".join("%s=%s\n" % kv for kv in legacy.items()))
+serve("DOWNTOKEN", None, rc=6, err="curl: (6) Could not resolve host: down.example.org")
+open(os.path.join(SUBSRV, "agents"), "w").close()
+r = api("xray", "sub", "set", stdin="https://down.example.org/sub/DOWNTOKEN\n")
+chk("сайт подписки недоступен — перебор не продолжается: один запрос, причина — сеть",
+    not r.get("ok") and len(agents()) == 1 and "не найден" in r.get("log", ""), [r.get("log"), agents()])
+for link, want in (("happ://crypt3/AAAABBBB", "зашифрованная ссылка Happ"),
+                   ("happ://add/https://w.example.org/sub/T1#Имя", "U=https://w.example.org/sub/T1#Имя"),
+                   ("sub://" + base64.urlsafe_b64encode(b"https://w.example.org/sub/T2").decode().rstrip("="),
+                    "U=https://w.example.org/sub/T2"),
+                   ("clash://install-config?url=https%3A%2F%2Fw.example.org%2Fsub%2FT3", "U=https://w.example.org/sub/T3"),
+                   ("v2rayng://install-sub?nothing", "а не адрес подписки"),
+                   ("https://w.example.org/sub/happ://x", "U=https://w.example.org/sub/happ://x")):
+    rc, out, _ = sh(f'_xsub_url_norm "{link}" && echo "U=$XSUB_URL"')
+    chk(f"ссылка «{link[:34]}» → {want[:40]}", want in out, out)
+
+print("── Имена серверов: конфиг-балансировщик и свои конфиги ──")
+
+
+def vl(host, extra=None):
+    o = {"tag": "proxy", "protocol": "vless",
+         "settings": {"vnext": [{"address": host, "port": 443, "users": [{"id": UUID, "encryption": "none"}]}]},
+         "streamSettings": {"network": "tcp", "security": "reality",
+                            "realitySettings": {"serverName": "www.example.com", "publicKey": "K", "fingerprint": "chrome"}}}
+    o.update(extra or {})
+    return o
+
+
+BAL = [{"remarks": "Оптимальная локация", "outbounds": [
+        dict(vl("de.example.net"), tag="proxy"), dict(vl("fi.example.net"), tag="proxy-2"),
+        dict(vl("nl.example.net"), tag="proxy-3"), {"tag": "direct", "protocol": "freedom"}],
+        "routing": {"balancers": [{"tag": "b", "selector": ["proxy"]}]}},
+       {"remarks": "🇩🇪 Германия #1", "outbounds": [vl("de.example.net", {"mux": {"enabled": False}})]},
+       {"remarks": "🇫🇮 Финляндия #1", "outbounds": [vl("fi.example.net")]}]
+d, out = parse(json.dumps(BAL))
+chk("сервер и в балансировщике, и своим конфигом (выход чуть иной) — один, с именем своего конфига; "
+    "только в балансировщике — «remarks · адрес», а не «· proxy-3»",
+    [i["name"] for i in d.get("items", [])] == ["🇩🇪 Германия #1", "🇫🇮 Финляндия #1", "Оптимальная локация · nl.example.net"],
+    [out, [i.get("name") for i in d.get("items", [])]])
+LONG = "vless://%s@0.0.0.0:1?type=tcp#%s" % (UUID, "Включите отправку HWID в настройках вашего приложения и обновите подписку")
+d, out = parse(b64(LONG))
+chk("длинный текст заглушки — до 60 знаков по границе слова, с «…»",
+    "«Включите отправку HWID в настройках вашего приложения и…»" in out, out)
+
+print("── Название подписки ──")
+serve("PICKYTOKEN", b64(STUB))
+serve("PICKYTOKEN.happ-hwid", b64(FIVE), H)
+r = api("xray", "sub", "set", stdin=PICKY + "\n  Мой провайдер  \n")
+d = api("xray", "sub")["data"]
+chk("название — второй строкой stdin при задании; в статусе подписки и в xray status",
+    r.get("ok") and d.get("name") == "Мой провайдер" and api("xray", "status")["data"].get("sub_name") == "Мой провайдер",
+    [r.get("log"), d.get("name")])
+r = api("xray", "sub", "name", "x" * 33)
+chk("название длиннее 32 — отказ, прежнее на месте", not r.get("ok") and api("xray", "sub")["data"].get("name") == "Мой провайдер", r.get("log"))
+r = api("xray", "sub", "name", "Работа|VPN")
+chk("своё название меняется; «|» и управляющие символы — пробелом", r.get("ok") and api("xray", "sub")["data"].get("name") == "Работа VPN", r)
+r = api("xray", "sub", "name")
+chk("пустое название — как в подписке (profile-title)", r.get("ok") and api("xray", "sub")["data"].get("name") == "Мой VPN", r)
+
+print("── HWID приложений ──")
+hk = sconf().get("HWID_happ")
+r = api("xray", "sub", "off")
+chk("подписка убрана, а «устройство» осталось: HWID приложений и метка — в sub.conf, адреса нет",
+    r.get("ok") and hk and sconf().get("HWID_happ") == hk and "URL" not in sconf() and "STAMP" in sconf()
+    and api("xray", "sub")["data"]["set"] is False, sconf())
+r = api("xray", "sub", "set", stdin=PICKY + "\n")
+chk("подписка задана снова — тот же HWID и та же метка: провайдер видит то же устройство, а не новое",
+    r.get("ok") and 'header = "X-HWID: %s"' % hk in last_conf(), [r.get("log"), last_conf()])
+r = api("xray", "sub", "set", stdin=PICKY + "\n\nIGNORED-HWID\n")
+chk("лишняя (третья) строка stdin — не HWID: свой HWID задать нельзя", r.get("ok") and "IGNORED-HWID" not in open(SUBCONF).read()
+    and "IGNORED-HWID" not in last_conf(), sconf())
+import re as _re
+rc, out, _ = sh('_xsub_hdrs v2raytun; echo ---; _xsub_hdrs v2raytun-hwid')
+a, _, a2 = out.partition("---")
+vh = (_re.search(r"^X-HWID: (.*)$", a, _re.M) or [None, ""])[1]
+chk("v2RayTun Android: как его видит провайдер — v2raytun/android, Android 17, модель телефона; HWID — свой, 16 HEX "
+    "как Android ID, всегда тот же, не тот, что у Happ",
+    a.split("\n")[0] == "User-Agent: v2raytun/android" and _re.fullmatch(r"[0-9A-F]{16}", vh) and vh.lower() != hk
+    and "X-Device-OS: Android" in a and "X-Ver-OS: Android 17" in a and "X-Device-Model: " in a
+    and a2.strip() == a.strip() and sconf().get("HWID_v2raytun") == vh, out)
+rc, out, _ = sh('_xsub_hdrs incy; echo ---; _xsub_hdrs incy')
+a, _, a2 = out.partition("---")
+chk("INCY Android: как его видит провайдер — INCY/4.0.6/android Dalvik, «Android / 17»; HWID — свой UUID заглавными, "
+    "всегда тот же",
+    a.split("\n")[0] == "User-Agent: INCY/4.0.6/android Dalvik/2.1.0"
+    and _re.search(r"^X-HWID: [0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$", a, _re.M)
+    and "X-Device-OS: Android" in a and "X-Ver-OS: 17" in a and a2.strip() == a.strip(), out)
+rc, out, _ = sh('_xsub_set HWID_happ= HWOWN= "HWID=00aa11bb22cc33dd"; _xsub_hdrs happ | grep HWID; '
+                '_xsub_set HWID_happ= HWOWN=1; _xsub_hdrs happ | grep HWID')
+chk("сборки до разделения: общий HWID — у Happ (провайдер его так и знает); заданный тогда «свой» — не берётся",
+    out.split("\n")[0] == "X-HWID: 00aa11bb22cc33dd" and "00aa11bb22cc33dd" not in out.split("\n")[1], out)
+rc, out, _ = sh('_xsub_set APPGOT=happ-hwid; _xsub_got; _xsub_label happ-hwid')
+chk("подписка из тестовой сборки (вариант …-hwid) — то же приложение", out.split("\n")[:2] == ["happ", "Happ iOS"], out)
+rc, out, _ = sh("_xsub_tries auto; _xsub_tries v2raytun; _xsub_tries happ")
+chk("авто: сперва v2rayN без HWID, потом приложения с HWID; выбранное приложение — один вариант",
+    out.split("\n")[:3] == ["v2rayn happ incy v2raytun", "v2raytun", "happ"], out)
+print("── Проверка выходов ──")
+# curl для Python-помощника — файл в PATH (функция curl из EXTRA — только для оболочки):
+# порт входа → ответ; FAKE_DEAD — порты, где выход не отвечает; задержка — по номеру
+CHK = os.path.join(TMP, "chkbin")
+os.makedirs(CHK, exist_ok=True)
+with open(os.path.join(CHK, "curl"), "w") as f:
+    f.write("""#!/usr/bin/env bash
+p=""; while (( $# )); do [[ "$1" == --socks5-hostname ]] && { p="${2##*:}"; shift; }; shift; done
+echo "$p" >> "$SUBSRV/chk-calls"
+[[ " $FAKE_DEAD " == *" $p "* ]] && { printf '000 0.000'; exit 7; }
+printf '204 0.%03d' $(( 100 + (p - 45000) * 10 ))
+""")
+os.chmod(os.path.join(CHK, "curl"), 0o755)
+
+
+def capi(*a, dead=""):
+    return api(*a, env={"PATH": CHK + ":" + ENV["PATH"], "XRAY_CHECK_BASE": "45000", "FAKE_DEAD": dead})
+
+
+CHECKF = os.path.join(XDIR, "check.tsv")
+xt = tags()
+open(CHECKF, "w").write("sub_gone_example_net_443\t50\t0\t1700000000\n")
+r = capi("xray", "check", dead="45001")
+rows = [ln.split("\t") for ln in open(CHECKF).read().splitlines()] if os.path.exists(CHECKF) else []
+names = dict(ln.split("\t", 1) for ln in open(SUBLIST).read().splitlines() if "\t" in ln)
+chk("xray check: каждый выход своим входом во временном Xray, запрос через каждый; итог — отвечают, быстрее всех, "
+    "не отвечают — по именам",
+    r.get("ok") and len(rows) == len(xt) and [x[0] for x in rows] == xt and rows[1][1] == "0" and rows[0][1] == "100"
+    and ("Отвечают %d из %d" % (len(xt) - 1, len(xt))) in r.get("log", "")
+    and names.get(xt[0], xt[0]) + " (100 мс)" in r.get("log", "") and "Не отвечают: " + names.get(xt[1], xt[1]) in r.get("log", ""),
+    [r.get("log"), rows, xt])
+chk("TCP до сервера: адрес не находится — 0, проверка не падает; итога ушедшего выхода нет",
+    all(x[2] == "0" for x in rows) and not any(x[0] == "sub_gone_example_net_443" for x in rows), rows)
+outs = {o["tag"]: o for o in api("xray", "status")["data"]["outs"]}
+chk("xray status: у выходов мс, TCP и время проверки", outs[xt[0]]["ms"] == 100 and outs[xt[1]]["ms"] == 0
+    and outs[xt[0]]["at"] > 0, outs)
+log = api("xray", "status").get("log", "")
+chk("текстовый статус: «Проверка: отвечают N из M · быстрее всех …» (пустое имя у своего выхода не сбивает)",
+    ("отвечают %d из %d" % (len(xt) - 1, len(xt))) in log and "быстрее всех %s (100 мс)" % names.get(xt[0], xt[0]) in log, log)
+at0 = {x[0]: x[3] for x in rows}
+time.sleep(1.1)
+r = capi("xray", "check", xt[1])
+rows2 = {x.split("\t")[0]: x.split("\t") for x in open(CHECKF).read().splitlines()}
+chk("проверить один выход: его итог новый, остальные — как были", r.get("ok") and rows2[xt[1]][1] != "0"
+    and rows2[xt[1]][3] != at0[xt[1]] and rows2[xt[0]][3] == at0[xt[0]] and len(rows2) == len(xt), [r.get("log"), rows2])
+calls_before = open(os.path.join(SUBSRV, "chk-calls")).read().count("\n")
+r = capi("xray", "check", "auto")
+chk("check auto (таймер): проверка была меньше 50 минут назад — не повторяется", r.get("ok")
+    and open(os.path.join(SUBSRV, "chk-calls")).read().count("\n") == calls_before, r)
+os.utime(CHECKF, (time.time() - 3600,) * 2)
+r = capi("xray", "check", "auto")
+chk("check auto: час прошёл — проверяет, молча, итог — в журнал", r.get("ok")
+    and open(os.path.join(SUBSRV, "chk-calls")).read().count("\n") > calls_before and "Отвечают" not in r.get("log", ""), r)
+svc = open(os.path.join(UNITS, "awg-xray-sub.service")).read()
+chk("таймер подписки: после обновления — проверка выходов (сбой проверки не роняет службу)",
+    "ExecStartPost=-" in svc and "api xray check auto" in svc, svc)
+open(os.path.join(UNITS, "awg-xray-sub.service"), "w").write(svc.replace("ExecStartPost=-" , "#"))
+reset_calls()
+sh("xray_sub_watchdog")
+chk("служба из прежней версии (без проверки) — сторож переписывает", "api xray check auto"
+    in open(os.path.join(UNITS, "awg-xray-sub.service")).read(), calls())
+rc, out, _ = sh("_api_readonly xray check || echo RW")
+chk("xray check — через очередь (пишет итог)", "RW" in out, out)
+
+print("── Исключить серверы ──")
+tg = tags()
+open(PEERS, "w").write("10.23.45.7|sub_de1_example_net_8443\n")
+r = api("xray", "sub", "skip", stdin="trojan, нет-такого\nsub_de1_example_net_8443\n")
+d = api("xray", "sub")["data"]
+srv = {x["tag"]: x for x in d.get("servers", [])}
+chk("исключить: руками (тег) и фильтром по имени (часть имени, без регистра) — не выходы; одним запросом, сохранёнными "
+    "заголовками; клиент исключённого — на выход по умолчанию",
+    r.get("ok") and "sub_de1_example_net_8443" not in tags() and "sub_fi1_example_net_443" not in tags()
+    and "sub_nl1_example_net_443" in tags() and d.get("excluded") == 2 and d.get("filter") == "trojan, нет-такого"
+    and "исключено 2" in r.get("log", "") and open(PEERS).read() == "10.23.45.7\n", [r.get("log"), tags(), d])
+chk("список всех серверов — с пометкой, кто исключён руками, кто фильтром (выбор в боте и панели)",
+    srv.get("sub_de1_example_net_8443", {}).get("skip") is True and srv.get("sub_fi1_example_net_443", {}).get("filt") is True
+    and srv.get("sub_nl1_example_net_443", {}).get("skip") is False and srv["sub_nl1_example_net_443"]["name"] == "🇳🇱 Нидерланды",
+    d.get("servers"))
+r = api("xray", "sub", "update")
+chk("обновление — исключённые не возвращаются", r.get("ok") and "sub_de1_example_net_8443" not in tags()
+    and "sub_fi1_example_net_443" not in tags(), tags())
+before = sconf()
+all_before = open(os.path.join(XDIR, "sub.all")).read()
+r = api("xray", "sub", "skip", stdin="нидерланды, vmess, trojan, ss, hy2\n")
+chk("исключить все — отказ, исключения как были", not r.get("ok") and "все серверы подписки исключены" in r.get("log", "")
+    and sconf().get("SKIP") == before.get("SKIP") and sconf().get("FILTER") == before.get("FILTER"), r.get("log"))
+chk("исключить все — список с галочками тоже как был", open(os.path.join(XDIR, "sub.all")).read() == all_before)
+r = api("xray", "sub", "skip", stdin="\nsub_x;rm -rf /\n")
+chk("тег не сервера подписки — отказ", not r.get("ok") and "Не тег сервера" in r.get("log", ""), r.get("log"))
+r = api("xray", "sub", "skip", stdin="\n")
+chk("пусто — исключений нет, серверы вернулись", r.get("ok") and set(tg) <= set(tags()) and api("xray", "sub")["data"].get("excluded") == 0,
+    [r.get("log"), tags()])
+rc, out, _ = sh("xray_sub_skip_menu", stdin="1 9\nf\nvmess\n\n")
+d = api("xray", "sub")["data"]
+first = (open(os.path.join(XDIR, "sub.all")).read().splitlines() or [""])[0].split("\t")[0]
+chk("меню awg2: номер — снять, f — фильтр, Enter — применить (номер вне списка — пропуск)",
+    "[~] DE vmess" in out and d.get("filter") == "vmess" and first and first not in tags() and d.get("excluded") == 2, [out[-600:], d])
+api("xray", "sub", "skip", stdin="\n")
+rc, out, _ = sh("_api_wants_stdin xray sub skip && echo IN; _api_readonly xray sub skip || echo RW")
+chk("skip — stdin и запись через очередь", "IN" in out and "RW" in out, out)
+
+print("── Время обновления ──")
+r = api("xray", "sub", "every", "3")
+d = api("xray", "sub")["data"]
+chk("своё время обновления: раз в 3 ч — вместо интервала из подписки", r.get("ok") and d.get("every") == 3 and d.get("every_set") == "3", d)
+r = api("xray", "sub", "every", "0")
+rc, out, _ = sh('_xsub_set "CHECKED=1" "UPDATED=1"; _xsub_due && echo DUE || echo NODUE')
+d = api("xray", "sub")["data"]
+chk("только вручную: таймер не обновляет, срок не наступает никогда", r.get("ok") and "NODUE" in out and d.get("every") == 0
+    and d.get("next") == 0 and "только вручную" in r.get("log", ""), [r.get("log"), out, d])
+r = api("xray", "sub", "every", "25")
+chk("больше суток — отказ", not r.get("ok") and api("xray", "sub")["data"].get("every_set") == "0", r.get("log"))
+r = api("xray", "sub", "every", "auto")
+d = api("xray", "sub")["data"]
+chk("авто — снова как велит подписка", r.get("ok") and d.get("every_set") == "" and d.get("every") == 12, d)
+
+print("── Несколько подписок ──")
+L = api("xray", "sub", "list")["data"]
+chk("xray sub list: заданные подписки и номер для новой", [x["id"] for x in L.get("subs", [])] == [1] and L.get("next") == 2, L)
+TWO = "\n".join(["trojan://p@two.example.net:443?security=tls&sni=two.example.net#Two A",
+                 "trojan://p@three.example.net:443?security=tls&sni=three.example.net#Three"])
+serve("SECONDTOKEN", b64(TWO), "HTTP/1.1 200 OK\r\nprofile-title: Второй\r\n\r\n")
+t1 = [t for t in tags() if t.startswith("sub_")]
+r = api("xray", "sub", "2", "set", stdin="https://two.example.org/sub/SECONDTOKEN\nРабочая\n")
+d2 = api("xray", "sub", "2")["data"]
+chk("вторая подписка (xray sub 2 set): свои теги sub2_…, свои файлы; серверы первой не тронуты",
+    r.get("ok") and "sub2_two_example_net_443" in tags() and "sub2_three_example_net_443" in tags()
+    and [t for t in tags() if t.startswith("sub_")] == t1 and os.path.exists(os.path.join(XDIR, "sub2.conf"))
+    and d2.get("id") == 2 and d2.get("name") == "Рабочая" and d2.get("count") == 2, [r.get("log"), tags(), d2])
+st = api("xray", "status")["data"]
+outs = {o["tag"]: o for o in st.get("outs", [])}
+chk("xray status: подписки списком (номер, начало тегов, название), имена серверов — из обеих",
+    [(x["id"], x["pfx"]) for x in st.get("subs", [])] == [(1, "sub_"), (2, "sub2_")] and st["subs"][1]["name"] == "Рабочая"
+    and outs["sub2_two_example_net_443"]["name"] == "Two A" and outs[t1[0]]["name"], st.get("subs"))
+L = api("xray", "sub", "list")["data"]
+chk("list: обе, номер для новой — 3", [x["id"] for x in L.get("subs", [])] == [1, 2] and L.get("next") == 3
+    and L["subs"][1]["count"] == 2, L)
+open(os.path.join(SUBSRV, "agents"), "w").close()
+r = api("xray", "sub", "update")
+chk("обновление первой — серверы второй на месте", r.get("ok") and "sub2_two_example_net_443" in tags() and len(agents()) == 1, r.get("log"))
+r = api("xray", "sub", "2", "skip", stdin="\n" + t1[0] + "\n")
+chk("исключить у второй сервер первой — отказ", not r.get("ok") and "этой подписки" in r.get("log", ""), r.get("log"))
+sh('for id in 1 2; do _xsub_use "$id"; _xsub_set "CHECKED=$(( $(date +%s) - 4000 ))" "UPDATED=$(( $(date +%s) - 25 * 3600 ))"; done')
+open(os.path.join(SUBSRV, "agents"), "w").close()
+r = api("xray", "sub", "update", "auto")
+chk("таймер (update auto без номера) — обновляет все подписки, у которых подошёл срок", r.get("ok") and len(agents()) == 2,
+    [r.get("log"), agents()])
+rc, out, _ = sh("_api_readonly xray sub 2 && echo R1; _api_readonly xray sub 2 status && echo R2; _api_readonly xray sub list && echo R3; "
+                "_api_readonly xray sub 2 set || echo W1; _api_readonly xray sub 2 status x || echo W2; "
+                "_api_wants_stdin xray sub 2 set && echo I1; _api_wants_stdin xray sub 2 skip && echo I2; "
+                "_api_wants_stdin xray sub 2 app custom && echo I3; _api_wants_stdin xray sub 2 update || echo I4")
+chk("номер подписки: статус и список — чтение, set/skip/app custom — stdin, лишнее слово — запись",
+    all(k in out for k in ("R1", "R2", "R3", "W1", "W2", "I1", "I2", "I3", "I4")), out)
+r = api("xray", "sub", "2", "off")
+chk("убрать вторую: её серверы и файлы ушли, первая и таймер остались", r.get("ok") and not any(t.startswith("sub2_") for t in tags())
+    and [t for t in tags() if t.startswith("sub_")] == t1 and not os.path.exists(os.path.join(XDIR, "sub2.list"))
+    and os.path.exists(os.path.join(UNITS, "awg-xray-sub.timer")) and api("xray", "sub", "list")["data"]["next"] == 2,
+    [r.get("log"), tags()])
+
+rc, out, _ = sh("_api_wants_stdin xray sub hwid set || echo NOIN; _api_readonly xray sub name x || echo RW2; "
+                "type xray_sub_hwid 2>/dev/null || echo NOHW")
+chk("своего HWID нет: ни команды, ни stdin для неё; name — запись через очередь", all(k in out for k in ("NOIN", "RW2", "NOHW")), out)
+
+# ══ часть: общее
 summary()

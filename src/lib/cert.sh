@@ -154,14 +154,23 @@ cert_issue() {
   ufw_allow 80/tcp "$CERT_TAG"
   info "Let's Encrypt: сертификат на $name…"
   mkdir -p "$ACME_HOME"
-  out=$(acme --issue --server letsencrypt -d "$name" --standalone --httpport 80 --keylength ec-256 "${args[@]}" 2>&1) || rc=$?
-  # Без самого сертификата и путей к файлам acme.sh — только ход выпуска
+  # Ключ ec-384: Let's Encrypt советует его, и acme.sh с декабря 2026 года ec-256 без
+  # --force не выпускает (а при продлении сам переводит на ec-384)
+  out=$(acme --issue --server letsencrypt -d "$name" --standalone --httpport 80 --keylength ec-384 "${args[@]}" 2>&1) || rc=$?
+  # Без самого сертификата, путей к файлам и служебных Le_… (адреса заказа) — только ход выпуска
   printf '%s\n' "$out" | sed -e 's/^\[[^]]*\] //' -e '/-----BEGIN/,/-----END/d' \
-    | grep -vE '^$|^(Your cert|The intermediate|And the full-chain|ARI suggestedWindow|It is later than|[0-9]{4}-[0-9]{2}-[0-9]{2}T)' \
+    | grep -vE '^$|^(Your cert|The intermediate|And the full-chain|ARI suggestedWindow|It is later than|Le_[A-Za-z_]+=|[0-9]{4}-[0-9]{2}-[0-9]{2}T)' \
     | tail -n 8
   # 2 — сертификат уже выпущен и продлевать его рано
   if (( rc != 0 && rc != 2 )); then
-    err "Let's Encrypt не выдал сертификат — проверь, что порт 80 открыт снаружи (и в файрволе хостера)"
+    # Порт 80 — только когда не прошла сама проверка адреса; иначе причина в выводе выше
+    if grep -qiE 'rateLimited|too many (certificates|failed|new orders)' <<< "$out"; then
+      err "Let's Encrypt не выдал сертификат: лимит выдачи — попробуй позже (через час или сутки)"
+    elif grep -qiE 'verify error|invalid response|timeout|connection refused|connection reset|fetching http|unauthorized|incorrect' <<< "$out"; then
+      err "Let's Encrypt не выдал сертификат — проверь, что порт 80 открыт снаружи (и в файрволе хостера)"
+    else
+      err "Let's Encrypt не выдал сертификат — причина в ответе acme.sh выше"
+    fi
     return 1
   fi
   mkdir -p "$CERT_DIR" && chmod 700 "$CERT_DIR"

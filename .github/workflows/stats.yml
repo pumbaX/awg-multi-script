@@ -1,0 +1,67 @@
+# Счётчик установок: на каждую версию awg2 в релизе stats лежат два пустых
+# файла — stable-vX.Y.Z и beta-vX.Y.Z. Сервер раз на версию скачивает свой
+# (stats_ping в src/lib/update.sh), GitHub считает скачивания каждого файла,
+# README показывает итог бейджем. Нет файла — скачивание даёт 404 и не
+# считается, поэтому файлы заводятся тут, при выходе версии в main.
+#
+# Уже лежащие файлы не трогаются: перезапись обнулила бы их счётчик.
+# Работает только в репозитории счётчика (STATS_REPO = UPDATE_REPO_BETA в
+# src/lib/const.sh): в стабильном репозитории тот же файл ничего не делает.
+name: Счётчик установок
+
+on:
+  push:
+    branches: [main]
+    paths: [awg2.sh]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stats-assets
+  cancel-in-progress: false
+
+jobs:
+  assets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Файлы версии в релизе stats
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=$(sed -n 's/^UPDATE_REPO_BETA="\(.*\)"$/\1/p' src/lib/const.sh | head -1)
+          tag=$(sed -n 's/^STATS_TAG="\(.*\)"$/\1/p' src/lib/const.sh | head -1)
+          if [[ "$repo" != "$GITHUB_REPOSITORY" ]]; then
+            echo "Счётчик живёт в $repo — здесь ($GITHUB_REPOSITORY) делать нечего"
+            exit 0
+          fi
+          [[ -n "$tag" ]] || { echo "::error::В src/lib/const.sh нет STATS_TAG"; exit 1; }
+          ver=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' awg2.sh | head -1)
+          build=$(sed -n 's/^BUILD="\(.*\)"$/\1/p' awg2.sh | head -1)
+          [[ "$ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Версия awg2.sh не vX.Y.Z: «$ver»"; exit 1; }
+          if [[ -n "$build" ]]; then
+            echo "Тестовая сборка $ver$build — серверы её не считают"
+            exit 0
+          fi
+          if ! gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+            gh release create "$tag" --repo "$repo" --target main --prerelease --title "Счётчик установок" \
+              --notes "Служебный релиз: пустые файлы «канал-версия». Сервер с AWG Toolza раз на версию скачивает свой — так видно, сколько серверов на какой версии. Передаются только канал и версия; выключается в «Обновлении» (меню awg2, бот, Mini App, панель)."
+          fi
+          have=$(gh release view "$tag" --repo "$repo" --json assets -q '.assets[].name')
+          for ch in stable beta; do
+            name="$ch-$ver"
+            if grep -qxF "$name" <<< "$have"; then
+              echo "$name уже есть"
+              continue
+            fi
+            printf '\n' > "$RUNNER_TEMP/$name"
+            gh release upload "$tag" "$RUNNER_TEMP/$name" --repo "$repo"
+            echo "$name добавлен"
+          done

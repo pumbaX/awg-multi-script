@@ -100,6 +100,10 @@ async def _render_update(target: ui.Target, d: dict, latest: str, checked: bool 
             + (f"\n{'Бот и панель' if d.get('code') == 'bot' else 'Панель'}: <b>{esc(d.get('bot') or '?')}</b>"
                + (f" → <b>{esc(bot_new)}</b>" if bot_new else "") if d.get("code") else "")
             + f"\nКанал: {'бета — ранние сборки' if beta else 'стабильный'}")
+    stats = d.get("stats")
+    if stats is not None:
+        text += ("\nСчётчик установок: " + ("включён — раз на версию скачивает пустой файл с GitHub, "
+                                             "передаются только канал и версия" if stats else "выключен"))
     if checked and not latest and not bot_new:
         text += "\nОбновлений нет."
     text += ("\n\n<i>⬆️ Обновить — awg2, затем бот и панель, по порядку; бот перезапустится и покажет итог здесь"
@@ -110,6 +114,8 @@ async def _render_update(target: ui.Target, d: dict, latest: str, checked: bool 
         ("🔎 Проверить", upd.data("check")),
         ("♻️ Переустановить", upd.data("force")),
         ("🔀 На стабильный" if beta else "🧪 Бета-канал", upd.data("ch", "stable" if beta else "beta")),
+        (("📊 Выкл. счётчик" if stats else "📊 Вкл. счётчик"), upd.data("st", "off" if stats else "on"))
+        if stats is not None else None,
         ui.back()))
 
 
@@ -183,3 +189,14 @@ async def _channel(cb: CallbackQuery, state: FSMContext, ch: str) -> None:
         await ui.render(cb, ui.fail(r, "Канал"), ui.kb(ui.back("upd")))
         return
     await _check(cb, state, "")
+
+
+@upd("st")
+async def _stats(cb: CallbackQuery, state: FSMContext, to: str) -> None:
+    """Счётчик установок: вкл/выкл — и снова экран «Обновление»."""
+    r = await api.call("update", "stats", "off" if to == "off" else "on")
+    if not r.ok:
+        await ui.render(cb, ui.fail(r, "Счётчик установок"), ui.kb(ui.back("upd")))
+        return
+    await cb.answer("📊 Счётчик установок " + ("выключен" if to == "off" else "включён"))
+    await update_screen(cb, state)

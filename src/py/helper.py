@@ -1924,11 +1924,26 @@ def cmd_xray_tags(path):
         print(t)
 
 
-def _xray_out_rows(conf, names=""):
+def _xray_checks(path):
+    """Последняя проверка выходов (check.tsv): тег → (мс через выход, мс TCP, когда)."""
+    out = {}
+    try:
+        for line in open(path, encoding="utf-8", errors="replace"):
+            p = line.rstrip("\n").split("\t")
+            if len(p) == 4 and all(re.fullmatch(r"\d{1,12}", v) for v in p[1:]):
+                out[p[0]] = tuple(int(v) for v in p[1:])
+    except OSError:
+        pass
+    return out
+
+
+def _xray_out_rows(conf, names="", check=""):
     """Выходы для карточек панели: тег, протокол, защита, транспорт, адрес, порт,
-    имя (у выходов подписки — из неё) — строки TSV."""
+    имя (у выходов подписки — из неё), мс через выход, мс TCP, когда проверен
+    (0 — не ответил / не проверялся) — строки TSV."""
     clean = lambda v: str(v).replace("\t", " ").replace("\n", " ")  # noqa: E731
     known = _sub_names(names) if names else {}
+    checks = _xray_checks(check) if check else {}
     rows = []
     for o in conf.get("outbounds", []):
         if not o.get("tag") or o.get("protocol") in SKIP_PROTO:
@@ -1936,19 +1951,80 @@ def _xray_out_rows(conf, names=""):
         st, sets = o.get("streamSettings") or {}, o.get("settings") or {}
         srv = (sets.get("vnext") or sets.get("servers") or [sets])[0] or {}
         port = srv.get("port") or 0
+        ms, tcp, at = checks.get(o["tag"], (0, 0, 0))
         rows.append("\t".join(clean(v) for v in (o["tag"], o.get("protocol", ""), st.get("security") or "none",
                                                 st.get("network") or "tcp", srv.get("address", ""),
-                                                port if isinstance(port, int) else 0, known.get(o["tag"], ""))))
+                                                port if isinstance(port, int) else 0, known.get(o["tag"], ""),
+                                                ms, tcp, at)))
     return rows
 
 
-def cmd_xray_outs(path, names=""):
+def cmd_xray_outs(path, names="", check=""):
     """Выходы для карточек панели (TSV, см. _xray_out_rows)."""
-    for row in _xray_out_rows(jload(path), names):
+    for row in _xray_out_rows(jload(path), names, check):
         print(row)
 
 
-def cmd_xray_facts(path, names=""):
+def cmd_xray_check_conf(path, out, base, *tags):
+    """Конфиг проверки выходов: на каждый выход (все или названные) — свой вход
+    SOCKS 127.0.0.1:base+номер и правило «вход → выход»; остальные выходы — как
+    есть (на них ссылаются цепочки). Печатает «тег<TAB>порт входа<TAB>адрес
+    сервера<TAB>порт сервера»."""
+    conf = jload(path)
+    obs = [o for o in conf.get("outbounds", []) if isinstance(o, dict) and o.get("tag")]
+    proxies = proxy_tags(conf)
+    want = [t for t in (tags or proxies) if t in proxies]
+    base, ins, rules, rows = int(base), [], [], []
+    for i, t in enumerate(dict.fromkeys(want)):
+        port = base + i
+        ins.append({"listen": "127.0.0.1", "port": port, "protocol": "socks", "tag": "chk-%d" % i,
+                    "settings": {"auth": "noauth"}})
+        rules.append({"type": "field", "inboundTag": ["chk-%d" % i], "outboundTag": t})
+        srv = _sub_servers(next(o for o in obs if o["tag"] == t))
+        host, sport = srv[0] if srv else ("", 0)
+        rows.append("%s\t%d\t%s\t%s" % (t, port, str(host).replace("\t", " "), sport if isinstance(sport, int) else 0))
+    jsave(out, {"log": {"loglevel": "none"}, "inbounds": ins, "outbounds": obs,
+                "routing": {"domainStrategy": "AsIs", "rules": rules}})
+    if rows:
+        print("\n".join(rows))
+
+
+def cmd_xray_check_run(mapfile, url, timeout="8"):
+    """Проверить выходы по карте из xray-check-conf, по 8 разом: запрос к url через
+    вход SOCKS каждого (мс до ответа, 0 — не ответил) и TCP до сервера (мс, 0 —
+    не соединился). Печатает «тег<TAB>мс<TAB>мс TCP»."""
+    import concurrent.futures as cf
+    import socket
+    import subprocess
+    rows = [ln.rstrip("\n").split("\t") for ln in open(mapfile, encoding="utf-8") if ln.count("\t") == 3]
+
+    def real(r):
+        try:
+            p = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code} %{time_total}", "--max-time", timeout,
+                                "--socks5-hostname", "127.0.0.1:" + r[1], url],
+                               capture_output=True, text=True, timeout=float(timeout) + 5)
+            code, _, t = p.stdout.strip().partition(" ")
+            return max(1, int(float(t) * 1000)) if code in ("204", "200") else 0
+        except (subprocess.SubprocessError, ValueError, OSError):
+            return 0
+
+    def tcp(r):
+        if not r[2] or not r[3].isdigit() or r[3] == "0":
+            return 0
+        t = time.monotonic()
+        try:
+            socket.create_connection((r[2].strip("[]"), int(r[3])), timeout=3).close()
+            return max(1, int((time.monotonic() - t) * 1000))
+        except (OSError, ValueError):
+            return 0
+
+    with cf.ThreadPoolExecutor(8) as ex:
+        reals, tcps = list(ex.map(real, rows)), list(ex.map(tcp, rows))
+    for r, a, b in zip(rows, reals, tcps):
+        print("%s\t%d\t%d" % (r[0], a, b))
+
+
+def cmd_xray_facts(path, names="", check=""):
     """Сводка конфига Xray одним запуском — для статуса (API и меню), который
     звал на это по Python на каждый пункт: строки «ключ<TAB>значение»:
     bal — балансировщик, main — выход по умолчанию, obs — observatory (JSON),
@@ -1968,7 +2044,7 @@ def cmd_xray_facts(path, names=""):
             out.append("%s\t%s" % (key, one(fn())))
         except Exception:  # noqa: BLE001 — как упавшая отдельная команда
             pass
-    for key, fn in (("tag", lambda: proxy_tags(conf)), ("out", lambda: _xray_out_rows(conf, names))):
+    for key, fn in (("tag", lambda: proxy_tags(conf)), ("out", lambda: _xray_out_rows(conf, names, check))):
         try:
             out += ["%s\t%s" % (key, one(v)) for v in fn()]
         except Exception:  # noqa: BLE001
@@ -1996,6 +2072,15 @@ SUB_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy
 def _sub_name(text, n=64):
     """Имя из подписки: без управляющих символов и обратной косой (warn печатает через echo -e)."""
     return re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).replace("\\", "/").strip()[:n]
+
+
+def _sub_short(text, n=60):
+    """Длинный текст — до n знаков по границе слова, с «…»."""
+    t = _sub_name(text, 1000)
+    if len(t) <= n:
+        return t
+    cut = t[:n - 1]
+    return (cut.rsplit(" ", 1)[0] if " " in cut[n // 2:] else cut).rstrip(" ,.;:—-") + "…"
 
 
 def _sub_link_name(link):
@@ -2066,8 +2151,34 @@ def _sub_b64(text):
         return None
 
 
+def _sub_ident(ob):
+    """Один и тот же сервер, даже если выход записан чуть иначе (тот же сервер в
+    конфиге-балансировщике и в своём конфиге): протокол, адрес и порт, ключ
+    пользователя, транспорт и его путь, защита, SNI и ключ Reality."""
+    st = ob.get("settings") if isinstance(ob.get("settings"), dict) else {}
+    users = []
+    for srv in st.get("vnext") or st.get("servers") or [st]:
+        if not isinstance(srv, dict):
+            continue
+        for u in srv.get("users") if isinstance(srv.get("users"), list) else [srv]:
+            if isinstance(u, dict):
+                users.append(str(u.get("id") or u.get("password") or u.get("pass") or ""))
+    ss = ob.get("streamSettings") if isinstance(ob.get("streamSettings"), dict) else {}
+    net = str(ss.get("network") or "tcp")
+    sec = ss.get("realitySettings") or ss.get("tlsSettings") or {}
+    tr = ss.get(net + "Settings") or {}
+    sec = sec if isinstance(sec, dict) else {}
+    tr = tr if isinstance(tr, dict) else {}
+    return json.dumps([ob.get("protocol"), sorted(map(str, _sub_servers(ob))), sorted(users), net,
+                       ss.get("security") or "none", sec.get("serverName"), sec.get("publicKey"),
+                       tr.get("path"), tr.get("host"), tr.get("serviceName"), tr.get("mode")],
+                      sort_keys=True, default=str)
+
+
 def _sub_from_json(data):
-    """Массив конфигов Xray (или один конфиг) → [(имя, outbound)]."""
+    """Массив конфигов Xray (или один конфиг) → [(имя, outbound, слабое имя)].
+    Конфиг с несколькими серверами (балансировщик «Оптимальная локация») —
+    имена «remarks · адрес», слабые: тот же сервер своим конфигом даст своё."""
     confs = data if isinstance(data, list) else [data]
     found = []
     for i, c in enumerate(confs, 1):
@@ -2081,12 +2192,20 @@ def _sub_from_json(data):
         proxies = [o for o in outs if isinstance(o, dict) and o.get("protocol") in SUB_PROTO]
         name = _sub_name(c.get("remarks")) or "сервер %d" % i
         for j, o in enumerate(proxies):
-            found.append((name if len(proxies) == 1 else "%s · %s" % (name, _sub_name(o.get("tag"), 20) or j + 1), o))
+            if len(proxies) == 1:
+                found.append((name, o, False))
+                continue
+            srv = _sub_servers(o)
+            where = _sub_name(srv[0][0], 40) if srv and srv[0][0] else ""
+            found.append(("%s · %s" % (name, where or _sub_name(o.get("tag"), 20) or j + 1), o, True))
     return found
 
 
-def cmd_xray_sub_parse(body, out):
-    """Тело подписки → JSON {format, items: [{name, ob}], skipped, notes}."""
+def cmd_xray_sub_parse(body, out, prefix=SUB_TAG):
+    """Тело подписки → JSON {format, items: [{name, ob}], skipped, notes}. prefix —
+    начало тегов этой подписки (sub_, sub2_…)."""
+    if not re.fullmatch(r"sub[2-9]?_", prefix):
+        die("префикс тегов подписки: sub_ или sub2_…sub9_")
     import contextlib
     import io
     raw = open(body, "rb").read()
@@ -2101,7 +2220,9 @@ def cmd_xray_sub_parse(body, out):
         die("по адресу — веб-страница, а не подписка: нужен адрес подписки (ссылка «для приложения»)")
     if re.match(r"(proxies|proxy-groups|port|mixed-port)\s*:", head) or "\nproxies:" in text[:4096]:
         die("это подписка Clash — нужна подписка ссылками (v2rayN) или JSON Xray")
-    pairs, skipped, notes, fmt = [], 0, [], ""
+    # stubs — имена пропущенных записей: у провайдера, который не признал
+    # приложение, вместо серверов заглушки с текстом («Обновите приложение»)
+    pairs, skipped, notes, fmt, stubs = [], 0, [], "", []
     if head[0] in "[{":
         try:
             data = json.loads(text)
@@ -2124,6 +2245,8 @@ def cmd_xray_sub_parse(body, out):
             continue
         if not ln.startswith(SUB_SCHEMES):
             skipped += 1
+            if "://" in ln:
+                stubs.append(_sub_link_name(ln))
             if "://" in ln and len(notes) < 5:
                 notes.append("пропущено: %s://…" % _sub_name(ln.split("://", 1)[0], 16))
             continue
@@ -2133,40 +2256,55 @@ def cmd_xray_sub_parse(body, out):
                 ob = link_outbound(ln)
         except SystemExit:
             skipped += 1
+            stubs.append(_sub_link_name(ln))
             if len(notes) < 5:
                 why = (err.getvalue().strip().splitlines() or ["не разобрана"])[-1]
                 notes.append("%s: %s" % (_sub_link_name(ln) or "ссылка", _sub_name(why, 80)))
             continue
         except (ValueError, KeyError, TypeError, AttributeError, IndexError):
             skipped += 1
+            stubs.append(_sub_link_name(ln))
             continue
         if "UNSUPPORTED:" in err.getvalue():
             skipped += 1
+            stubs.append(_sub_link_name(ln))
             continue
-        pairs.append((_sub_link_name(ln), ob))
-    items, seen = [], set()
-    for name, ob in pairs:
+        pairs.append((_sub_link_name(ln), ob, False))
+    items, seen = [], {}
+    for name, ob, weak in pairs:
         ob = _sub_clean(ob)
         servers = _sub_servers(ob) if ob else []
         if not ob or not servers or not all(_sub_addr_ok(h) for h, _ in servers):
             skipped += 1
+            stubs.append(name)
             if ob and len(notes) < 5:
                 notes.append("%s: адрес сервера внутренний или пустой" % (name or "сервер"))
             continue
-        key = json.dumps(ob, sort_keys=True)
+        key = _sub_ident(ob)
         if key in seen:
+            # Тот же сервер своим конфигом после балансировщика — его имя и выход
+            if seen[key]["weak"] and not weak:
+                seen[key].update(name=name, ob=ob, weak=False)
             continue
-        seen.add(key)
         if len(items) >= SUB_MAX:
             notes.append("серверов больше %d — взяты первые %d" % (SUB_MAX, SUB_MAX))
             break
-        items.append({"name": name, "ob": ob})
+        seen[key] = {"name": name, "ob": ob, "weak": weak}
+        items.append(seen[key])
+    for it in items:
+        it.pop("weak", None)
     if not items:
-        die("в подписке нет серверов, которые понимает Xray" + (" (пропущено: %d)" % skipped if skipped else ""))
+        said = []
+        for t in stubs:
+            t = _sub_short(t, 60)
+            if t and t not in said:
+                said.append(t)
+        die("в подписке нет серверов, которые понимает Xray" + (" (пропущено: %d)" % skipped if skipped else "")
+            + (": " + ", ".join("«%s»" % t for t in said[:3]) if said else ""))
     taken = set()
     for it in items:
         host, port = _sub_servers(it["ob"])[0]
-        base = SUB_TAG + re.sub(r"[^A-Za-z0-9]", "_", host.strip("[]"))[:40] + "_" + re.sub(r"[^0-9]", "", str(port))[:5]
+        base = prefix + re.sub(r"[^A-Za-z0-9]", "_", host.strip("[]"))[:40] + "_" + re.sub(r"[^0-9]", "", str(port))[:5]
         tag, i = base, 2
         while tag in taken:
             tag, i = "%s_%d" % (base, i), i + 1
@@ -2229,17 +2367,50 @@ def cmd_xray_sub_drop(parsed, *idxs):
     jsave(parsed, data)
 
 
-def cmd_xray_sub_apply(path, parsed, names):
-    """Выходы подписки (теги sub_…) — заменить новыми; parsed «-» — убрать все.
+def _sub_filter_words(text):
+    """Фильтр по имени: слова через запятую или «|» — без регистра, частью имени."""
+    return [w.strip().lower() for w in re.split(r"[,|]", text or "") if w.strip()]
+
+
+def cmd_xray_sub_skip(parsed, allfile, skipfile, text=""):
+    """Исключить серверы подписки: теги из skipfile (по строке) и те, в имени
+    которых есть слово фильтра. В allfile — все серверы «тег<TAB>имя<TAB>исключён
+    руками<TAB>фильтром» (выбор в боте и панели). Все исключены — отказ."""
+    data = jload(parsed)
+    skip = set()
+    try:
+        skip = {ln.strip() for ln in open(skipfile, encoding="utf-8") if ln.strip()}
+    except OSError:
+        pass
+    words = _sub_filter_words(text)
+    keep, rows = [], []
+    for it in data["items"]:
+        man = it["tag"] in skip
+        flt = any(w in it["name"].lower() for w in words)
+        rows.append("%s\t%s\t%d\t%d\n" % (it["tag"], _sub_name(it["name"]).replace("\t", " "), man, flt))
+        if not (man or flt):
+            keep.append(it)
+    write_atomic(allfile, "".join(rows), 0o600)
+    if data["items"] and not keep:
+        die("все серверы подписки исключены — оставь хотя бы один")
+    data["excluded"] = len(data["items"]) - len(keep)
+    data["items"] = keep
+    jsave(parsed, data)
+
+
+def cmd_xray_sub_apply(path, parsed, names, prefix=SUB_TAG):
+    """Выходы подписки (теги prefix…: sub_, sub2_…) — заменить новыми; parsed «-» — убрать все.
     Остальные выходы не трогаются. Выход по умолчанию, ушедший из подписки, —
     первый новый; балансировщик и замеры — по всем выходам. Печатает JSON:
     changed, gone (ушедшие теги), count."""
     conf = jload(path)
     items = jload(parsed)["items"] if parsed != "-" else []
     outs = [o for o in conf.get("outbounds") or [] if isinstance(o, dict)]
-    old = [o for o in outs if str(o.get("tag") or "").startswith(SUB_TAG)]
+    if not re.fullmatch(r"sub[2-9]?_", prefix):
+        die("префикс тегов подписки: sub_ или sub2_…sub9_")
+    old = [o for o in outs if str(o.get("tag") or "").startswith(prefix)]
     new = [it["ob"] for it in items]
-    keep = [o for o in outs if not str(o.get("tag") or "").startswith(SUB_TAG)]
+    keep = [o for o in outs if not str(o.get("tag") or "").startswith(prefix)]
     at = next((i for i, o in enumerate(keep) if o.get("protocol") == "freedom"), len(keep))
     keep[at:at] = new
     conf["outbounds"] = keep
@@ -2264,15 +2435,17 @@ def cmd_xray_sub_apply(path, parsed, names):
     print(json.dumps({"changed": changed, "gone": gone, "count": len(new)}))
 
 
-def _sub_names(path):
+def _sub_names(paths):
+    """Имена серверов подписок: tag → имя; paths — файлы через «:» (несколько подписок)."""
     names = {}
-    try:
-        for line in open(path, encoding="utf-8", errors="replace"):
-            tag, sep, name = line.rstrip("\n").partition("\t")
-            if sep:
-                names[tag] = name
-    except OSError:
-        pass
+    for path in (paths or "").split(":"):
+        try:
+            for line in open(path, encoding="utf-8", errors="replace"):
+                tag, sep, name = line.rstrip("\n").partition("\t")
+                if sep:
+                    names[tag] = name
+        except OSError:
+            pass
     return names
 
 
@@ -4397,6 +4570,7 @@ COMMANDS = {
     "xray-ru": cmd_xray_ru, "xray-prepare": cmd_xray_prepare,
     "xray-sub-parse": cmd_xray_sub_parse, "xray-sub-meta": cmd_xray_sub_meta, "xray-sub-probe": cmd_xray_sub_probe,
     "xray-sub-drop": cmd_xray_sub_drop, "xray-sub-apply": cmd_xray_sub_apply,
+    "xray-check-conf": cmd_xray_check_conf, "xray-check-run": cmd_xray_check_run, "xray-sub-skip": cmd_xray_sub_skip,
     "pcap-analyze": cmd_pcap_analyze, "safe-untar": cmd_safe_untar,
     "cert-find": cmd_cert_find, "changelog-json": cmd_changelog_json,
     "entry": cmd_entry, "json-kv": cmd_json_kv, "json-rows": cmd_json_rows, "dns-check": cmd_dns_check, "json-list": cmd_json_list,

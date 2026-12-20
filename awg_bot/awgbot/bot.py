@@ -18,7 +18,7 @@ from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 from aiogram.types import BotCommand, CallbackQuery, ChatMemberUpdated, ErrorEvent, Message
 
-from . import __version__, access, admins, alerts, api, ask, icons, jobs, monitor, net, store, ui, webapp
+from . import __version__, access, admins, alerts, api, ask, icons, jobs, monitor, net, sentlog, store, ui, webapp
 from .config import load_config
 from .sections import (amnezia, antiscan, backup, botself, clients, diag, entries, main as main_menu, rublock,
                        rudirect, server, smtpblock, system, tunnels, vkblock, webpanel, wgobf, xraysub)
@@ -117,6 +117,7 @@ async def main() -> None:
         tasks.append(asyncio.create_task(monitor.loop(bot), name="monitor"))
         tasks.append(asyncio.create_task(alerts.loop(bot), name="alerts"))
         tasks.append(asyncio.create_task(alerts.newyear_loop(bot), name="newyear"))
+        tasks.append(asyncio.create_task(sentlog.loop(bot), name="sentlog"))
         try:
             await webapp.SERVER.start(bot)
         except Exception:                                   # noqa: BLE001

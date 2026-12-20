@@ -331,9 +331,11 @@ class Notifier:
             return
 
         async def go() -> None:
+            from . import sentlog
             for uid in self.owners:
                 try:
-                    await asyncio.wait_for(self.bot.send_message(uid, text), 15)
+                    msg = await asyncio.wait_for(self.bot.send_message(uid, text), 15)
+                    sentlog.note(uid, msg, "web", self.bot)
                 except Exception as e:          # noqa: BLE001 — уведомление не главное
                     log.warning("Уведомление не ушло: %s", e)
         task = asyncio.get_running_loop().create_task(go())

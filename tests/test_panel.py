@@ -7,8 +7,14 @@
 консоли, текст «null» на экранах. Нет node, Playwright или
 Chromium — тест пропускается.
 
+Профили lite и pro идут четырьмя частями по разделам сценария, без сервера —
+целиком; все части разом, у каждой свой стенд. В конце — самые долгие шаги и
+время разделов (по ним части делятся поровну).
+
 Запуск:  python3 tests/test_panel.py [путь/к/dist/awg2.sh]
-         (python с aiogram; AWG_PANEL_SHOTS=каталог — оставить скриншоты)
+         (python с aiogram; AWG_PANEL_SHOTS=каталог — оставить скриншоты;
+         AWG_PANEL_ONLY=lite или lite:b — только эти профили или части;
+         AWG_PANEL_JOBS=N — частей разом; AWG_PANEL_SLOW=N — запас коротких ожиданий)
 """
 import concurrent.futures
 import os
@@ -16,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 fails = checks = 0
@@ -55,10 +62,11 @@ env.setdefault("AWG_API_CACHE_TTL", "1")
 THEMES = {"lite": "light", "pro": "dark", "none": "light"}      # обе темы Telegram
 
 
-def run_profile(profile):
-    """Стенд и сценарий одного профиля; итог — строки для отчёта (печать — по порядку)."""
+def run_job(job):
+    """Стенд и сценарий одной части профиля; итог — строки для отчёта (печать — по порядку)."""
+    profile, part, sections = job
     rows = []
-    out = os.path.join(keep, profile) if keep else tempfile.mkdtemp(prefix="panel-shots.")
+    out = os.path.join(keep, f"{profile}-{part}") if keep else tempfile.mkdtemp(prefix="panel-shots.")
     os.makedirs(out, exist_ok=True)
     stand = subprocess.Popen([sys.executable, os.path.join(HERE, "panel_stand.py")], env=dict(env, PROFILE=profile),
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -75,7 +83,7 @@ def run_profile(profile):
         rows.append(("стенд панели поднялся", err == "-", err))
         try:
             run = subprocess.run([node, os.path.join(HERE, "panel_drive.js"), port, init, out, THEMES[profile], profile, root],
-                                 env=env, capture_output=True, text=True, timeout=900)
+                                 env=dict(env, AWG_PANEL_SECTIONS=",".join(sections)), capture_output=True, text=True, timeout=900)
             output = run.stdout + run.stderr
         except subprocess.TimeoutExpired:
             output = "сценарий не уложился в 900 с"
@@ -84,6 +92,7 @@ def run_profile(profile):
         rows.append(("сценарий браузера отработал", bool(lines), output[-800:]))
         # Итог (ERRORS) сценарий пишет последним: нет его — оборвался на полпути
         rows.append(("сценарий дошёл до конца", any(ln.startswith("ERRORS") for ln in lines), output[-800:]))
+        sec = "head"
         for line in lines:
             if line.startswith(("OK", "FAIL")):
                 status, _, rest = line.partition(" ")
@@ -92,6 +101,11 @@ def run_profile(profile):
                 rows.append(("без неожиданных окон с ошибкой", line.strip() == "ALERTS []", line[:600]))
             elif line.startswith("ERRORS"):
                 rows.append(("без ошибок в консоли страницы", line.strip() == "ERRORS []", line[:600]))
+            elif line.startswith("SECTION"):
+                sec = line.split()[1]
+            elif line.startswith("TIME"):
+                _, took, name = line.split(" ", 2)
+                times.append((float(took), profile, sec, name.strip()))
         return rows
     finally:
         stand.terminate()
@@ -100,16 +114,43 @@ def run_profile(profile):
             shutil.rmtree(out, ignore_errors=True)
 
 
-# Профили независимы (свои песочница, порт и браузер) — идут разом;
-# AWG_PANEL_JOBS=1 — по одному, как раньше
-PROFILES = ("lite", "pro", "none")
-jobs = max(1, int(os.environ.get("AWG_PANEL_JOBS") or len(PROFILES)))
-with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-    results = list(pool.map(run_profile, PROFILES))
-for profile, rows in zip(PROFILES, results):
-    print(f"Профиль сервера: {profile}, тема {THEMES[profile]}")
+# Части независимы (свои песочница, стенд, порт и браузер) — идут разом. Профиль
+# режется по разделам сценария (section в panel_drive.js): раздел идёт со
+# свежего стенда своего профиля. AWG_PANEL_JOBS=1 — по одному;
+# AWG_PANEL_ONLY=lite или lite:screens — только эти профили или части
+SECTIONS = ["head", "server", "ru", "tunnels", "diag", "backup", "update", "wgobf", "bot", "cards", "screens", "newyear"]
+# Части — примерно поровну по времени (строка «Разделы» в конце отчёта)
+PARTS = {
+    "lite": {"a": ["head", "ru", "bot", "cards", "newyear"], "b": ["server", "diag", "update"],
+             "c": ["tunnels", "backup"], "d": ["wgobf", "screens"]},
+    "pro": {"a": ["head", "ru", "bot", "cards", "newyear"], "b": ["server", "diag", "update"],
+            "c": ["tunnels", "backup"], "d": ["wgobf"]},
+    "none": {"all": SECTIONS},
+}
+JOBS = [(profile, part, secs) for profile, parts in PARTS.items() for part, secs in parts.items()]
+only = [x for x in os.environ.get("AWG_PANEL_ONLY", "").split(",") if x]
+if only:
+    JOBS = [j for j in JOBS if j[0] in only or f"{j[0]}:{j[1]}" in only]
+times = []          # (секунды, профиль, раздел, шаг) — из строк TIME сценария
+workers = max(1, int(os.environ.get("AWG_PANEL_JOBS") or len(JOBS)))
+t0 = time.time()
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+    results = list(pool.map(run_job, JOBS))
+for (profile, part, _), rows in zip(JOBS, results):
+    print(f"Профиль сервера: {profile}, тема {THEMES[profile]}, часть {part}")
     for label, ok, detail in rows:
         chk(label, ok, detail)
 
+if times:
+    print("\nСамые долгие шаги:")
+    for took, profile, sec, name in sorted(times, reverse=True)[:12]:
+        print(f"  {took:6.1f} с  {profile:<5} {sec:<8} {name[:80]}")
+    by = {}
+    for took, profile, sec, _ in times:
+        by[(profile, sec)] = by.get((profile, sec), 0) + took
+    print("Разделы, с:")
+    for profile in PARTS:
+        print(f"  {profile:<5} " + " ".join(f"{sec}={by[(profile, sec)]:.0f}" for sec in SECTIONS if (profile, sec) in by))
+    print(f"Всего {time.time() - t0:.0f} с, частей: {len(JOBS)}")
 print(f"\nпроверок: {checks}, провалов: {fails}")
 sys.exit(1 if fails else 0)

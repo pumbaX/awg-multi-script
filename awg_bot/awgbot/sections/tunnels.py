@@ -358,6 +358,7 @@ async def xray_screen(cb: CallbackQuery, state: FSMContext, arg: str = "") -> No
         ("➕ Добавить выход", xr.data("add")) if inst else None,
         (f"📡 Подписка{' ✅' if d.get('sub') else ''}", "xs") if inst else None,
         ("➖ Удалить выход", xr.data("del")) if tags else None,
+        ("🩺 Пинг выходов", xr.data("chk")) if tags else None,
         ("⚖️ Балансировщик", xr.data("bal")) if len(tags) > 1 else None,
         ("🔭 Проверка выходов", xr.data("obs")) if (d.get("balancer") or "") in ("leastPing", "leastLoad") else None,
         ("▶️ Включить", xr.data("up")) if inst and tags and not up else None,
@@ -369,6 +370,11 @@ async def xray_screen(cb: CallbackQuery, state: FSMContext, arg: str = "") -> No
         ("🛠 Починить", xr.data("fix")) if inst else None,
         ("🗑 Удалить", xr.data("rm")) if inst else None,
         ui.back("tun")))
+
+
+@xr("chk")
+async def _xr_check(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    await jobs.start(cb, "Проверка выходов Xray", "xray", "check", back_to="xr")
 
 
 @xr("install")

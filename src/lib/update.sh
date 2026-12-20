@@ -33,8 +33,49 @@ update_check_async() {
   ts=$(awk '{print $2 + 0; exit}' "$UPDATE_CACHE" 2>/dev/null || echo 0)
   (( now - ${ts:-0} < ttl )) && return 0
   mkdir -p "$STATE_DIR"
-  update_peek </dev/null &>/dev/null 3>&- 4>&- 8>&- &
+  _update_check_bg </dev/null &>/dev/null 3>&- 4>&- 8>&- &
   disown 2>/dev/null || true
+}
+
+# Проверка версии, а GitHub ответил — и счётчик установок той же поездкой
+_update_check_bg() { update_peek >/dev/null && stats_ping; }
+
+# ── Счётчик установок ──
+# Раз на версию сервер скачивает пустой файл «канал-версия» (stable-v1.3.0) из
+# релиза stats беты: GitHub считает скачивания каждого файла, в README видно,
+# сколько серверов на какой версии. Передаются только канал и версия — в имени
+# файла; GitHub при этом видит адрес сервера, как и при каждой проверке
+# обновлений. Идёт фоном вместе с проверкой обновлений, сети нет — в следующий
+# раз. Тестовые сборки (с буквой) не считаются. Выключается в «Обновлении»
+# (меню awg2, бот, Mini App, панель) или `awg2 api update stats off`.
+stats_on() { [[ ! -e "$STATS_OFF_FILE" ]]; }
+
+stats_name() { echo "$UPDATE_CHANNEL-$VERSION"; }
+
+stats_ping() {
+  local name mp
+  stats_on && [[ -z "$BUILD" && "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
+  name=$(stats_name)
+  [[ "$(cat "$STATS_MARK" 2>/dev/null)" == "$name" ]] && return 0
+  for mp in "${GH_MIRRORS[@]}"; do
+    if curl -fsL --connect-timeout 5 --max-time 15 --max-filesize 4096 -o /dev/null \
+         "${mp}https://github.com/$STATS_REPO/releases/download/$STATS_TAG/$name" 2>/dev/null; then
+      mkdir -p "$STATE_DIR" 2>/dev/null && echo "$name" > "$STATS_MARK" 2>/dev/null || true
+      return 0
+    fi
+  done
+  return 1
+}
+
+stats_set() {  # on|off
+  mkdir -p "$STATE_DIR" || return 1
+  case "${1:-}" in
+    on) rm -f "$STATS_OFF_FILE" || return 1
+        ok "Счётчик установок включён: раз на версию — только канал и версия" ;;
+    off) echo off | write_file "$STATS_OFF_FILE" 644 || return 1
+         ok "Счётчик установок выключен" ;;
+    *) err "Счётчик установок: on | off"; return 1 ;;
+  esac
 }
 
 # Версия в канале по первым 4 КБ файла (напрямую и через зеркала) → в кэш.
@@ -443,11 +484,14 @@ do_update_menu() {
     echo -e "  ${C}1)${N} Обновить ${D}— awg2, затем бот и панель${N}"
     if [[ "$UPDATE_CHANNEL" == beta ]]; then echo -e "  ${C}2)${N} Вернуться на стабильный канал"
     else echo -e "  ${C}2)${N} Бета-канал ${D}(ранние сборки)${N}"; fi
+    if stats_on; then echo -e "  ${C}3)${N} Счётчик установок ${D}— ${G}включён${D}: раз на версию качает пустой файл с GitHub, передаются только канал и версия${N}"
+    else echo -e "  ${C}3)${N} Счётчик установок ${D}— выключен${N}"; fi
     echo -e "  ${W}0)${N} ← Назад"
-    read_choice c "${C}  Выбор [0-2]: ${N}" 0 2 0
+    read_choice c "${C}  Выбор [0-3]: ${N}" 0 3 0
     case "$c" in
       1) do_self_update || true ;;
       2) do_switch_channel || true ;;
+      3) if stats_on; then stats_set off; else stats_set on; fi ;;
       0) return 0 ;;
     esac
     pause

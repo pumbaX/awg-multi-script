@@ -154,9 +154,10 @@ CERT_DIR="{ROOT}/etc/awg2/cert"; CERT_FULL="$CERT_DIR/fullchain.pem"; CERT_KEY="
 CERT_STATE="{ROOT}/var/lib/awg2/cert"; ACME_DIR="{ROOT}/acme.sh"; ACME_HOME="{ROOT}/var/lib/awg2/acme"
 CERT_FIND_ROOT="{ROOT}"
 EXPIRE_STATE_DIR="{ROOT}/var/lib/awg2-expire"; EXPIRE_LOG="{ROOT}/expire.log"; BOT_CONF="{ROOT}/bot.conf"
-BOT_ADMINS="{ROOT}/admins.json"; TRAFFIC_DB="$STATE_DIR/traffic.json"
+BOT_ADMINS="{ROOT}/admins.json"; BOT_SENT_LOG="{ROOT}/notify_sent.tsv"; TRAFFIC_DB="$STATE_DIR/traffic.json"
 EXPIRE_STALE=999999999      # сторож таймера в песочнице молчит; его проверка — отдельно
 BACKUP_DIR="{ROOT}/awg_backup"; MOD_BACKUP_DIR="{ROOT}/mod-backups"; UPDATE_CHANNEL_FILE="$STATE_DIR/channel"
+STATS_MARK="$STATE_DIR/stats_sent"; STATS_OFF_FILE="$STATE_DIR/stats_off"
 BACKUP_KEY="$STATE_DIR/backup.key"; BACKUP_OUT="$STATE_DIR/backup-out"
 MOD_LOG="{ROOT}/mod-update.log"; KMODS_DIR="{ROOT}/lib/modules"; DKMS_DIR="{ROOT}/var/lib/dkms"
 KFIX_STATE="$STATE_DIR/kernel-fix"; KFIX_ON="$STATE_DIR/kernel-fix.on"; KFIX_HEAL="$STATE_DIR/kernel-fix.heal"
@@ -190,6 +191,7 @@ WEB_CONF="${{AWG_WEB_CONF:-{ROOT}/etc/awg-web.conf}}"; WEB_DIR="{ROOT}/etc/awg-w
 WEB_NETS_FILE="${{AWG_WEB_NETS:-$WEB_DIR/access.nets}}"
 write_unit() {{ mkdir -p "{ROOT}/units"; cat > "{ROOT}/units/$1"; }}
 unit_file_exists() {{ [[ -f "{ROOT}/units/$1" ]]; }}
+unit_file_has() {{ grep -qF -- "$2" "{ROOT}/units/$1" 2>/dev/null; }}
 remove_unit() {{ :; }}
 mkdir -p "$AWG_DIR" "$CLIENT_DIR" "$STATE_DIR" "{ROOT}/scripts"
 '''
@@ -298,13 +300,21 @@ def fake_xray(tun=True):
 
 def fake_acme():
     """acme.sh-заглушка: пишет вызовы в журнал, на --issue выпускает
-    самоподписанный сертификат (openssl) на -d, на --install-cert копирует его."""
+    самоподписанный сертификат (openssl) на -d, на --install-cert копирует его.
+    Как acme.sh с декабря 2026 года: ec-256 без --force — отказ. ACME_FAIL_MSG —
+    выпуск не удался с этим ответом."""
     d = os.path.join(ROOT, "acme.sh")
     os.makedirs(d, exist_ok=True)
     path = os.path.join(d, "acme.sh")
     with open(path, "w") as f:
         f.write(r'''#!/usr/bin/env bash
 echo "acme.sh $*" >> "$CALLS"
+if [[ " $* " == *" --keylength ec-256 "* && " $* " != *" --force "* ]]; then
+  echo "--keylength ec-256 is no longer recommended, please use ec-384 instead."
+  echo "Add '--force' if you really want to use ec-256."
+  exit 1
+fi
+[[ -n "${ACME_FAIL_MSG:-}" && " $* " == *" --issue "* ]] && { printf '%s\n' "$ACME_FAIL_MSG"; exit 1; }
 home="" name="" key="" full="" cmd=""
 while (( $# )); do
   case "$1" in
@@ -321,9 +331,11 @@ case "$cmd" in
   --issue)
     [[ -f "$dir/fullchain.cer" ]] && { echo "Skip, Next renewal time is: soon"; exit 2; }
     mkdir -p "$dir"
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 6 -subj "/CN=$name" \
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes -days 6 -subj "/CN=$name" \
       -keyout "$dir/$name.key" -out "$dir/fullchain.cer" 2>/dev/null || exit 1
-    echo "Cert success." ;;
+    echo "[Thu Dec 17 12:00:00 UTC 2026] Le_OrderFinalize='https://acme.example/finalize/1/2'"
+    echo "[Thu Dec 17 12:00:00 UTC 2026] Le_LinkCert='https://acme.example/cert/3'"
+    echo "[Thu Dec 17 12:00:00 UTC 2026] Cert success." ;;
   --install-cert) cp "$dir/$name.key" "$key" && cp "$dir/fullchain.cer" "$full" ;;
   --remove) rm -rf "$dir" ;;
 esac

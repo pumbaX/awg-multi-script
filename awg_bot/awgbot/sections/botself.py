@@ -17,7 +17,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
-from .. import __version__, access, admins, alerts, api, ask, icons, jobs, store, ui, webapp
+from .. import __version__, access, admins, alerts, api, ask, icons, jobs, sentlog, store, ui, webapp
 from ..ui import esc
 
 router = Router()
@@ -60,15 +60,28 @@ async def _ntf(cb: CallbackQuery, state: FSMContext, arg: str = "") -> None:
                         "Поздравление с Новым годом — 1 января в 00:01 по часовому поясу из Mini App "
                         "или веб-панели (не открывал — по Москве).\n"
                         "Сроки и лимиты трафика клиентов сообщает таймер awg2 — они приходят всегда, "
-                        "даже когда бот остановлен.",
+                        "даже когда бот остановлен.\n\n"
+                        f"{'✅' if o['clean'] else '⬜️'} <b>Чистка чата</b>: {CLEAN_TEXT}",
                     ui.kb([(f"{'✅' if k['on'] else '⬜️'} {k['short']}", ntf.data("t", k["id"])) for k in o["kinds"]],
+                          (f"{'✅' if o['clean'] else '⬜️'} 🧹 Чистка чата", ntf.data("cl")),
                           ui.back("botm")))
+
+
+CLEAN_TEXT = ("уведомления старше 25 часов (онлайн и офлайн клиентов, входы в веб-панель, события "
+              "сервера, сроки клиентов) бот удаляет, три последних из них оставляет. Экраны бота, "
+              "автобэкапы и поздравления не трогает.")
 
 
 @ntf("t")
 async def _ntf_toggle(cb: CallbackQuery, state: FSMContext, kind: str) -> None:
     if kind in alerts.KIND_IDS:
         alerts.set_enabled(kind, not alerts.enabled(kind))
+    await _ntf(cb, state)
+
+
+@ntf("cl")
+async def _ntf_clean(cb: CallbackQuery, state: FSMContext, arg: str = "") -> None:
+    sentlog.set_enabled(not sentlog.enabled())
     await _ntf(cb, state)
 
 

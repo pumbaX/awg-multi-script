@@ -16,7 +16,7 @@ expire_log_archive() {
 # Уведомление владельцам и админам бота — напрямую в Telegram, через прокси
 # бота: таймер работает и тогда, когда сам бот остановлен.
 _expire_notify() {
-  local token="" proxy="" id ids=() via=()
+  local token="" proxy="" id out ids=() via=() re='"message_id":([0-9]+)'
   # Проход таймера под замком API: сообщения — после замка (curl до 8 с на
   # каждого админа держал бы замок, и правки из бота и панели получали отказ)
   if [[ -n "${EXPIRE_DEFER:-}" ]]; then EXPIRE_QUEUE+=("$1"); return 0; fi
@@ -29,13 +29,24 @@ _expire_notify() {
   esac
   for id in "${ids[@]}"; do
     # Токен не попадает в argv (его видно в списке процессов) — curl читает конфиг со stdin
-    curl -sf --max-time 8 ${via[@]+"${via[@]}"} --config - >/dev/null 2>&1 <<EOF || true
+    out=$(curl -sf --max-time 8 ${via[@]+"${via[@]}"} --config - 2>/dev/null <<EOF
 url = "https://api.telegram.org/bot${token}/sendMessage"
 data = "chat_id=${id}"
 data = "parse_mode=HTML"
 data-urlencode = "text=$1"
 EOF
+) || out=""
+    [[ "$out" =~ $re ]] && _expire_sent "$id" "${BASH_REMATCH[1]}" "${token%%:*}"
   done
+  return 0
+}
+
+# Уведомление ушло — в журнал бота: старые он удаляет из чата сам. Бот — id
+# из начала токена: номера сообщений у каждого бота свои
+_expire_sent() {  # chat msg bot
+  [[ -d "${BOT_SENT_LOG%/*}" && "$3" =~ ^[0-9]+$ ]] || return 0
+  ( umask 077; exec 9>>"$BOT_SENT_LOG" && flock -w 5 9
+    printf '%s\t%s\t%s\texpire\t%s\n' "$(date +%s)" "$1" "$2" "$3" >&9 ) 2>/dev/null || true
 }
 
 # Имя клиента в HTML-сообщении Telegram: конфиг, правленный руками, может

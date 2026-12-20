@@ -45,6 +45,12 @@ UPDATE_CHANNEL_FILE="$STATE_DIR/channel"
 # Проверка версии в канале (4 КБ файла): бета выходит по нескольку раз в день —
 # раз в 6 часов уведомление бота о новой версии запаздывало на полдня
 UPDATE_CHECK_TTL=3600 UPDATE_CHECK_TTL_BETA=1200
+# Счётчик установок (stats_ping): пустые файлы «канал-версия» в релизе stats
+# беты — их кладёт CI (.github/workflows/stats.yml), GitHub считает скачивания
+STATS_REPO="$UPDATE_REPO_BETA"
+STATS_TAG="stats"
+STATS_MARK="$STATE_DIR/stats_sent"     # какая «канал-версия» уже посчитана
+STATS_OFF_FILE="$STATE_DIR/stats_off"  # есть — счётчик выключен
 # Подпись сборок: awg2.sh.sig рядом с awg2.sh (ssh-keygen -Y sign, ставит
 # GitHub Actions). Ключ релизов вшит сюда — подменить сборку на зеркале
 # или по пути без закрытого ключа нельзя. Сборки старше UPDATE_SIG_SINCE
@@ -157,6 +163,11 @@ XRAY_SUB_CONF="$XRAY_DIR/sub.conf"; XRAY_SUB_LIST="$XRAY_DIR/sub.list"; XRAY_SUB
 # отдают список ссылками; ответ больше 2 МБ — не подписка; без заголовка
 # profile-update-interval — раз в 6 часов
 XRAY_SUB_UA="v2rayN/7.0" XRAY_SUB_MAX=2097152 XRAY_SUB_EVERY=6
+# Версии приложений, которыми подписка может представиться (провайдер узнаёт
+# Happ и INCY по User-Agent)
+XRAY_SUB_HAPP="5.5.0" XRAY_SUB_INCY="4.0.6" XRAY_SUB_ANDROID="17"
+# Проверка выходов: запрос через каждый к этому адресу (ответ 204)
+XRAY_CHECK_URL="https://www.gstatic.com/generate_204"
 
 T2S_BIN="/usr/local/bin/tun2socks"
 T2S_DIR="/etc/tun2socks"
@@ -230,6 +241,7 @@ WGOBF_BUNDLE_V=3               # формат комплекта клиента:
 # ── Telegram-бот ──────────────────────────────────────────
 BOT_CONF="/etc/awg-bot.conf"
 BOT_ADMINS="/var/lib/awg-bot/admins.json"   # приглашённые админы (ведёт бот)
+BOT_SENT_LOG="/var/lib/awg-bot/notify_sent.tsv"  # отправленные уведомления: их чистит бот
 BOT_DIR="/opt/awg-bot"
 BOT_UNIT="awg-bot.service"
 # Веб-панель (awgbot.web): конфиг с хешем пароля, журнал входов, самоподписанный сертификат

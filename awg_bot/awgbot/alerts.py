@@ -52,7 +52,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import BufferedInputFile, InlineKeyboardMarkup
 
-from . import access, api, store, ui
+from . import access, api, sentlog, store, ui
 from .ui import esc
 
 log = logging.getLogger("awgbot.alerts")
@@ -172,14 +172,17 @@ def overview() -> dict[str, Any]:
     """Для экранов бота и панели."""
     off = config()["off"]
     return {"kinds": [{"id": k, "short": short, "label": label, "on": k not in off} for k, short, label in KINDS],
-            "backup": backup_info(), "interval": CHECK_INTERVAL}
+            "backup": backup_info(), "interval": CHECK_INTERVAL, "clean": sentlog.enabled()}
 
 
 # ── Отправка ──────────────────────────────────────────────
-async def _deliver(fn, uid: int) -> bool:                     # type: ignore[no-untyped-def]
+async def _deliver(fn, uid: int, kind: str = "") -> bool:    # type: ignore[no-untyped-def]
+    """kind — уведомление: оно попадёт в журнал, и старое бот уберёт из чата."""
     for attempt in (1, 2):
         try:
-            await fn(uid)
+            msg = await fn(uid)
+            if kind:
+                sentlog.note(uid, msg, kind)
             return True
         except TelegramRetryAfter as e:
             if attempt == 2:
@@ -201,7 +204,7 @@ async def notify(bot: Bot, text: str, markup: InlineKeyboardMarkup | None = None
     owners = access.owners()
     for uid in sorted(access.all_ids()):
         kb = markup if not owner_markup or uid in owners else None
-        await _deliver(lambda u, kb=kb: bot.send_message(u, text, reply_markup=kb), uid)
+        await _deliver(lambda u, kb=kb: bot.send_message(u, text, reply_markup=kb), uid, "alert")
 
 
 # ── Проверки ──────────────────────────────────────────────
@@ -337,7 +340,7 @@ async def support_tick(bot: Bot, st: dict[str, Any], now: int) -> None:
     st["support"] = week
     markup = ui.kb(ui.Row(SUPPORT_BUTTON))
     for uid in sorted(access.owners()):
-        await _deliver(lambda u: bot.send_message(u, SUPPORT_TEXT, reply_markup=markup), uid)
+        await _deliver(lambda u: bot.send_message(u, SUPPORT_TEXT, reply_markup=markup), uid, "support")
 
 
 async def tick(bot: Bot, st: dict[str, Any]) -> bool:

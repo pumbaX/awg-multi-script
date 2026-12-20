@@ -1888,13 +1888,29 @@ function menuItem(label, sub, onclick) {
 // Выходы трафика и путь каждого клиента: напрямую, WARP, Xray (свой выход у
 // клиента), tun2socks, exit-ноды. Цвет выхода — один на схеме, в таблице и списках.
 const OUT_COLORS = ["var(--violet)", "var(--amber)", "var(--blue)", "var(--cyan)", "var(--red)", "var(--ok)"];
-function exitsModel(rows, r) {
+// Серверы подписки Xray — теги sub_…; имена выходов — из подписки (r.names)
+const isSubTag = (t) => /^sub[2-9]?_/.test(t || "");
+// Подписки из маршрута: номер, начало тегов, название (старый ответ без subs — одна, №1)
+const routeSubs = (r) => (r && r.subs && r.subs.length ? r.subs
+  : (r && (r.tags || []).some((t) => /^sub_/.test(t)) ? [{ id: 1, pfx: "sub_", name: r.sub_name || "" }] : []));
+const subOf = (r, t) => routeSubs(r).find((x) => (t || "").startsWith(x.pfx));
+// Имя выхода Xray там, где маршрута под рукой нет (карточки, Phobos) — из последнего списка клиентов
+const xrayOutName = (t) => xrayNameMs((S.clients && S.clients.route) || {}, t);
+const xrayName = (r, t) => ((r && r.names) || {})[t] || t;
+// Итог последней проверки выхода: « · 120 мс», « · ✕» (не ответил) или ничего (не проверялся)
+const xrayMs = (r, t) => { const m = ((r && r.ms) || {})[t]; return m == null ? "" : m > 0 ? ` · ${m} мс` : " · ✕"; };
+const xrayNameMs = (r, t) => xrayName(r, t) + xrayMs(r, t);
+const cutName = (t, n) => (t.length > n ? t.slice(0, n - 1) + "…" : t);
+// subOpen — серверы подписки каждый своим выходом (только те, куда кто-то идёт);
+// иначе — одним выходом «📡 название подписки», сервер клиента — в подсказке (det)
+function exitsModel(rows, r, subOpen) {
   r = r || {};
-  const ex = [{ id: "direct", name: "Напрямую", short: "Direct", c: "var(--muted)" }];
-  const add = (id, name, short, c, grp) => {
-    if (!ex.some((e) => e.id === id)) ex.push({ id, name, short, grp: grp || short, c: c || OUT_COLORS[(ex.length - 1) % OUT_COLORS.length] });
+  const ex = [{ id: "direct", name: "Напрямую", short: "Direct", c: "var(--muted)" }], det = {};
+  const add = (id, name, short, c, grp, fixed) => {
+    if (!ex.some((e) => e.id === id)) ex.push({ id, name, short, fixed, grp: grp || short, c: c || OUT_COLORS[(ex.length - 1) % OUT_COLORS.length] });
     return id;
   };
+  const subExit = (sb) => add("x:sub" + sb.id, "📡 " + (sb.name || "Подписка"), cutName(sb.name || "Подписка", 14), null, "Xray", true);
   const kind = r.kind || "";
   const pick = (c) => {
     if (kind === "warp") return c.warp !== false ? add("warp", "WARP", "WARP", "var(--cyan)") : "direct";
@@ -1902,7 +1918,9 @@ function exitsModel(rows, r) {
     if (kind === "xray") {
       if (c.xray === false) return "direct";
       const out = c.xray_out || (r.main && r.main !== "balancer" ? r.main : "");
-      return add("x:" + (out || "main"), out ? "Xray · " + out : r.main === "balancer" ? "Xray · балансировщик" : "Xray", out || "Xray", null, "Xray");
+      if (isSubTag(out) && !subOpen && subOf(r, out)) { det[c.name] = xrayName(r, out); return subExit(subOf(r, out)); }
+      if (isSubTag(out)) return add("x:" + out, "📡 " + xrayName(r, out), cutName(xrayName(r, out), 14), null, "Xray", true);
+      return add("x:" + (out || "main"), out ? "Xray · " + xrayName(r, out) : r.main === "balancer" ? "Xray · балансировщик" : "Xray", out || "Xray", null, "Xray");
     }
     if (kind === "exits") {
       const v = c.exit_choice || "shared";
@@ -1914,12 +1932,19 @@ function exitsModel(rows, r) {
   const of = {};
   for (const c of rows) of[c.name] = pick(c);
   // Выходы, на которые сейчас никто не идёт, — тоже на схеме
-  if (kind === "xray" && r.per_client) (r.tags || []).forEach((t) => add("x:" + t, "Xray · " + t, t, null, "Xray"));
+  // Серверы подписки, куда никто не идёт, — не по одному: одним выходом подписки (или никак, если развёрнуто)
+  if (kind === "xray" && r.per_client) (r.tags || []).forEach((t) => (isSubTag(t) ? (subOpen || !subOf(r, t) ? null : subExit(subOf(r, t)))
+    : add("x:" + t, "Xray · " + xrayName(r, t), t, null, "Xray")));
   if (kind === "exits" && r.mode === "peers") (r.nodes || []).forEach((n) => add("n:" + n, "Exit WG · " + n, n, null, "Exit WG"));
   // Теги выходов Xray бывают длинными (proxy_страна_сервер_…) — коротко, 5 символов
-  const xs = ex.filter((e) => e.id.startsWith("x:") && e.id !== "x:main"), sh = xrayShort(xs.map((e) => e.short));
+  const xs = ex.filter((e) => e.id.startsWith("x:") && e.id !== "x:main" && !e.fixed), sh = xrayShort(xs.map((e) => e.short));
   xs.forEach((e) => { e.short = sh[e.short]; });
-  return { ex, of, get: (id) => ex.find((e) => e.id === id) || ex[0] };
+  // Подсказка выхода подписки: кто через какой её сервер
+  ex.filter((e) => /^x:sub\d$/.test(e.id)).forEach((se) => {
+    const dl = Object.keys(det).filter((n) => of[n] === se.id);
+    se.tip = se.name + (dl.length ? "\n" + dl.map((n) => `${n} → ${det[n]}`).join("\n") : "");
+  });
+  return { ex, of, det, get: (id) => ex.find((e) => e.id === id) || ex[0] };
 }
 // Короткие имена выходов Xray: без общего начала всех тегов и слова proxy/out —
 // первые 5 символов; совпали у двух выходов — по символу больше, пока не различатся
@@ -1985,7 +2010,8 @@ function routesView(rows, mdl) {
       const all = !!open[id], n = clients.length;
       rc.classList.toggle("open", all);
       rc.replaceChildren(...(all ? clients : clients.slice(0, MAXCHIPS)).map((c) => h("a", {
-        class: "cchip" + (c.blocked ? " bad" : c.online ? " on" : ""), title: c.blocked ? blockedWord(c) : seen(c),
+        class: "cchip" + (c.blocked ? " bad" : c.online ? " on" : ""),
+        title: ((mdl.det || {})[c.name] ? mdl.det[c.name] + " · " : "") + (c.blocked ? blockedWord(c) : seen(c)),
         onclick: (ev) => { ev.stopPropagation(); go("/client/" + encodeURIComponent(c.name)); } }, c.name)),
       n > MAXCHIPS ? h("a", { class: "xmore", role: "button",
         onclick: (ev) => { ev.stopPropagation(); open[id] = !all; fill(); } }, all ? "свернуть" : `ещё ${n - MAXCHIPS}`) : null);
@@ -1999,10 +2025,13 @@ function routesView(rows, mdl) {
     h("div", { class: "rlist" }, list.map((x) => {
       const on = x.clients.filter((c) => c.online).length, n = x.clients.length;
       const clients = sortRows(x.clients, "activity");
+      // Выход подписки — какие её серверы заняты
+      const srv = /^x:sub\d$/.test(x.e.id) ? x.clients.map((c) => (mdl.det || {})[c.name]).filter((v, i, a) => v && a.indexOf(v) === i) : [];
       return h("div", { class: "rx", onclick: () => go("/tunnels") },
         h("i", { class: "sw", style: `background:${x.e.c}` }),
-        h("div", { class: "rm" }, h("b", { title: x.e.name }, exitLabel(x.e)),
+        h("div", { class: "rm" }, h("b", { title: x.e.tip || x.e.name }, exitLabel(x.e)),
           h("span", {}, n ? `${n} ${plural(n, "клиент", "клиента", "клиентов")}` + (on ? ` · ${on} в сети` : " · никого в сети") : "никто не идёт"),
+          srv.length ? h("span", { class: "small muted" }, "серверы: " + srv.join(", ")) : null,
           n ? chips(x.e.id, clients) : null),
         h("div", { class: "rv" }, fmtBytes(x.today), h("small", {}, share(x) ? pct(x) + "%" : "—")));
     })),
@@ -2032,7 +2061,7 @@ const WG_TUN = { warp: "WARP", xray: "Xray", exits: "exit-ноды" };
 const wgobfSplit = (route) => { const p = (route || "direct").split(":"); return [p[0], p.slice(1).join(":")]; };
 const wgobfRouteLabel = (route) => {
   const [k, sub] = wgobfSplit(route);
-  return k === "warp" ? "через WARP" : k === "xray" ? (sub ? "через Xray: " + sub : "через Xray")
+  return k === "warp" ? "через WARP" : k === "xray" ? (sub ? "через Xray: " + xrayOutName(sub) : "через Xray")
     : k === "exits" ? (sub ? "через exit-ноду " + sub : "через exit-ноды") : "напрямую";
 };
 const wgobfIdle = (route, d) => {
@@ -2045,11 +2074,26 @@ const wgobfRouteText = (route, d) => { const idle = wgobfIdle(route, d); return 
 const wgobfRouteOpts = (d) => {
   const on = (k) => d[k] && d[k] !== "none", nodes = d.exit_nodes || [];
   return [["direct", "Напрямую"]].concat(on("warp") ? [["warp", "WARP"]] : [],
-    on("xray") ? [["xray", "Xray"]].concat((d.xray_tags || []).map((t) => ["xray:" + t, "Xray · " + t])) : [],
+    on("xray") ? [["xray", "Xray"]].concat((d.xray_tags || []).filter((t) => !isSubTag(t)).map((t) => ["xray:" + t, "Xray · " + xrayOutName(t)])) : [],
     on("exits") ? [["exits", "Exit-ноды"]].concat(nodes.length > 1 ? nodes.map((n) => ["exits:" + n, "Нода " + n]) : []) : []);
 };
-const wgobfPick = (d, cur, apply) => h("div", { class: "chips rchips" }, wgobfRouteOpts(d).map(([v, l]) => h("button", {
-  class: v === cur ? "on" : null, "data-v": v, title: l, onclick: (ev) => (v === cur ? null : apply(ev.currentTarget, v)) }, l)));
+const wgobfPick = (d, cur, apply) => {
+  const chip = ([v, l]) => h("button", { class: v === cur ? "on" : null, "data-v": v, title: l,
+    onclick: (ev) => (v === cur ? null : apply(ev.currentTarget, v)) }, l);
+  const xt = d.xray && d.xray !== "none" ? (d.xray_tags || []) : [], rr = (S.clients && S.clients.route) || {};
+  const sl = routeSubs(Object.assign({}, rr, { tags: xt }));
+  return [h("div", { class: "chips rchips" }, wgobfRouteOpts(d).map(chip)),
+    sl.map((sb) => { const ts = xt.filter((t) => t.startsWith(sb.pfx));
+      return ts.length ? subGroup(ts.map((t) => ["xray:" + t, xrayOutName(t)]), cur, chip, sb.name,
+        cur.startsWith("xray:" + sb.pfx) ? xrayOutName(cur.slice(5)) : "") : null; })];
+};
+// Серверы подписки на выбор — свёрнутым списком «📡 название (N)»; открыт, если
+// выбран один из них
+function subGroup(opts, cur, chip, name, curName) {
+  return h("details", { class: "subgrp", open: curName ? "" : null },
+    h("summary", {}, `📡 ${name || "Подписка"}` + (curName ? `: ${curName}` : "") + ` · ${opts.length}`),
+    h("div", { class: "chips rchips" }, opts.map(chip)));
+}
 // Туннель выхода выключен (настроен) — кнопка «Включить» прямо под выбором
 const wgobfOnBtn = (ctx, route, d, all) => {
   const k = wgobfSplit(route)[0];
@@ -2123,7 +2167,7 @@ function topology(el, rows, mdl, srvLabel, opt) {
   rows.forEach((c) => { const e = mdl.of[c.name]; sum[e] = (sum[e] || 0) + (c.today || 0); });
   const maxE = Math.max(1, ...Object.values(sum));
   const csub = (c) => c.sub || (c.blocked ? blockedWord(c) : c.online ? `${fmtBytes(c.today || 0)} сегодня` : c.handshake ? `${fmtDur(c.ago)} назад` : "не подключался");
-  const ctitle = (c) => `${c.name} → ${mdl.get(mdl.of[c.name]).name}`;
+  const ctitle = (c) => `${c.name} → ${mdl.get(mdl.of[c.name]).name}` + ((mdl.det || {})[c.name] ? ": " + mdl.det[c.name] : "");
   // Линии клиент → awg0 (у листаемого столбца — только видимых клиентов)
   const links = (y0) => {
     let p = "";
@@ -2163,7 +2207,7 @@ function topology(el, rows, mdl, srvLabel, opt) {
     <text class="lbl" x="${sx}" y="${sy + (narrow ? 26 : 18)}" text-anchor="middle">${esc(hub)}</text>
     ${narrow ? "" : `<text class="lbl2" x="${sx}" y="${sy + 34}" text-anchor="middle">${esc(srvLabel)}</text>`}</g>`;
   exits.forEach((e, j) => {
-    s += `<g class="node" data-e="${esc(e.id)}"><title>${esc(e.name)}</title><rect x="${exX - 11}" y="${ey(j) - 11}" width="22" height="22" rx="7" fill="${e.c}"/>
+    s += `<g class="node" data-e="${esc(e.id)}"><title>${esc(e.tip || e.name)}</title><rect x="${exX - 11}" y="${ey(j) - 11}" width="22" height="22" rx="7" fill="${e.c}"/>
       <text class="lbl" x="${exX + 20}" y="${ey(j) + (narrow ? 4 : 0)}">${esc(exLabel(e))}</text>
       ${narrow ? "" : `<text class="lbl2" x="${exX + 20}" y="${ey(j) + 14}">${esc(esub(sum[e.id] || 0))}</text>`}</g>`;
   });
@@ -2528,7 +2572,9 @@ route(/^\/$/, async (ctx) => {
   if (!stale && d) homeSnapSave([me, d, cl], extra);
   drawTop();
   const s = d.server || {}, comp = d.components || {}, rows = (cl && cl.rows) || [], r = (cl && cl.route) || {};
-  const mdl = exitsModel(rows, r), alerts = homeAlerts(d);
+  const subOpen = () => pref("routes-sub", "") === "open";
+  let mdl = exitsModel(rows, r, subOpen());
+  const alerts = homeAlerts(d);
   // Клиенты WG + обфускатора — своя схема под схемой AWG: wgobf0 → напрямую.
   // Трафик — счётчики WireGuard с запуска обфускатора, суточного учёта у него нет
   const wrows = (Array.isArray(wob) ? wob : []).map((c) => Object.assign({}, c, { online: wgobfOnline(c), blocked: false,
@@ -2536,9 +2582,11 @@ route(/^\/$/, async (ctx) => {
     sub: wgobfOnline(c) ? `в сети · ${fmtBytes((c.rx || 0) + (c.tx || 0))}` : c.ago != null ? `${fmtDur(c.ago)} назад` : "не подключался" }));
   // Выход клиентов Phobos — в полях клиента AWG: туннель их маршрута, если он сейчас
   // работает (активный туннель); tun2socks клиентов обфускатора не возит
-  const wmdl = exitsModel(wrows.map((c) => { const [k, sub] = wgobfSplit(c.route);
+  const wmap = wrows.map((c) => { const [k, sub] = wgobfSplit(c.route);
     return Object.assign({}, c, { warp: k === "warp", xray: k === "xray", xray_out: k === "xray" ? sub : "",
-      exit_choice: k === "exits" ? sub || "shared" : "off" }); }), { kind: WG_TUN[r.kind] ? r.kind : "", main: r.main });
+      exit_choice: k === "exits" ? sub || "shared" : "off" }); });
+  const wroute = { kind: WG_TUN[r.kind] ? r.kind : "", main: r.main, names: r.names, sub_name: r.sub_name, subs: r.subs, tags: r.tags };
+  let wmdl = exitsModel(wmap, wroute, subOpen());
   const won = wrows.filter((c) => c.online).length;
   for (const c of rows) c.online = liveOnline(c, S.live);
   const now = new Date();
@@ -2607,15 +2655,23 @@ route(/^\/$/, async (ctx) => {
     .filter(Boolean).join(" · ") || "идут напрямую";
   const wcap = () => h("div", { class: "muted small", style: "margin-top:6px" },
     `${won} из ${wrows.length} ${plural(wrows.length, "клиента", "клиентов", "клиентов")} в сети · ${wvia} · трафик с запуска wgobf0`);
+  // Серверы подписки на схеме и в списке: одним выходом или каждый свой
+  const hasSub = (r.tags || []).some(isSubTag);
+  const sseg = () => (hasSub ? h("div", { class: "seg rseg", role: "group", "aria-label": "Серверы подписки" },
+    [["", "📡 группой"], ["open", "по серверам"]].map(([k, t]) => h("button", { class: (subOpen() ? "open" : "") === k ? "on" : null,
+      "aria-pressed": String((subOpen() ? "open" : "") === k), title: k ? "Каждый занятый сервер подписки — своим выходом"
+        : "Серверы подписки — одним выходом; сервер клиента — в подсказке",
+      onclick: () => { setPref("routes-sub", k); drawRoutes(); } }, t))) : null);
   const drawRoutes = () => {
     if (!ctx.live()) return;
+    mdl = exitsModel(rows, r, subOpen()); wmdl = exitsModel(wmap, wroute, subOpen());
     const v = pref("routes", "map") === "list" ? "list" : "map";
     // Окно WG + обфускатора — тот же вид (схема или список), что у маршрутов AWG
     if (wrows.length) {
       tA.textContent = clErr ? "—" : `${rows.filter((c) => c.online).length}/${rows.length}`;
       tW.textContent = `${won}/${wrows.length}`;
       const wtopo = v === "map" ? h("div", { class: "topo" }) : null;
-      wgIn.replaceChildren(h("div", { class: "rhead" }, wcap(), vseg(v)), wtopo || wgobfRoutes(wrows, wmdl));
+      wgIn.replaceChildren(h("div", { class: "rhead" }, wcap(), h("div", { class: "rsegs" }, sseg(), vseg(v))), wtopo || wgobfRoutes(wrows, wmdl));
       if (wtopo) requestAnimationFrame(() => { if (ctx.live()) topology(wtopo, wrows, wmdl, "WG + обфускатор",
         { hub: "wgobf0", hubPath: "/wgobf", exitPath: "/wgobf", key: "w", esub: (n) => `${fmtBytes(n)} с запуска`,
           cpath: (n) => "/wgobf/client/" + encodeURIComponent(n) }); });
@@ -2631,8 +2687,8 @@ route(/^\/$/, async (ctx) => {
         h("div", { class: "legend" }, v === "map" ? mdl.ex
           // «Напрямую» — в легенде, только если кто-то и правда идёт напрямую (как на схеме)
           .filter((e) => e.id !== "direct" || mdl.ex.length === 1 || rows.some((c) => mdl.of[c.name] === "direct"))
-          .map((e) => h("span", { title: e.name }, h("i", { style: `background:${e.c}` }), e.short)) : null),
-        vseg(v)),
+          .map((e) => h("span", { title: e.tip || e.name }, h("i", { style: `background:${e.c}` }), e.short)) : null),
+        h("div", { class: "rsegs" }, sseg(), vseg(v))),
       ...(topo ? [topo] : routesView(rows, mdl)));
     if (topo) requestAnimationFrame(() => { if (ctx.live()) topology(topo, rows, mdl, `AWG ${s.proto || "?"}` + (srvHidden() ? "" : ` · :${s.port || "?"}`)); });
   };
@@ -2763,7 +2819,7 @@ function statusPill(c) {
 }
 function routeTag(c, r) {
   const t = { warp: "WARP", xray: "Xray" }[r.kind];
-  if (t && r.kind === "xray" && c.xray !== false && c.xray_out) return tag("Xray: " + c.xray_out, "ok", "network");
+  if (t && r.kind === "xray" && c.xray !== false && c.xray_out) return tag((isSubTag(c.xray_out) ? "📡 " : "Xray: ") + xrayName(r, c.xray_out), "ok", "network");
   if (t) return c[r.kind] !== false ? tag(t, "ok", "network") : tag("мимо " + t, "", "network");
   if (r.kind === "tun2socks") return tag("tun2socks", "ok", "network");
   if (r.kind !== "exits") return null;
@@ -3047,7 +3103,7 @@ const CLIENTS_RE = route(/^\/clients$/, async (ctx) => {
   }
   function kroute(c) {
     const r = (S.clients && S.clients.route) || {};
-    if (r.kind === "xray" && c.xray !== false && c.xray_out) return kchip("Xray: " + c.xray_out, "ok", "network");
+    if (r.kind === "xray" && c.xray !== false && c.xray_out) return kchip((isSubTag(c.xray_out) ? "📡 " : "Xray: ") + xrayName(r, c.xray_out), "ok", "network");
     if (r.kind === "warp" || r.kind === "xray") return c[r.kind] !== false ? kchip(r.kind === "warp" ? "WARP" : "Xray", "ok", "network")
       : kchip("напрямую", "", "network");
     if (r.kind === "tun2socks") return kchip("tun2socks", "ok", "network");
@@ -3294,10 +3350,11 @@ function reissue(btn, name) {
 // что сделать после выбора; diag — ссылка «Куда идёт адрес»)
 function routeCard(c, r, done, diag = true) {
   const kind = r.kind, name = c.name;
-  const pick = (opts, cur, apply) => h("div", { class: "chips rchips" }, opts.map(([v, l]) => h("button", {
+  const chipOf = (cur, apply) => ([v, l]) => h("button", {
     class: v === cur ? "on" : null, "data-v": v, title: l, onclick: (ev) => (v === cur ? null : busy(ev.currentTarget, async () => {
       await apply(v); haptic(); toast(`Маршрут ${name}: ${l}`); await done();
-    })) }, l)));
+    })) }, l);
+  const pick = (opts, cur, apply) => h("div", { class: "chips rchips" }, opts.map(chipOf(cur, apply)));
   let body;
   if (!kind) body = h("div", { class: "muted small" }, "Туннели выключены — клиент идёт напрямую через сервер. ", linkTo("Туннели →", "/tunnels"));
   else if (kind === "tun2socks") body = h("div", { class: "muted small" }, "Через tun2socks идут все клиенты — выбирать нечего.");
@@ -3306,15 +3363,20 @@ function routeCard(c, r, done, diag = true) {
       (v) => call("exits", "client", name, v)),
     r.mode !== "peers" ? hint("Сейчас через exit-ноды идут все клиенты. Выбор переведёт их в режим «выбранные» — остальные останутся на общем выходе.") : null];
   } else if (kind === "xray" && r.per_client && (r.tags || []).length >= 2) {
-    // Свой выход Xray клиенту; «по умолчанию» — общий выход или балансировщик
-    const main = r.main === "balancer" ? "балансировщик" : r.main;
-    body = pick([["default", "По умолчанию" + (main ? ` (${main})` : "")], ...r.tags.map((t) => ["x:" + t, t]), ["off", "Напрямую"]],
-      c.xray === false ? "off" : c.xray_out ? "x:" + c.xray_out : "default",
-      (v) => {
-        if (v === "off") return call("tunnels", "client", "xray", name, "off");
-        toast("Перенастраиваю Xray…", 4000);
-        return call("xray", "client", name, v === "default" ? "default" : v.slice(2));
-      });
+    // Свой выход Xray клиенту; «по умолчанию» — общий выход или балансировщик.
+    // Серверы подписки — свёрнутым списком по именам
+    const main = r.main === "balancer" ? "балансировщик" : xrayName(r, r.main);
+    const cur = c.xray === false ? "off" : c.xray_out ? "x:" + c.xray_out : "default";
+    const apply = (v) => {
+      if (v === "off") return call("tunnels", "client", "xray", name, "off");
+      toast("Перенастраиваю Xray…", 4000);
+      return call("xray", "client", name, v === "default" ? "default" : v.slice(2));
+    };
+    body = [pick([["default", "По умолчанию" + (main ? ` (${main})` : "")], ...r.tags.filter((t) => !isSubTag(t)).map((t) => ["x:" + t, xrayNameMs(r, t)]),
+      ["off", "Напрямую"]], cur, apply),
+    routeSubs(r).map((sb) => { const ts = r.tags.filter((t) => t.startsWith(sb.pfx));
+      return ts.length ? subGroup(ts.map((t) => ["x:" + t, xrayNameMs(r, t)]), cur, chipOf(cur, apply), sb.name,
+        (c.xray_out || "").startsWith(sb.pfx) && c.xray !== false ? xrayName(r, c.xray_out) : "") : null; })];
   } else {
     const t = kind === "warp" ? "WARP" : "Xray";
     body = pick([["on", "Через " + t], ["off", "Напрямую"]], c[kind] !== false ? "on" : "off", (v) => call("tunnels", "client", kind, name, v));
@@ -4746,6 +4808,30 @@ const OBS_URLS = [["Google", "https://www.google.com/generate_204"],
   ["Cloudflare", "http://cp.cloudflare.com/generate_204"]];
 const OBS_INTERVALS = ["10s", "15s", "30s", "1m", "2m"];
 
+// Выходы Xray списком: выход по умолчанию, свои, потом серверы подписки. Их бывает
+// под сотню — показаны первые XO_MAX, «Показать все» раскрывает (запоминается, пока открыта панель)
+const XO_MAX = 5;
+// Когда выходы проверялись последний раз: « · 12 мин назад»
+const xrayCheckedAgo = (outs) => { const at = Math.max(0, ...(outs || []).map((o) => +o.at || 0));
+  return at ? ` · ${fmtDur(Math.max(0, Date.now() / 1000 - at))} назад` : ""; };
+function xrayOuts(d, tags, item) {
+  const order = [...tags].sort((a, b) => ((b === d.main) - (a === d.main)) || (isSubTag(a) - isSubTag(b)));
+  const box = h("div", { class: "card list", "data-name": "xray-outs" });
+  const draw = () => {
+    const all = S.xoAll || order.length <= XO_MAX;
+    // replaceChildren(null) вывел бы «null» — пустых узлов в списке нет
+    box.replaceChildren(...[...(order.length ? (all ? order : order.slice(0, XO_MAX)).map(item)
+      : [h("div", { class: "empty" }, "Выходов нет — добавь ссылкой или подпиской")]),
+    order.length > XO_MAX ? h("div", { class: "item", "data-name": "xo-more", role: "button",
+      onclick: () => { S.xoAll = !S.xoAll; draw(); } },
+    h("div", { class: "main" }, h("div", { class: "title" }, S.xoAll ? "Свернуть" : `Показать все (${order.length})`),
+      S.xoAll ? null : h("div", { class: "sub" }, `ещё ${order.length - XO_MAX}`)),
+    h("div", { class: "side" }, icon("chevron-down"))) : null].filter(Boolean));
+  };
+  draw();
+  return box;
+}
+
 route(/^\/tunnels\/xray$/, async (ctx) => {
   const r = await callR(["xray", "status"]);
   const d = r.data || {}, inst = d.installed, tags = d.tags || [];
@@ -4770,22 +4856,25 @@ route(/^\/tunnels\/xray$/, async (ctx) => {
       + "ссылку, старую удали и перезапусти Xray. Подробности — «📜 Журнал».") : null,
     inst ? switchRow("🇷🇺 РФ напрямую", "российские сайты мимо Xray", d.ru,
       (on) => runJob(ctx, `РФ-сайты напрямую: ${on ? "вкл" : "выкл"}`, ["xray", "ru", on ? "on" : "off"])) : null,
-    inst ? [h("h2", {}, "Выходы"),
-      h("div", { class: "card list" }, tags.length ? tags.map((t) => {
+    inst ? [h("h2", {}, "Выходы"), xrayOuts(d, tags, (t) => {
         const own = (d.clients || []).filter((c) => c.out === t).map((c) => c.name);
         // Сервер подписки — с именем из неё, тег — строкой ниже
-        const name = ((d.outs || []).find((o) => o.tag === t) || {}).name || "";
+        const o = (d.outs || []).find((x) => x.tag === t) || {}, name = o.name || "";
+        // Итог последней проверки: задержка через выход или «не отвечает»
+        const chk = o.at ? h("span", { class: o.ms > 0 ? "ok" : "bad" }, o.ms > 0 ? `● ${o.ms} мс` : "✕ не отвечает") : null;
         return h("div", { class: "item", "data-name": "xo-" + t, onclick: () => outbound(t) },
           h("div", { class: "main" }, h("div", { class: "title" }, name || t, d.main === t ? " " : null, d.main === t ? pill("по умолчанию", "ok") : null),
-            name ? h("div", { class: "sub" }, "📡 из подписки · " + t) : null,
+            isSubTag(t) || name || chk ? h("div", { class: "sub" }, chk, chk ? " · " : null,
+              isSubTag(t) ? "📡 из подписки · " + t : name ? t : null) : null,
             own.length ? h("div", { class: "sub" }, "свой выход: " + own.join(", ")) : null),
           h("div", { class: "side" }, icon("chevron-right")));
-      }) : h("div", { class: "empty" }, "Выходов нет — добавь ссылкой или подпиской")),
+      }),
       tags.length > 1 ? hint(d.per_client ? "Клиенту можно закрепить свой выход: Клиенты → клиент → Маршрут. "
         + "Остальные идут через выход по умолчанию или балансировщик."
         : "Свой выход клиенту — только с inbound tun в самом Xray: обнови Xray.") : null,
+      tags.length ? btn("🩺 Проверить выходы" + xrayCheckedAgo(d.outs), () => runJob(ctx, "Проверка выходов Xray", ["xray", "check"]), "btn-block") : null,
       btn("➕ Добавить выход", () => go("/tunnels/xray/add"), "btn-block" + (tags.length ? "" : " btn-primary")),
-      btn(d.sub ? "📡 Подписка ✅" : "📡 Подписка", () => go("/tunnels/xray/sub"), "btn-block"),
+      btn((d.subs || []).length ? `📡 Подписки (${d.subs.length})` : "📡 Подписка", () => go("/tunnels/xray/sub"), "btn-block"),
       tags.length > 1 ? btn(`⚖️ Балансировщик: ${d.balancer || "off"}`, balancer, "btn-block") : null,
       obsOn ? btn(`🔭 Проверка: ${obs.probeInterval || "1m"}`
         + (obs.enableConcurrency ? " · параллельно" : ""), () => go("/tunnels/xray/observatory"), "btn-block") : null,
@@ -4872,15 +4961,45 @@ route(/^\/tunnels\/xray\/observatory\/url$/, async (ctx) => {
 });
 
 // Подписка Xray: серверы по адресу подписки провайдера — выходы, обновляются сами.
-// Адрес — секрет (в нём ключ доступа): уходит в awg2 через stdin, на экране — только сайт
+// Адрес — секрет (в нём ключ доступа): уходит в awg2 через stdin, на экране — только сайт.
+// Приложение: провайдер отдаёт серверы только «своим» приложениям — Тулза представляется
+// v2rayN, Happ, INCY или своими заголовками (тоже через stdin); «Авто» подбирает
+const SUB_EVERY = [["auto", "🤖 Авто"], ["1", "1 ч"], ["3", "3 ч"], ["6", "6 ч"], ["12", "12 ч"], ["24", "24 ч"], ["0", "✋ Вручную"]];
+const SUB_APPS = [["auto", "🤖 Авто"], ["v2rayn", "v2rayN"], ["happ", "Happ"], ["incy", "INCY"], ["v2raytun", "v2RayTun"],
+  ["custom", "✍️ Свои заголовки"]];
+const SUB_APP_LABELS = { auto: "Авто", v2rayn: "v2rayN", happ: "Happ iOS", incy: "INCY Android", v2raytun: "v2RayTun Android",
+  custom: "свои заголовки" };
+// Подписки Xray списком: название, сайт, серверов, ошибка; «➕ Добавить» — экран новой
+// (номер — первый свободный). Ни одной — сразу экран новой
 route(/^\/tunnels\/xray\/sub$/, async (ctx) => {
-  const s = (await call("xray", "sub", "status")) || {};
+  const L = (await call("xray", "sub", "list")) || {}, subs = L.subs || [];
+  if (!subs.length) return replace(`/tunnels/xray/sub/${L.next || 1}`);
+  ctx.put(title("📡 Подписки Xray"),
+    hint("Серверы подписок провайдеров становятся выходами Xray и обновляются сами. У каждой подписки — свой адрес, "
+      + "приложение, название и серверы; в Обзоре и выборе выхода клиенту — своя группа «📡»."),
+    h("div", { class: "card list", "data-name": "xray-subs" }, subs.map((x) => h("div", { class: "item", "data-name": "xsub-" + x.id,
+      onclick: () => go(`/tunnels/xray/sub/${x.id}`) },
+    h("div", { class: "main" }, h("div", { class: "title" }, "📡 " + (x.name || x.site)),
+      h("div", { class: "sub" }, [x.site !== x.name ? x.site : null, `серверов ${x.count || 0}` + (x.excluded ? ` (исключено ${x.excluded})` : ""),
+        x.app_label].filter(Boolean).join(" · ")),
+      x.error ? h("div", { class: "sub warn" }, "▲ " + x.error) : null),
+    h("div", { class: "side" }, icon("chevron-right"))))),
+    L.next ? btn("➕ Добавить подписку", () => go(`/tunnels/xray/sub/${L.next}`), "btn-primary btn-block") : null);
+});
+
+route(/^\/tunnels\/xray\/sub\/([1-9])$/, async (ctx, id) => {
+  const s = (await call("xray", "sub", id, "status")) || {};
   const url = h("input", { type: "url", autocomplete: "off", autocapitalize: "off", spellcheck: "false",
     placeholder: "https://…", "aria-label": "Адрес подписки" });
-  const here = { onBack: () => replace("/tunnels/xray/sub") };
+  // Название — необязательное: уходит в awg2 второй строкой stdin после адреса
+  const nameIn = h("input", { maxlength: 32, autocomplete: "off", placeholder: s.set ? "как сейчас" : "как в подписке",
+    "aria-label": "Название подписки" });
+  // «Назад» из задачи — этот же экран заново (replace на тот же адрес не перерисовывал)
+  const here = { onBack: () => render() };
   const save = btn(s.set ? "✏️ Сменить адрес" : "📡 Задать подписку", async () => {
-    const v = url.value.replace(/\s+/g, "");
-    if (!/^https?:\/\//i.test(v) || v.length > 2048 || /["\\]/.test(v)) return fail(new Error("Нужен адрес подписки: https://…"));
+    const v = url.value.replace(/\s+/g, ""), nm = nameIn.value.trim();
+    // Ссылки приложений (happ://add/https://…) awg2 разбирает сам
+    if (!/^[a-z][a-z0-9+.-]*:\/\/./i.test(v) || v.length > 2048 || /["\\]/.test(v)) return fail(new Error("Нужен адрес подписки: https://…"));
     let extra = [];
     if (/^http:\/\//i.test(v)) {
       if (!await confirmTg("Адрес по http: подписку могут подменить по дороге и подсунуть свои серверы. Лучше адрес "
@@ -4888,28 +5007,114 @@ route(/^\/tunnels\/xray\/sub$/, async (ctx) => {
       extra = ["insecure"];
     }
     url.value = "";
-    await runJob(ctx, "Подписка Xray", ["xray", "sub", "set", ...extra], null, Object.assign({ stdin: v + "\n" }, here));
+    await runJob(ctx, "Подписка Xray", ["xray", "sub", id, "set", ...extra], null,
+      Object.assign({ stdin: (nm ? v + "\n" + nm : v) + "\n" }, here));
   }, "btn-primary btn-block");
   const used = (+s.up || 0) + (+s.down || 0), left = (+s.expire || 0) - Date.now() / 1000;
-  ctx.put(title("📡 Подписка Xray"),
+  const curApp = s.app || "auto", appTitle = "Подписка: приложение";
+  const hdrTa = h("textarea", { rows: 6, autocapitalize: "off", autocomplete: "off", spellcheck: "false",
+    "aria-label": "Свои заголовки", placeholder: "User-Agent: Happ/5.5.0/ios/1797000000\nX-HWID: 0123456789abcdef" });
+  const hdrSave = btn("✍️ Применить заголовки", async (b) => {
+    const v = hdrTa.value.trim();
+    if (!v.includes(":") || v.length > 8000) return fail(new Error("Нужны строки «Имя: значение»"));
+    if (!s.set) {
+      return busy(b, async () => {
+        await callR(["xray", "sub", id, "app", "custom"], { stdin: v + "\n" });
+        hdrTa.value = ""; hdrBox.replaceChildren(); appPicked("custom");
+      });
+    }
+    hdrTa.value = "";
+    await runJob(ctx, appTitle, ["xray", "sub", id, "app", "custom"], null, Object.assign({ stdin: v + "\n" }, here));
+  }, "btn-primary btn-block");
+  const hdrBox = h("div");
+  const nameSave = btn("✏️ Сохранить название", (b) => busy(b, async () => {
+    await call("xray", "sub", id, "name", nameIn.value.trim()); haptic(); toast("Название сохранено"); replace(`/tunnels/xray/sub/${id}`);
+  }));
+  // Подписка не задана: приложение только запоминается — сразу, на этом же экране
+  // (без задачи и ухода с экрана: введённый адрес остаётся в поле)
+  const appVal = h("span", {}, s.app_label || "Авто");
+  const appRow = kv("Приложение", appVal);
+  if (!s.set && curApp === "auto") appRow.style.display = "none";
+  const appPicked = (k) => {
+    appChips.querySelectorAll(".chip").forEach((c) => c.classList.toggle("on", c.dataset.app === k));
+    appVal.textContent = SUB_APP_LABELS[k] || k;
+    appRow.style.display = k === "auto" ? "none" : "";
+    haptic(); toast("Приложение: " + (SUB_APP_LABELS[k] || k));
+  };
+  const appChips = h("div", { class: "chips", "data-name": "xray-sub-app" }, SUB_APPS.map(([k, l]) =>
+    h("button", { class: "chip" + (curApp === k ? " on" : ""), "data-app": k, onclick: (ev) => {
+      if (k === "custom") return hdrBox.replaceChildren(hdrTa, h("div", { style: "margin-top:8px" }, hdrSave));
+      if (!s.set) return busy(ev.currentTarget, async () => { await call("xray", "sub", id, "app", k); hdrBox.replaceChildren(); appPicked(k); });
+      runJob(ctx, appTitle, ["xray", "sub", id, "app", k], null, here);
+    } }, l)));
+  const hdrs = (s.headers || []).filter(Boolean);
+  // Серверы подписки: снять галочку — сервер не выход; фильтр — части имени через запятую.
+  // Применяется задачей: подписка скачивается заново сохранёнными заголовками
+  const srvs = s.servers || [];
+  const skipSet = new Set(srvs.filter((x) => x.skip).map((x) => x.tag));
+  const fltIn = h("input", { value: s.filter || "", maxlength: 200, autocomplete: "off",
+    placeholder: "скрыть по имени: Белые списки, торрент", "aria-label": "Фильтр серверов подписки" });
+  const srvList = h("div", { class: "card list", "data-name": "xray-sub-servers" });
+  const drawSrv = () => srvList.replaceChildren(...srvs.map((x) => {
+    const on = !skipSet.has(x.tag) && !x.filt;
+    return h("div", { class: "item", "data-name": "xs-" + x.tag,
+      onclick: x.filt ? null : () => { if (skipSet.has(x.tag)) skipSet.delete(x.tag); else skipSet.add(x.tag); drawSrv(); } },
+    h("div", { class: "check" + (on ? " on" : "") }, on ? icon("check") : null),
+    h("div", { class: "main" }, h("div", { class: "title" }, x.name || x.tag),
+      x.filt ? h("div", { class: "sub" }, "скрыт фильтром") : null));
+  }));
+  drawSrv();
+  const srvSave = btn("💾 Применить", () => runJob(ctx, "Подписка: серверы", ["xray", "sub", id, "skip"], null,
+    Object.assign({ stdin: fltIn.value.trim() + "\n" + [...skipSet].map((t) => t + "\n").join("") }, here)), "btn-primary btn-block");
+  const kept = srvs.filter((x) => !x.skip && !x.filt).length;
+  const addrBlock = [h("h2", {}, s.set ? "Сменить адрес" : "Адрес подписки"), url,
+    s.set ? null : h("label", {}, "Название — его видно в Обзоре и в выборе выхода клиенту"), s.set ? null : nameIn,
+    h("div", { style: "margin-top:8px" }, enterTo(save, url)),
+    hint("Ссылка «для приложения» из панели провайдера; подойдёт и ссылка приложения вида happ://add/https://…. "
+      + "Адрес — секрет (в нём ключ доступа): Тулза хранит его только на сервере, на экранах показывает только сайт.")];
+  const appBlock = [h("h2", {}, "Приложение"),
+    hint("Провайдер отдаёт серверы только «своим» приложениям, остальным — заглушки или ошибку. Тулза представится "
+      + "выбранным приложением; «Авто» перебирает v2rayN, Happ (iOS), INCY и v2RayTun (Android), пока не придут серверы."),
+    appChips, hdrBox,
+    hdrs.length ? h("pre", { class: "small", "data-name": "xray-sub-headers" }, hdrs.join("\n")) : null,
+    s.hwid_id ? h("div", { class: "small muted", "data-name": "xray-sub-hwid" }, `HWID: ${s.hwid_id}`) : null,
+    hint("Happ, INCY и v2RayTun — с HWID, как настоящие: у каждого свой и постоянный, удаление подписки его не "
+      + "сбрасывает — провайдер видит одно устройство.")];
+  ctx.put(title("📡 Подписка Xray" + (id === "1" ? "" : " №" + id)),
     hint("Серверы из подписки провайдера (3x-ui, Marzban, Remnawave…) становятся выходами Xray и обновляются сами. "
       + "Свои выходы (ссылкой) не трогаются; клиенту можно закрепить сервер подписки, как обычный выход."),
     h("div", { class: "card", "data-name": "xray-sub" },
-      kv("Подписка", s.set ? h("span", { class: "ok" }, "● " + s.site + (s.title ? " · " + s.title : "")) : h("span", { class: "muted" }, "○ не задана")),
+      kv("Подписка", s.set ? h("span", { class: "ok" }, "● " + (s.name || s.site) + (s.site && s.site !== s.name ? " · " + s.site : ""))
+        : h("span", { class: "muted" }, "○ не задана")),
       s.set ? kv("Серверов", String(s.count || 0) + (s.skipped ? ` (пропущено ${s.skipped})` : "")) : null,
-      s.set && s.updated ? kv("Обновлена", fmtTime(s.updated) + ` · сама — раз в ${s.every || 6} ч`) : null,
+      appRow,
+      s.set && s.updated ? kv("Обновлена", fmtTime(s.updated) + (s.every ? ` · сама — раз в ${s.every} ч` : " · только вручную")) : null,
       s.set && s.total ? kv("Трафик", h("span", { class: used >= 0.9 * s.total ? "warn" : "" }, fmtBytes(used) + " из " + fmtBytes(s.total))) : null,
       s.set && s.expire ? kv("Действует до", h("span", { class: left < 3 * 86400 ? "warn" : "" },
         new Date(s.expire * 1000).toLocaleDateString("ru-RU") + (left <= 0 ? " — истекла" : ""))) : null,
       s.set && s.insecure ? h("div", { class: "small warn" }, "▲ По http — подписку могут подменить по дороге") : null,
       s.error ? h("div", { class: "small warn" }, "▲ " + s.error) : null),
     s.set ? h("div", { class: "actions" },
-      btn("🔄 Обновить сейчас", () => runJob(ctx, "Обновление подписки", ["xray", "sub", "update"], null, here)),
-      btn("🗑 Убрать", () => jobAsk(ctx, "Убрать подписку? Её серверы уйдут из выходов Xray, клиенты, закреплённые за ними, — "
-        + "на выход по умолчанию. Свои выходы останутся.", "Подписка убирается", ["xray", "sub", "off"]), "btn-danger")) : null,
-    h("h2", {}, s.set ? "Сменить адрес" : "Адрес подписки"), url, h("div", { style: "margin-top:8px" }, enterTo(save, url)),
-    hint("Ссылка «для приложения» из панели провайдера. Адрес — секрет (в нём ключ доступа): Тулза хранит его только "
-      + "на сервере, на экранах показывает только сайт."));
+      btn("🔄 Обновить сейчас", () => runJob(ctx, "Обновление подписки", ["xray", "sub", id, "update"], null, here)),
+      btn("🗑 Убрать", () => (s.only
+        ? jobAsk(ctx, "Убрать подписку? Туннель Xray держится только на её серверах — он выключится, клиенты пойдут "
+          + "напрямую. Включить снова — со своим выходом (ссылкой) или новой подпиской.", "Подписка убирается", ["xray", "sub", id, "off", "down"])
+        : jobAsk(ctx, "Убрать подписку? Её серверы уйдут из выходов Xray, клиенты, закреплённые за ними, — "
+          + "на выход по умолчанию. Свои выходы останутся.", "Подписка убирается", ["xray", "sub", id, "off"])), "btn-danger")) : null,
+    s.set && srvs.length ? [h("h2", {}, `Серверы подписки · ${kept} из ${srvs.length}`),
+      hint("Снятые и скрытые фильтром серверы не становятся выходами и не возвращаются при обновлении; клиенты на них — "
+        + "на выход по умолчанию. Фильтр — части имени через запятую, без регистра."),
+      fltIn, h("details", { class: "subgrp" }, h("summary", {}, "Выбрать вручную"), srvList),
+      h("div", { style: "margin-top:8px" }, srvSave)] : null,
+    s.set ? [h("h2", {}, "Обновление"),
+      h("div", { class: "chips", "data-name": "xray-sub-every" }, SUB_EVERY.map(([k, l]) => h("button", {
+        class: "chip" + ((s.every_set || "auto") === k ? " on" : ""), onclick: (ev) => busy(ev.currentTarget, async () => {
+          await call("xray", "sub", id, "every", k); haptic(); toast("Обновление: " + l); render(); }) }, l))),
+      hint("«Авто» — как велит сама подписка, без этого — раз в 6 ч. «Вручную» — только кнопкой «Обновить сейчас».")] : null,
+    s.set ? h("h2", {}, "Название") : null,
+    s.set ? nameIn : null, s.set ? h("div", { style: "margin-top:8px" }, nameSave) : null,
+    // Новая подписка: сначала приложение (им и скачается), потом адрес
+    s.set ? [addrBlock, appBlock] : [appBlock, addrBlock]);
 });
 
 // tun2socks
@@ -5787,6 +5992,14 @@ route(/^\/update$/, async (ctx) => {
       btn(beta ? "🔀 На стабильный" : "🧪 Бета-канал", channel)),
     hint("«Обновить» — awg2, затем бот и панель, по порядку; панель перезапустится и покажет итог. "
       + "«Переустановить» — всё заново из текущего канала, даже без новой версии."),
+    // awg2 старее счётчика поля stats не знает — переключателя нет
+    d.stats == null ? null : switchRow("Счётчик установок",
+      "Раз на версию сервер скачивает пустой файл с GitHub — так в README видно, сколько серверов с Тулзой. "
+        + "Передаются только канал и версия.",
+      !!d.stats, async (on) => {
+        await call("update", "stats", on ? "on" : "off");
+        toast(on ? "Счётчик установок включён" : "Счётчик установок выключен");
+      }),
     notes);
 });
 
@@ -6142,7 +6355,7 @@ route(/^\/bot$/, async (ctx) => {
       d.owner ? menuItem("👮 Админы", `владельцев ${d.owners}, приглашённых ${d.invited}`, () => go("/bot/admins")) : null,
       d.owner && !WEB ? menuItem("🎨 Оформление", "иконки custom emoji в боте", () => go("/bot/look")) : null,
       d.owner ? menuItem("📱 Mini App и сертификат", w.running ? w.url : "не запущена", () => go("/bot/app")) : null,
-      d.owner ? menuItem("🔔 Уведомления", "awg0, перезагрузка, ядро, новая версия, диск, поддержка", () => go("/bot/alerts")) : null),
+      d.owner ? menuItem("🔔 Уведомления", "awg0, перезагрузка, ядро, новая версия, диск, поддержка, чистка чата", () => go("/bot/alerts")) : null),
     d.owner ? btn("🗑 Удалить бота", async () => {
       if (!await confirmTg("Удалить бота: службу, код и конфиг с токеном? AWG не затрагивается, конфиг копируется в бэкапы.")) return;
       if (!await confirmTg("Точно удалить? Панель и бот перестанут работать.")) return;
@@ -6173,7 +6386,11 @@ route(/^\/bot\/alerts$/, async (ctx) => {
       if (!a.owner) throw new Error("Уведомления настраивает только владелец");
       await post("/api/alerts", { kind: k.id, on });
     })),
-    hint("Сроки и лимиты трафика клиентов сообщает таймер awg2 — эти уведомления приходят всегда, даже когда бот остановлен."));
+    hint("Сроки и лимиты трафика клиентов сообщает таймер awg2 — эти уведомления приходят всегда, даже когда бот остановлен."),
+    switchRow("🧹 Чистка чата", "уведомления старше 25 часов бот удаляет из чата, три последних из них оставляет; экраны бота, автобэкапы и поздравления не трогает", a.clean !== false, async (on) => {
+      if (!a.owner) throw new Error("Уведомления настраивает только владелец");
+      await post("/api/alerts", { clean: on });
+    }));
 });
 
 route(/^\/bot\/proxy$/, async (ctx) => {

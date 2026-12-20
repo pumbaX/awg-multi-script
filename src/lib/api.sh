@@ -69,8 +69,11 @@ _api_wants_stdin() {
     # Пароль бэкапа — только когда его явно передают словом «pass»
     "backup inspect"|"backup restore") [[ " ${*:3} " == *" pass "* ]] ;;
     "backup key") [[ "${3:-}" == set ]] ;;
-    # Адрес подписки — секрет: через stdin, не в аргументах (их видно в ps)
-    "xray sub") [[ "${3:-}" == set ]] ;;
+    # Адрес подписки — секрет: через stdin, не в аргументах (их видно в ps);
+    # свои заголовки подписки — тоже
+    # С номером подписки (xray sub 2 set) — те же слова на одно дальше
+    "xray sub") local w=("${@:3}"); [[ "${w[0]:-}" =~ ^[1-9]$ ]] && w=("${w[@]:1}")
+                [[ "${w[0]:-}" == set || "${w[0]:-}" == skip || "${w[0]:-} ${w[1]:-}" == "app custom" ]] ;;
     *) return 1 ;;
   esac
 }
@@ -705,8 +708,14 @@ _api_xray() {
         _kv per_client:b "$( (( inst )) && _b xray_tun_supported || echo 0)"
         xray_client_outs | tr '|' '\t' | _kvr clients name ip out
         # Выходы для карточек: протокол, защита, транспорт, адрес
-        printf '%s\n' "${outs[@]}" | _kvr outs tag proto sec net host port:n name
-        _kv ru:b "$(_b xray_ru_on)"; _kv fail "$(xray_fail)"; _kv sub:b "$(_b xray_sub_on)"; } | api_obj
+        printf '%s\n' "${outs[@]}" | _kvr outs tag proto sec net host port:n name ms:n tcp:n at:n
+        _kv ru:b "$(_b xray_ru_on)"; _kv fail "$(xray_fail)"; _kv sub:b "$(_b xray_sub_any)"
+        _kv sub_name "$(xray_sub_on && xray_sub_name)"
+        # Подписки: номер, начало тегов её серверов, название — группы на экранах
+        local sid
+        for sid in $(xray_sub_ids); do _xsub_use "$sid"; printf '%s\t%s\t%s\n' "$sid" "$(_xsub_pfx)" "$(xray_sub_name)"; done \
+          | _kvr subs id:n pfx name
+        _xsub_use 1; } | api_obj
       xray_status ;;
     # Трафик через выход работающего Xray (бот: выход отвалился на ходу).
     # up — Xray и маршруты клиентов работают; ok — ответ через SOCKS Xray
@@ -751,36 +760,79 @@ _api_xray() {
       xray_ru_set "$1" ;;
     ru-update) xray_ru_update ;;
     sub) _api_xray_sub "$@" ;;
+    # Проверка выходов: все, названные или auto (таймер — не чаще раза в 50 минут)
+    check) xray_check "$@" ;;
     diag) xray_diagnose ;;
     fix) xray_fix ;;
     remove) xray_uninstall ;;
-    *) _api_usage "xray status|probe|install|add ССЫЛКА|del ТЕГ|balancer СТРАТЕГИЯ|observatory …|main ТЕГ|client ИМЯ ТЕГ|default|up|down|restart|ru on|off|ru-update|sub …|diag|fix|remove" ;;
+    *) _api_usage "xray status|probe|install|add ССЫЛКА|del ТЕГ|balancer СТРАТЕГИЯ|observatory …|main ТЕГ|client ИМЯ ТЕГ|default|up|down|restart|ru on|off|ru-update|sub …|check [auto] [ТЕГ…]|diag|fix|remove" ;;
   esac
 }
 
-# Подписка Xray. set — адрес первой строкой stdin; insecure — согласие на http
+# Подписка Xray. Первым словом — номер подписки (1…9, без него — №1); list —
+# все подписки и номер для новой. set — адрес первой строкой stdin (второй —
+# название, можно без него); insecure — согласие на http; app — каким
+# приложением представляться (custom — заголовки строками stdin); name — своё
+# название; update auto без номера — все подписки (таймер)
 _api_xray_sub() {
-  local a="${1:-status}" url=""
+  local a url="" id=""
+  if [[ "${1:-}" =~ ^[1-9]$ ]]; then id=$1; shift; fi
+  a="${1:-status}"
   shift || true
+  _xsub_use "${id:-1}"
   case "$a" in
+    list)
+      local n
+      { _kv next:n "$(xray_sub_next || echo 0)"
+        for n in $(xray_sub_ids); do
+          _xsub_use "$n"
+          printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$(xray_sub_name)" "$(xray_sub_site)" "$(_xsub_num COUNT)" \
+            "$(_xsub_num EXCL)" "$(_xsub_num EXPIRE)" "$(xray_sub_app_label)" "$(_xsub_get ERROR | tr '\t' ' ')"
+        done | _kvr subs id:n name site count:n excluded:n expire:n app_label error; } | api_obj ;;
     status)
       local upd every; upd=$(_xsub_num UPDATED); every=$(xray_sub_every)
-      { _kv set:b "$(_b xray_sub_on)"; _kv site "$(xray_sub_on && xray_sub_site)"
+      { _kv id:n "$XSUB_ID"; _kv set:b "$(_b xray_sub_on)"; _kv site "$(xray_sub_on && xray_sub_site)"
+        _kv name "$(xray_sub_on && xray_sub_name)"; _kv only:b "$(_b xray_sub_only)"
+        _kv filter "$(_xsub_get FILTER)"; _kv excluded:n "$(_xsub_num EXCL)"
+        { xray_sub_on && cat "$(_xsub_all)" 2>/dev/null; } | _kvr servers tag name skip:b filt:b
         _kv insecure:b "$( [[ "$(_xsub_get INSECURE)" == 1 ]] && echo 1 || echo 0)"
         _kv title "$(_xsub_get TITLE)"; _kv count:n "$(_xsub_num COUNT)"; _kv skipped:n "$(_xsub_num SKIPPED)"
         _kv updated:n "$upd"; _kv checked:n "$(_xsub_num CHECKED)"; _kv error "$(_xsub_get ERROR)"
-        _kv every:n "$every"; _kv next:n "$( (( upd )) && echo $(( upd + every * 3600 )) || echo 0)"
+        _kv every:n "$every"; _kv next:n "$( (( upd && every )) && echo $(( upd + every * 3600 )) || echo 0)"
+        _kv every_set "$(_xsub_get EVERY)"
         _kv up:n "$(_xsub_num UP)"; _kv down:n "$(_xsub_num DOWN)"; _kv total:n "$(_xsub_num TOTAL)"
-        _kv expire:n "$(_xsub_num EXPIRE)"; } | api_obj ;;
+        _kv expire:n "$(_xsub_num EXPIRE)"
+        local got; got=$(_xsub_got)
+        _kv app "$(_xsub_app)"; _kv got "$got"; _kv app_label "$(xray_sub_app_label)"
+        _kv hwid:b "$([[ "$got" =~ ^(happ|incy|v2raytun)$ ]] && echo 1 || echo 0)"; _kv hwid_id "$(_xsub_hwid_show)"
+        _xsub_hdr_show | _kvl headers; } | api_obj ;;
     set)
+      local name=""
       _api_stdin
-      IFS= read -r url < "$API_IN" || true
+      { IFS= read -r url; IFS= read -r name; } < "$API_IN" || true
       url="${url%$'\r'}"; url="${url#"${url%%[![:space:]]*}"}"; url="${url%"${url##*[![:space:]]}"}"
       [[ -n "$url" ]] || { err "Адрес подписки передаётся первой строкой stdin"; return 1; }
-      xray_sub_set "$url" "${1:-}" ;;
-    update) xray_sub_update "${1:-}" ;;
-    off) xray_sub_off ;;
-    *) _api_usage "xray sub [status]|set [insecure] (адрес — stdin)|update|off" ;;
+      name=$(_xsub_name_ok "${name%$'\r'}") || { echo "$name"; return 1; }
+      xray_sub_set "$url" "${1:-}" || return $?
+      [[ -z "$name" ]] || xray_sub_name_set "$name" ;;
+    name) xray_sub_name_set "${1:-}" ;;
+    every) xray_sub_every_set "${1:-}" ;;
+    # Исключения: первая строка stdin — фильтр по имени, дальше — теги по строке
+    skip)
+      local flt="" line skips=()
+      _api_stdin
+      { IFS= read -r flt; while IFS= read -r line; do line="${line//[[:space:]]/}"; [[ -n "$line" ]] && skips+=("$line"); done; } < "$API_IN" || true
+      xray_sub_skip "${flt%$'\r'}" "${skips[@]}" ;;
+    update) if [[ -z "$id" && "${1:-}" == auto ]]; then xray_sub_update_all; else xray_sub_update "${1:-}"; fi ;;
+    off) [[ -z "${1:-}" || "$1" == down ]] || { _api_usage "xray sub off [down]"; return; }
+         xray_sub_off "${1:-}" ;;
+    app)
+      case "${1:-}" in
+        auto|v2rayn|happ|incy|v2raytun) xray_sub_app "$1" ;;
+        custom) _api_stdin; xray_sub_app custom "$API_IN" ;;
+        *) _api_usage "xray sub app auto|v2rayn|happ|incy|v2raytun|custom (заголовки — stdin)" ;;
+      esac ;;
+    *) _api_usage "xray sub [status]|set [insecure] (адрес и название — stdin)|update|off [down]|app ПРИЛОЖЕНИЕ|name [НАЗВАНИЕ]|every auto|0…24|skip (фильтр и теги — stdin); перед действием — номер подписки 1…9; list" ;;
   esac
 }
 
@@ -1082,7 +1134,7 @@ _api_update() {
       v=$(update_available || true)
       { _kv version "$VERSION_SHOW"; _kv channel "$UPDATE_CHANNEL"; _kv repo "$UPDATE_REPO"
         _kv available "$v"; _kv code "$(update_code_kind)"; _kv bot "$(bot_version)"
-        _kv bot_available "$(update_bot_available || true)"; } | api_obj ;;
+        _kv bot_available "$(update_bot_available || true)"; _kv stats:b "$(_b stats_on)"; } | api_obj ;;
     check)
       v=$(update_peek) || { err "Канал обновлений недоступен ($UPDATE_REPO)"; return 1; }
       { _kv version "$VERSION_SHOW"; _kv latest "$v"; _kv channel "$UPDATE_CHANNEL"
@@ -1108,6 +1160,7 @@ _api_update() {
     channel)
       update_channel_set "${1:-}" || return 1
       ok "Канал: $(update_channel_label)" ;;
+    stats) stats_set "${1:-}" ;;
     changelog)
       update_changelog_fetch || { err "Список изменений недоступен ($UPDATE_REPO)"; return 1; }
       # В CHANGELOG канала версия новее, чем помнит кэш проверки (он живёт до
@@ -1118,7 +1171,7 @@ _api_update() {
       [[ "$c" =~ ^v?[0-9]+\.[0-9]+ ]] || c="v0.0.0"
       if [[ -n "$v" ]] && (( 10#$(ver_num "$v") > 10#$(ver_num "$c") )); then update_peek >/dev/null || true; fi
       py changelog-json "$VERSION" "$(update_available || true)" <<< "$UPDATE_CHANGELOG" > "$API_DATA" ;;
-    *) _api_usage "update status|check|install [force]|channel stable|beta|changelog" ;;
+    *) _api_usage "update status|check|install [force]|channel stable|beta|changelog|stats on|off" ;;
   esac
 }
 
@@ -1588,6 +1641,11 @@ _api_readonly() {
   # Пишущие подкоманды «читающих» разделов (bot proxy set, bot webapp port,
   # server params set — правят общие файлы) сюда не попадают — в очередь.
   [[ "$a $b" != *[[:space:]]*[[:space:]]* ]] || return 1
+  # Подписки: список и «xray sub N [status]» — чтение
+  if [[ "$a $b" == "xray sub" ]]; then
+    [[ "$c" == list ]] && (( $# == 3 )) && return 0
+    if [[ "$c" =~ ^[1-9]$ ]]; then (( $# == 3 )) || { (( $# == 4 )) && [[ "${4:-}" == status ]]; }; return; fi
+  fi
   case "$a $b $c" in
     "server params "|"server params check"|"bot proxy get"|"bot proxy check"|"bot proxy candidates"|"bot webapp get"|\
     "tunnels fail "|"tunnels fail list"|"backup key "|"backup key status"|"xray sub "|"xray sub status"|\

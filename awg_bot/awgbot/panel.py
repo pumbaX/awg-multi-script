@@ -21,7 +21,7 @@ from typing import Any, Callable
 from aiogram.types import BufferedInputFile, FSInputFile
 from aiohttp import web
 
-from . import __version__, access, admins, alerts, api, icons, instlink, media, share, store
+from . import __version__, access, admins, alerts, api, icons, instlink, media, sentlog, share, store
 from .sections import backup as bk
 from .sections import botself
 from .sections import clients as cls
@@ -401,12 +401,14 @@ def setup(app: web.Application, user_of: UserOf) -> None:
     # ── Уведомления о сервере и автобэкап ──
     @route("/api/alerts")
     async def _alerts(request: web.Request, user: dict, body: dict) -> web.Response:
-        """Без полей — прочитать; kind+on, backup_mode, backup_keep — изменить
+        """Без полей — прочитать; kind+on, clean, backup_mode, backup_keep — изменить
         (только владелец: автобэкап уходит владельцам, уведомления — всем)."""
-        if any(k in body for k in ("kind", "backup_mode", "backup_keep", "backup_now")):
+        if any(k in body for k in ("kind", "clean", "backup_mode", "backup_keep", "backup_now")):
             _owner(user)
             if isinstance(body.get("kind"), str) and body["kind"] in alerts.KIND_IDS:
                 alerts.set_enabled(body["kind"], bool(body.get("on")))
+            if "clean" in body:
+                sentlog.set_enabled(bool(body["clean"]))
             mode, keep = body.get("backup_mode"), body.get("backup_keep")
             if mode is not None and not (isinstance(mode, str) and mode in alerts.BACKUP_MODES):
                 raise _bad("backup_mode: off | day | week")

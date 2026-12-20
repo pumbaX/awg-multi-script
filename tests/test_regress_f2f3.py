@@ -14,6 +14,10 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sandbox import *  # noqa: E402,F401,F403
+import parts  # noqa: E402
+
+# Тест идёт частями разом (tests/parts.py): у каждой части своя песочница
+parts.run(__file__)
 
 CONF = os.path.join(ROOT, "etc/amnezia/amneziawg/awg0.conf")
 SUSP = bash('echo "$EXPIRE_SUSPEND_IP"')[1].strip()
@@ -143,6 +147,7 @@ def hard_blocked_then_expired():
 print(f"Python {sys.version.split()[0]}; заглушка блокировки: {SUSP}")
 
 # ══ Ф2: мягкий лимит и блокировка сроком ═════════════════════════
+# ══ часть: a
 print("\nФ2 — мягкий лимит у заблокированного сроком")
 
 # Страховка: обычный путь мягкого лимита у активного клиента
@@ -355,6 +360,7 @@ chk("Ф3.19 повреждённые метки: журнал не растёт 
 
 
 # ══ Дополнительно (2026-10-21) ═══════════════════════════════════
+# ══ часть: b
 TDB = bash('echo "$TRAFFIC_DB"')[1].strip()
 
 
@@ -618,4 +624,5 @@ chk("старый бэкап: alice заблокирована сроком и �
 nb("clients_purge_blocked >/dev/null")
 chk("старый бэкап: «Удалить с истёкшим сроком» удаляет alice и оставляет bob", list(pubs()) == ["bob"], list(pubs()))
 
+# ══ часть: общее
 summary()
