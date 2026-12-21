@@ -512,7 +512,7 @@ do_list_clients() {
     echo -e "  ${W}$i) ${name:-без имени}${N}  ${D}$aip${N}"
     echo -e "     $st  ↑ $(fmt_bytes "${tx:-0}")  ↓ $(fmt_bytes "${rx:-0}")${ep:+  ${D}${ep%:*}${N}}"
     IFS='|' read -r lim per used month today by <<< "${tl[x$name]:-0|||0|0|}"
-    (( ${month:-0} )) && echo -e "     ${D}за месяц $(fmt_bytes "$month"), сегодня $(fmt_bytes "${today:-0}")${N}"
+    [[ "$month" =~ ^[1-9][0-9]*$ ]] && echo -e "     ${D}за месяц $(fmt_bytes "$month"), сегодня $(fmt_bytes "${today:-0}")${N}"
     if [[ "$by" == meta ]]; then echo -e "     ${R}заблокирован: повреждена метка срока или лимита — задай заново${N}"
     elif [[ "$by" == traffic ]]; then echo -e "     ${R}заблокирован: исчерпан лимит — $(limit_fmt "$lim/$per" "$used")${N}"
     elif [[ "${lim:-0}" != 0 ]]; then echo -e "     ${D}лимит: $(limit_fmt "$lim/$per" "$used")${N}"; fi

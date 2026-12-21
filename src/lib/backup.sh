@@ -229,9 +229,9 @@ _restore_prepare() {
   RESTORE_SRC="$d"
 }
 
-_restore_awg_files() {  # каталог бэкапа
+_restore_awg_files() {  # каталог бэкапа, проверенный awg0.conf
   local src="$1" f keep
-  install -D -m 600 "$src/awg0.conf" "$SERVER_CONF"
+  install -D -m 600 "$2" "$SERVER_CONF" || { err "$SERVER_CONF не записан"; return 1; }
   # Конфиги клиентов, которых нет в восстановленном awg0.conf, иначе остаются
   # сиротами: видны в «Показать конфиг», занимают имя и попадают в архив.
   # Конфиги пиров, которые в awg0 есть, не трогаем: бэкап мог прийти без них.
@@ -280,7 +280,7 @@ _restore_warp() {  # каталог бэкапа
 # правила каскада и адрес tun2socks — по формату, конфиг dnscrypt-proxy —
 # шаблон Тулзы, из бэкапа берутся только имена резолверов.
 _restore_tunnels() {  # каталог бэкапа
-  local arch="$1/tunnels.tar.gz" x f n names
+  local arch="$1/tunnels.tar.gz" x f n names why
   [[ -f "$arch" ]] || return 0
   mktmp x -d || return 1
   py safe-untar "$arch" "$x" || { warn "Настройки туннелей не распаковались"; return 0; }
@@ -299,7 +299,8 @@ _restore_tunnels() {  # каталог бэкапа
     [[ -f "$f" ]] || continue
     n="${f##*/awg-exit-}"; n="${n%.conf}"
     [[ "$n" =~ ^[A-Za-z0-9_]{1,6}$ ]] || { warn "Пропущен конфиг exit-ноды: ${f##*/}"; continue; }
-    py exit-conf-fix "$f" && install -m 600 "$f" "$EXITS_DIR/awg-exit-$n.conf"
+    why=$(py exit-conf-fix "$f" 2>&1) || { warn "Exit-нода $n из бэкапа пропущена: ${why##*$'\n'}"; continue; }
+    install -m 600 "$f" "$EXITS_DIR/awg-exit-$n.conf"
   done
   [[ -f "$x$CASCADE_RULES" ]] && _restore_cascade_rules "$x$CASCADE_RULES"
   if [[ -f "$x$T2S_CONF" ]]; then
@@ -360,11 +361,13 @@ _restore_cascade_rules() {  # файл правил из бэкапа
 # Хуки конфига из бэкапа (PostUp и т. п.) выполняются от root при подъёме
 # интерфейса. Команды не из Тулзы (не iptables, ip_forward, MTU) в меню —
 # показать и спросить, в боте и панели — убрать с предупреждением в итоге.
+# Проверяется копия, до остановки awg0 и записи на место: непроверенный конфиг
+# на месте awg0.conf выполнился бы при перезагрузке.
 _restore_hooks() {  # конфиг [разрешённые команды…]
   local conf="$1" bad
   shift
-  bad=$(py conf-hooks "$conf" check "$@") || { err "${conf##*/} из бэкапа не читается"; return 1; }
-  [[ -n "$bad" ]] || return 0
+  bad=$(py conf-hooks "$conf" check "$@" 2>&1) || { err "${conf##*/} из бэкапа: ${bad##*$'\n'}"; return 1; }
+  [[ -n "$bad" ]] || { py conf-hooks "$conf" fix "$@" >/dev/null; return; }
   warn "В ${conf##*/} из бэкапа — команды, которые выполнятся от root при запуске:"
   sed 's/^/    /; s/\t/ = /' <<< "$bad"
   if (( ! AUTO_MODE )) && ask_yes "  Оставить их? Только если ты сам их туда вписал [y/N]: " n; then
@@ -443,15 +446,24 @@ do_restore() {
 
 # backup_restore БЭКАП [wgobf] [tunnels] — сервер и клиенты всегда, остальное по флагам.
 backup_restore() {
-  local src="$1" label="${1##*/}" port f bad
+  local src="$1" label="${1##*/}" port f bad new
   shift
   command -v awg-quick &>/dev/null || { err "Нет awg-quick — сначала установи компоненты (Сервер → Установить компоненты)"; return 1; }
   _restore_prepare "$src" || return $?
   src="$RESTORE_SRC"
+  # Всё, что пойдёт в awg-quick, проверяется до первого изменения: отвергнутый
+  # бэкап оставляет сервер как был
+  mktmp new -d || return 1
+  cp "$src/awg0.conf" "$new/awg0.conf" || return 1
+  if ! _restore_hooks "$new/awg0.conf" \
+     || { [[ " $* " == *" wgobf "* && -f "$src/wgobf/$WGOBF_IF.conf" && -d "$src/wgobf/etc" ]] \
+          && ! _wgobf_restore_check "$src/wgobf" "$new"; }; then
+    err "Бэкап не восстановлен — на сервере ничего не изменено"
+    return 1
+  fi
   awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
   [[ -f "$SERVER_CONF" ]] && cp -a "$SERVER_CONF" "$SERVER_CONF.pre_restore.$(date +%s)"
-  _restore_awg_files "$src"
-  _restore_hooks "$SERVER_CONF" || return 1
+  _restore_awg_files "$src" "$new/awg0.conf" || return 1
   # Бэкап с другого VPS: NAT — на аплинк этого сервера
   conf_uplink_sync force || true
   client_files_sync_suffix
@@ -463,7 +475,7 @@ backup_restore() {
   _restore_warp "$src"
   for f in "$@"; do
     case "$f" in
-      wgobf) [[ -f "$src/wgobf/$WGOBF_IF.conf" && -d "$src/wgobf/etc" ]] && { wgobf_restore "$src/wgobf" || true; } ;;
+      wgobf) [[ -f "$src/wgobf/$WGOBF_IF.conf" && -d "$src/wgobf/etc" ]] && { wgobf_restore "$src/wgobf" "$new" || true; } ;;
       tunnels) _restore_tunnels "$src" ;;
     esac
   done

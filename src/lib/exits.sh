@@ -518,18 +518,18 @@ exits_add() {
 
 # exits_node_add ИМЯ ФАЙЛ — поставить ноду из клиентского конфига AWG/WG.
 exits_node_add() {
-  local name="$1" tmp f i
+  local name="$1" tmp f i why
   [[ "$name" =~ ^[A-Za-z0-9_]{1,6}$ ]] || { err "Имя ноды: латиница, цифры, _, до 6 символов"; return 1; }
   f="$EXITS_DIR/awg-exit-$name.conf"
   [[ -f "$f" ]] && { err "Нода $name уже есть"; return 1; }
   [[ -s "$2" ]] || { err "Пустой конфиг"; return 1; }
   mktmp tmp || return 1
   cat "$2" > "$tmp"
-  grep -qiE '^\s*\[Interface\]' "$tmp" || { err "Нет секции [Interface]"; return 1; }
+  # Table = off (иначе через ноду уйдёт весь сервер), без DNS (awg-quick
+  # переписал бы resolv.conf сервера или упал без resolvconf) и без хуков
+  why=$(py exit-conf-fix "$tmp" 2>&1) || { err "${why##*$'\n'}"; return 1; }
   grep -qiE '^\s*Endpoint\s*=' "$tmp" || { err "Нет Endpoint — это не клиентский конфиг"; return 1; }
-  # Table = off (иначе через ноду уйдёт весь сервер) и без DNS (awg-quick
-  # переписал бы resolv.conf сервера или упал без resolvconf)
-  py exit-conf-fix "$tmp" && grep -qiE '^\s*Table\s*=\s*off' "$tmp" \
+  grep -qiE '^\s*Table\s*=\s*off' "$tmp" \
     || { err "Не удалось подготовить конфиг — ноду не ставлю"; return 1; }
   install -m 600 "$tmp" "$f"
   systemctl enable --now "awg-quick@awg-exit-$name" &>/dev/null || true

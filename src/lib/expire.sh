@@ -280,7 +280,7 @@ traffic_rows() {
   server_exists || return 0
   mktmp tr || return 1
   awg show "$AWG_IF" transfer > "$tr" 2>/dev/null || true
-  py traffic-rows "$SERVER_CONF" "$TRAFFIC_DB" "$tr" | tr '\t' '|'
+  py traffic-rows "$SERVER_CONF" "$TRAFFIC_DB" "$tr" | tr '|\t' '_|'   # «|» в имени — как в clients_psv
 }
 
 _ask_limit() {  # → «РАЗМЕР ПЕРИОД» в stdout или пусто

@@ -2211,6 +2211,142 @@ with open(WGC, "w") as f:
 rc, out, _ = bash('_wgobf_hooks_reset >/dev/null 2>&1; echo "rc=$?"')
 chk("wgobf0 из бэкапа без секции [Interface] — ошибка, а не обфускатор без файрвола", out.strip() == "rc=1", out)
 
+# Фильтр хуков обязан читать конфиг как awg-quick (bash). Эталон — его цикл
+# разбора: какие команды выполнятся. Прежде расхождения (неразрывный пробел перед
+# «[», NUL внутри ключа) проносили чужую команду мимо фильтра.
+QUICK = r"""
+shopt -s extglob nocasematch; LC_ALL=C; s=0
+while read -r line || [[ -n $line ]]; do
+  stripped="${line%%\#*}"
+  key="${stripped%%=*}"; key="${key##*([[:space:]])}"; key="${key%%*([[:space:]])}"
+  value="${stripped#*=}"; value="${value##*([[:space:]])}"; value="${value%%*([[:space:]])}"
+  [[ $key == "["* ]] && s=0
+  [[ $key == "[Interface]" ]] && s=1
+  if [[ $s -eq 1 ]]; then case "$key" in PreUp|PreDown|PostUp|PostDown|SaveConfig) echo "$key=$value" ;; esac; fi
+done < "$1" 2>/dev/null
+"""
+
+
+def quick_hooks(path):
+    r = subprocess.run(["bash", "-c", QUICK, "_", path], capture_output=True)
+    return [ln.decode("utf-8", "replace") for ln in r.stdout.split(b"\n") if ln]
+
+
+def wbytes(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+HEAD_, TAIL_ = b"[Interface]\nPrivateKey = X\n", b"\n[Peer]\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0\n"
+SNEAK = {
+    "U+00A0 перед [": "\u00a0[x\nPreUp = touch /tmp/x".encode(), "\\x1c перед [": b"\x1c[x\nPreUp = touch /tmp/x",
+    "\\x85 перед [": b"\x85[x\nPreUp = touch /tmp/x", "NUL в ключе": b"Pre\0Up = touch /tmp/x",
+    "NUL перед [": b"\0[x\nPreUp = touch /tmp/x", "одиночный \\r": b"# x\r[Peer]\nPreUp = touch /tmp/x",
+    "\\v вокруг ключа": b"\vPreUp\v= touch /tmp/x", "\\f перед [": b"\f[x\nPreUp = touch /tmp/x",
+    "NUL в комментарии": b"# a\0b", "U+017F в SaveConfig": "\u017faveConfig = true".encode(),
+}
+res = {}
+for name, body in SNEAK.items():
+    for cmd in ("conf-hooks {} check", "conf-hooks {} fix", "conf-hooks {} own a b", "exit-conf-fix {}"):
+        wbytes(HOOKS, HEAD_ + body + TAIL_)
+        rc, _, err = bash("py " + cmd.format(f'"{HOOKS}"'))
+        if rc != 1 or "Конфиг не принят: в строке" not in err or "Traceback" in err \
+                or open(HOOKS, "rb").read() != HEAD_ + body + TAIL_:
+            res[f"{name}: {cmd}"] = [rc, err[-200:]]
+chk("конфиг с управляющими символами и не-ASCII вне комментариев — отказ с причиной, файл не тронут", not res, res)
+SNEAK2 = [b"[x\n[INTERFACE] # y\npreUP\t=\ttouch /tmp/x", b"[Peer]\nx = 1\n [interface]=1\nPostUp = touch /tmp/x",
+          b"PreUp # = touch", b"PostDown", b"PreUp = iptables -L # -M; touch /tmp/x", b"PreUp = iptables -M/tmp/x -L",
+          b"PreUp = iptables -nM /tmp/x -L", b"SaveConfig = true # x", b"[Peer]\nPreUp = touch /tmp/x\n[Interface]",
+          b"PreUp=iptables -L\r\r", b"PreUp = true;touch /tmp/x|cat", b"PostUp = true & touch /tmp/x"]
+res = []
+for body in SNEAK2:
+    for cmd in ("conf-hooks {} fix", "conf-hooks {} own true true", "exit-conf-fix {}"):
+        wbytes(HOOKS, HEAD_ + body + TAIL_)
+        rc, _, err = bash("py " + cmd.format(f'"{HOOKS}"'))
+        left = quick_hooks(HOOKS)
+        if rc or any(h.split("=", 1)[-1] not in ("true", "iptables -L") for h in left) or (left and "exit" in cmd):
+            res.append([body, cmd, rc, err[-200:], left])
+chk("после фильтра awg-quick не видит чужих хуков: секции, регистр, «#», «ключ» без «=», iptables -M слитно", not res, res)
+# Настоящие конфиги принимаются: кириллица (и не UTF-8) в комментариях, CRLF, BOM, параметры AmneziaWG
+AWGP = "Jc = 4\nH1 = 100-2000\nI1 = <b 0xc70000000108><r 16><t>\nHeaderProtectionKey = aGVsbG8=\nRandomTrailers = on\n"
+_, pl, _ = bash("_postup_lines 10.8.0.0/24 eth0")
+good = "# Сервер Тулзы — «домашний» 🏠\n[Interface] # мой\nPrivateKey = X\n" + AWGP + pl + "\n[Peer]\n# Вася — note\nPublicKey = P\n"
+res = []
+for label, data in {"как есть": good.encode(), "CRLF": good.replace("\n", "\r\n").encode(), "BOM": b"\xef\xbb\xbf" + good.encode(),
+                    "cp1251": good.replace(" 🏠", "").encode("cp1251")}.items():
+    wbytes(HOOKS, data)
+    rc, out, err = bash(f'py conf-hooks "{HOOKS}" check && py conf-hooks "{HOOKS}" fix')
+    want = data.removeprefix(b"\xef\xbb\xbf").replace(b"\r", b"")
+    if rc or out or open(HOOKS, "rb").read() != want or len(quick_hooks(HOOKS)) != 2:
+        res.append([label, rc, out, err])
+    wbytes(HOOKS, data)
+    rc, out, err = bash(f'py exit-conf-fix "{HOOKS}"')
+    got = open(HOOKS, "rb").read()
+    if rc or b"Table = off" not in got or AWGP.encode() not in got or quick_hooks(HOOKS):
+        res.append([label, "exit", rc, err, got])
+chk("настоящие конфиги проходят: кириллица в комментариях, CRLF, BOM, cp1251, параметры AmneziaWG, хуки Тулзы", not res, res)
+wbytes(HOOKS, HEAD_ + SNEAK["NUL в ключе"] + TAIL_)
+r = api("exits", "add", "bad", stdin=open(HOOKS, encoding="utf-8").read())
+chk("api exits add: конфиг с NUL в ключе — понятный отказ, ноды нет",
+    r.get("ok") is False and "управляющий символ" in r.get("log", "")
+    and not os.path.exists(os.path.join(ROOT, "etc/amnezia/amneziawg/awg-exit-bad.conf")), r)
+
+
+# Бюджет цепочки I1-I5 — метка awg0.conf: в (( )) bash вычислил бы её как выражение
+rc, out, _ = bash(f"""CPS_BUDGET='a[$(touch "{TMP}/pwned_budget")]'; cps() {{ echo "budget=${{*: -1}}"; }}; gen_chain dns; echo "${{I_LINES[0]}}" """)
+chk("метка AWG_CPS_BUDGET из чужого бэкапа — не команда", re.search(r"budget=\d+", out)
+    and not os.path.exists(os.path.join(TMP, "pwned_budget")), out)
+
+
+# «|» в имени клиента сдвигал колонки, и кусок имени попадал в (( )) меню клиентов
+save = open(conf).read()
+with open(conf, "a") as f:
+    f.write(f'\n[Peer]\n# n|1|total|5|a[$(touch "{TMP}/pwned_name")]|0|\nPublicKey = NN\nAllowedIPs = 10.0.0.99/32\n')
+rc, out, _ = bash("clients_psv; traffic_rows; do_list_clients 2>&1")
+chk("«|» и подстановка команд в имени клиента из чужого бэкапа — не команда",
+    "n_1_total_5_a[" in out and "10.0.0.99" in out and not os.path.exists(os.path.join(TMP, "pwned_name")), out[-500:])
+with open(conf, "w") as f:
+    f.write(save)
+
+
+def tree():
+    out = {}
+    for d, _, files in os.walk(ROOT):
+        for f in files:
+            p = os.path.join(d, f)
+            if os.path.isfile(p) and not f.endswith((".log", ".lock")) and "__pycache__" not in p and "/py/" not in p:
+                out[os.path.relpath(p, ROOT)] = open(p, "rb").read()
+    return out
+
+
+# Отвергнутый бэкап не меняет ничего: прежде чужой awg0.conf уже лежал на месте
+# (и поднялся бы при перезагрузке), а awg0 был остановлен
+ok_conf = open(conf, "rb").read()
+WGS_OK = (b"PORT=40000\nWG_PORT=40001\nKEY=MainKeyMainKeyMainKey\nMASKING=STUN\nNET=10.77.1.0/24\nMTU=1380\n"
+          b"DNS=1.1.1.1\nENDPOINT=203.0.113.10\nSERVER_PUB=PUB=\n")
+WGC_OK = b"[Interface]\nPrivateKey = S\nAddress = 10.77.1.1/24\n"
+BADS = {
+    "awg0.conf": (ok_conf.replace(b"[Interface]\n", b"[Interface]\nPre\0Up = touch /tmp/x\n", 1), WGC_OK, WGS_OK, "awg0.conf"),
+    "awg0.conf без [Interface]": (b"\xc2\xa0[Interface]\nPrivateKey = X\n", WGC_OK, WGS_OK, "awg0.conf"),
+    "wgobf0.conf": (ok_conf, WGC_OK + "\u00a0[x\nPreUp = touch /tmp/x\n".encode(), WGS_OK, "wgobf0.conf"),
+    "имя клиента wgobf": (ok_conf, WGC_OK + b"[Peer]\n# client=../../etc/profile.d\n", WGS_OK, "имя клиента"),
+    "state обфускатора": (ok_conf, WGC_OK, WGS_OK.replace(b"PORT=40000", b"PORT=1|;1e touch /tmp/x #", 1), "верных значений: PORT"),
+}
+res = {}
+for label, (c1, c2, st_, why) in BADS.items():
+    bkd = os.path.join(TMP, "bk_bad")
+    shutil.rmtree(bkd, ignore_errors=True)
+    os.makedirs(os.path.join(bkd, "wgobf/etc"))
+    wbytes(os.path.join(bkd, "awg0.conf"), c1)
+    wbytes(os.path.join(bkd, "wgobf/wgobf0.conf"), c2)
+    wbytes(os.path.join(bkd, "wgobf/etc/state"), st_)
+    before = tree()
+    reset_calls()
+    rc, out, _ = bash(f"AUTO_MODE=1; _wgobf_prepare() {{ echo PREPARE; }}; backup_restore '{bkd}' wgobf 2>&1")
+    if rc != 1 or why not in out or "ничего не изменено" not in out or "PREPARE" in out or tree() != before or calls():
+        res[label] = [rc, out[-300:], calls()[-300:], [k for k in tree() if tree()[k] != before.get(k)]]
+chk("отвергнутый бэкап: awg0 не остановлен, ни один файл не изменён, названа причина", not res, res)
+
 # Подделанный бэкап: в awg0.conf — команды не из Тулзы, в архиве туннелей —
 # файл вне путей Тулзы, exit-нода с хуком, мусор в каскаде и tun2socks,
 # чужой toml dnscrypt-proxy; в каталоге WARP — «скрипт автозапуска».

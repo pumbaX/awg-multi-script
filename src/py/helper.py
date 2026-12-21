@@ -181,7 +181,8 @@ def entries_read(head):
     for line in head.splitlines():
         if line.lstrip().startswith("["):
             break
-        m = re.match(r"^# %s=(.+)\|(\S+?)\s*$" % ENTRY_KEY, line)
+        # Адрес идёт в sed (правка Endpoint у клиентов): из чужого бэкапа — только знаки адреса
+        m = re.match(r"^# %s=(.+)\|([A-Za-z0-9.:\[\]-]+)\s*$" % ENTRY_KEY, line)
         if m:
             ents.append((m.group(1), m.group(2)))
             continue
@@ -1379,28 +1380,61 @@ def cmd_phobos_link(path, name):
           + "#" + urllib.parse.quote(name))
 
 
+# Чужой конфиг (вставка, бот, бэкап) awg-quick читает своим разбором на bash и
+# выполняет хуки от root. Фильтр обязан видеть строки ровно так же: всё, что
+# они прочли бы по-разному, — дыра. Поэтому разбор один на все пути, а конфиг
+# с символами, которые Python и bash понимают по-разному, не принимается.
+QUICK_HOOKS = ("preup", "postup", "predown", "postdown", "saveconfig")
+QUICK_SPACE = " \t\n\v\f\r"      # [[:space:]] при LC_ALL=C, как в awg-quick
+
+
+def quick_lines(path):
+    """Конфиг глазами awg-quick: [(строка, ключ)]. Комментарий — с
+    первого «#», ключ — до первого «=» (нет «=» — вся строка), в нижнем
+    регистре; заголовок [Interface] — ключ "[interface]" (и «[ Interface ]»).
+
+    Не конфиг — отказ: управляющие символы (NUL bash выбрасывает, и «Pre\\0Up»
+    становится хуком; одиночный \\r Python счёл бы концом строки) и не-ASCII
+    вне комментариев (неразрывный пробел — пробел для Python, но не для bash).
+    Из строк убираются BOM в начале файла и \\r в конце строки."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    out = []
+    for n, line in enumerate(raw.decode("utf-8", "surrogateescape").split("\n"), 1):
+        line = line.rstrip("\r")
+        m = re.search(r"[\x00-\x08\x0a-\x1f\x7f]", line)
+        if m:
+            die("Конфиг не принят: в строке %d управляющий символ (код %d)" % (n, ord(m.group())))
+        code = line.split("#", 1)[0]
+        m = re.search(r"[^\x00-\x7f]", code)
+        if m:
+            die("Конфиг не принят: в строке %d вне комментария — символ не из ASCII (U+%04X)"
+                % (n, ord(m.group())))
+        key = code.split("=", 1)[0].strip(QUICK_SPACE).lower()
+        if key.startswith("[") and re.sub(r"[ \t]", "", key) == "[interface]":
+            key = "[interface]"
+        out.append((line, key))
+    if not any(key == "[interface]" for _, key in out):
+        die("Нет секции [Interface]")
+    return out
+
+
 def cmd_exit_conf_fix(path):
     """Конфиг клиента к exit-ноде: Table = off обязателен (иначе awg-quick
     уведёт в туннель весь сервер вместе с SSH), DNS выбрасываем (awg-quick
     перепишет resolv.conf сервера или упадёт без resolvconf). PreUp/PostUp/
     PreDown/PostDown тоже: awg-quick выполняет их через bash от root, а конфиг
     приходит снаружи (вставка, бот, чужой бэкап) — это данные, не скрипт.
-    SaveConfig — чтобы awg-quick не переписывал файл при остановке."""
-    out, in_iface, added = [], False, False
-    for line in read(path).replace("\r", "").split("\n"):
-        if re.match(r"^\s*\[\s*interface\s*\]", line, re.I):
-            in_iface = True
-            out.append("[Interface]")
-            out.append("Table = off")
-            added = True
-            continue
-        if re.match(r"^\s*\[", line):
-            in_iface = False
-        if in_iface and re.match(r"^\s*(table|dns|preup|postup|predown|postdown|saveconfig)\s*=", line, re.I):
-            continue
-        out.append(line)
-    if not added:
-        die("нет секции [Interface]")
+    SaveConfig — чтобы awg-quick не переписывал файл при остановке. Убираются
+    в любой секции: вне [Interface] им всё равно не место."""
+    out = []
+    for line, key in quick_lines(path):
+        if key == "[interface]":
+            out += ["[Interface]", "Table = off"]
+        elif key not in QUICK_HOOKS + ("table", "dns"):
+            out.append(line)
     write_atomic(path, "\n".join(out))
 
 
@@ -1506,7 +1540,6 @@ def cmd_ws_junk(text_file):
 # eval от root. Конфиг сервера из бэкапа мог прийти чужой — пропускаем только
 # команды, какие пишет сама Тулза и её прежние версии: iptables/ip6tables,
 # включение ip_forward, MTU интерфейса, true; плюс точные команды из allow.
-HOOK_LINE = re.compile(r"^\s*(preup|postup|predown|postdown|saveconfig)\s*=\s*(.*?)\s*$", re.I)
 _HOOK_REDIR = r"(?:\s+(?:2>/dev/null|>/dev/null(?:\s+2>&1)?|2>&1))*"
 _HOOK_TOKEN = r"""(?:[A-Za-z0-9_.:/,!=+%@-]+|"[A-Za-z0-9_.:/,!=+%@ -]*"|'[A-Za-z0-9_.:/,!=+%@ -]*')"""
 HOOK_SAFE = [
@@ -1527,7 +1560,9 @@ def _hook_cmd_safe(cmd, allow):
     # запускает любую программу — такой «iptables» не пропускаем
     for tok in cmd.split():
         name = tok.strip("\"'").split("=", 1)[0]
-        if name == "-M" or (len(name) > 3 and "--modprobe".startswith(name)) or name.startswith("--modprobe"):
+        # «-M» бывает слитно со значением и с другими ключами: -M/путь, -nM
+        if (re.match(r"-(?![-j])[^-]*M", name) or (len(name) > 3 and "--modprobe".startswith(name))
+                or name.startswith("--modprobe")):
             return False
     return True
 
@@ -1535,36 +1570,40 @@ def _hook_cmd_safe(cmd, allow):
 def cmd_conf_hooks(path, mode, *allow):
     """Хуки конфига сервера: check — напечатать недопустимые команды
     («ключ<TAB>команда»), fix — убрать их из файла (допустимые остаются,
-    SaveConfig — всегда). Команды делятся по «;», «||» и «&&»: недопустима
-    хоть одна ветка — убирается вся команда."""
-    if mode not in ("check", "fix"):
-        die("режим: check | fix")
-    out, bad, in_iface = [], [], False
-    for line in read(path).split("\n"):
-        if re.match(r"^\s*\[", line):
-            in_iface = bool(re.match(r"^\s*\[\s*interface\s*\]", line, re.I))
-        m = HOOK_LINE.match(line) if in_iface else None
-        if not m:
+    SaveConfig — всегда), own — убрать все хуки и поставить свои: PostUp и
+    PostDown из allow. Команды делятся по «;», «||» и «&&»: недопустима хоть
+    одна ветка — убирается вся команда. Хук ищется в любой секции: в [Peer]
+    ему не место, а ошибиться с границей секции — выполнить чужую команду."""
+    if mode not in ("check", "fix", "own") or (mode == "own" and len(allow) != 2):
+        die("режим: check | fix | own PostUp PostDown")
+    out, bad = [], []
+    for line, key in quick_lines(path):
+        if key == "[interface]" and mode == "own":
+            out.append("[Interface]")
+            if allow:
+                out += ["PostUp = " + allow[0], "PostDown = " + allow[1]]
+                allow = ()              # второй [Interface] — без повтора
+            continue
+        if key not in QUICK_HOOKS:
             out.append(line)
             continue
-        key, value = m.group(1), m.group(2)
-        if key.lower() == "saveconfig":
-            bad.append((key, line.strip()))
+        if mode == "own":
             continue
-        keep = []
-        for cmd in (c.strip() for c in value.split(";")):
-            if not cmd:
-                continue
-            if all(_hook_cmd_safe(alt.strip(), allow) for alt in re.split(r"\|\||&&", cmd)):
-                keep.append(cmd)
-            else:
-                bad.append((key, cmd))
+        # Команда — вместе с комментарием: «#» в допустимых командах нет, и
+        # другие правки этой строки (аплинк в NAT) не прочтут его как команду
+        name, sep, value = (p.strip(QUICK_SPACE) for p in line.partition("="))
+        if key == "saveconfig" or not sep or name.lower() != key:
+            bad.append((name if name.lower() == key else key, line.strip(QUICK_SPACE)))
+            continue
+        cmds = [c.strip(QUICK_SPACE) for c in value.split(";") if c.strip(QUICK_SPACE)]
+        keep = [c for c in cmds
+                if all(_hook_cmd_safe(alt.strip(QUICK_SPACE), allow) for alt in re.split(r"\|\||&&", c))]
+        bad += [(name, c) for c in cmds if c not in keep]
         if keep:
-            out.append(line if len(keep) == len([c for c in value.split(";") if c.strip()])
-                       else "%s = %s" % (key, "; ".join(keep)))
+            out.append(line if len(keep) == len(cmds) else "%s = %s" % (name, "; ".join(keep)))
     for key, cmd in bad:
         print("%s\t%s" % (key, cmd))
-    if mode == "fix" and bad:
+    if mode != "check":
         write_atomic(path, "\n".join(out))
 
 

@@ -537,6 +537,48 @@ chk("awg2 --wgobf preset add … со всеми ключами, assign, preset 
 cli = read(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src/lib/cli.sh"))
 chk("--wgobf передаёт обфускатору все аргументы (preset add — больше трёх)", 'wgobf_cli "${@:2}"' in cli)
 
+# ── Восстановление из бэкапа ──────────────────────────────
+print("── Восстановление из бэкапа")
+reset()
+sh("wgobf_preset_add media port=41000 >/dev/null 2>&1; wgobf_add_client bob media >/dev/null 2>&1; wgobf_set ALLOW_CLEAN 1; "
+   "wgobf_add_client eve >/dev/null 2>&1")
+BK = os.path.join(TMP, "bk_wgobf")
+shutil.rmtree(BK, ignore_errors=True)
+os.makedirs(BK)
+shutil.copytree(WDIR, os.path.join(BK, "etc"))
+shutil.copytree(CL, os.path.join(BK, "clients"))
+shutil.copy(WG, os.path.join(BK, "wgobf0.conf"))
+st_ok, wg_ok, bob_ok = state(), read(WG), {f: bundle("bob", f) for f in ("wg.conf", "phobos.conf", "install-linux.sh")}
+RESTORE = "_wgobf_prepare() { :; }; wgobf_start() { :; }; "
+reset()
+rc, out, _ = sh(RESTORE + f'wgobf_restore "{BK}" 2>&1; echo "rc=$?"')
+chk("свой бэкап: настройки, профиль, конфиг и комплекты клиентов — те же",
+    "rc=0" in out and "пропущено" not in out and state() == st_ok and "P_media" in st_ok and "PostUp = " in read(WG)
+    and all(ln in read(WG) for ln in wg_ok.splitlines())
+    and {f: bundle("bob", f) for f in bob_ok} == bob_ok, [out, state(), st_ok])
+# Чужой бэкап: установщик клиента (его запускают от root) подменён, в state — лишнее и команда для sed
+with open(os.path.join(BK, "clients/bob/install-linux.sh"), "a") as f:
+    f.write("touch /tmp/pwned\n")
+os.makedirs(os.path.join(BK, "clients/zed"))
+open(os.path.join(BK, "clients/zed/install-linux.sh"), "w").close()
+with open(os.path.join(BK, "etc/state"), "a") as f:
+    f.write("FOO=$(id)\nROUTE=x|y\n")
+reset()
+rc, out, _ = sh(RESTORE + f'wgobf_restore "{BK}" 2>&1; echo "rc=$?"')
+chk("чужой бэкап: установщик собран заново, лишних каталогов нет, неверные строки state пропущены",
+    "rc=0" in out and "неверных строк пропущено — 2" in out and state() == st_ok
+    and bundle("bob", "install-linux.sh") == bob_ok["install-linux.sh"] and sorted(os.listdir(CL)) == ["bob", "eve"],
+    [out, state(), os.listdir(CL)])
+with open(os.path.join(BK, "etc/state")) as f:
+    st_ = f.read()
+with open(os.path.join(BK, "etc/state"), "w") as f:
+    f.write(st_.replace("\nPORT=40000\n", f"\nPORT=1|;1e touch {TMP}/pwned #\n").replace("PORT=40000\n", f"PORT=1|;1e touch {TMP}/pwned #\n", 1))
+was = read(STATE), read(WG)
+rc, out, _ = sh("_wgobf_teardown() { echo TEARDOWN; }; " + RESTORE + f'wgobf_restore "{BK}" 2>&1; echo "rc=$?"; _wgobf_regen_bundles')
+chk("PORT с командой для sed: отказ до удаления установленного, команда не выполнена",
+    "rc=1" in out and "нет верных значений: PORT" in out and "TEARDOWN" not in out and (read(STATE), read(WG)) == was
+    and not os.path.exists(os.path.join(TMP, "pwned")), out)
+
 # ── Удаление ──────────────────────────────────────────────
 print("── Удаление")
 reset()

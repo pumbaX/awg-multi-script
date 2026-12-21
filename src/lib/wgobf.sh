@@ -1728,38 +1728,96 @@ wgobf_remove() {
 
 # Хуки wgobf0 — ровно «$WGOBF_FW up/down». Конфиг из бэкапа мог прийти
 # чужой: прочее убирается, о командах не из Тулзы — предупреждение.
-_wgobf_hooks_reset() {
-  local bad
-  bad=$(py conf-hooks "$WGOBF_WG_CONF" check "$WGOBF_FW up" "$WGOBF_FW down" 2>/dev/null) || true
+_wgobf_hooks_reset() {  # [конфиг]
+  local conf="${1:-$WGOBF_WG_CONF}" bad
+  bad=$(py conf-hooks "$conf" check "$WGOBF_FW up" "$WGOBF_FW down" 2>&1) \
+    || { err "$WGOBF_IF.conf из бэкапа: ${bad##*$'\n'}"; return 1; }
   if [[ -n "$bad" ]]; then
     warn "В $WGOBF_IF.conf из бэкапа были чужие команды — заменены правилами Тулзы:"
     sed 's/^/    /; s/\t/ = /' <<< "$bad"
   fi
-  sed -i -E '/^[[:space:]]*(PreUp|PostUp|PreDown|PostDown|SaveConfig)[[:space:]]*=/Id' "$WGOBF_WG_CONF"
-  # Заголовок секции — в канонический вид: awg-quick примет и « [interface]»
-  # и CRLF, а вставка ниже ищет ровно «[Interface]» — иначе файрвол не встал бы
-  sed -i -E 's/\r$//; s/^[[:space:]]*\[[[:space:]]*interface[[:space:]]*\][[:space:]]*$/[Interface]/I' "$WGOBF_WG_CONF"
-  sed -i "0,/^\[Interface\]/s|^\[Interface\]|[Interface]\nPostUp = $WGOBF_FW up\nPostDown = $WGOBF_FW down|" "$WGOBF_WG_CONF"
-  grep -qxF "PostUp = $WGOBF_FW up" "$WGOBF_WG_CONF" || { err "В $WGOBF_IF.conf из бэкапа нет секции [Interface]"; return 1; }
+  py conf-hooks "$conf" own "$WGOBF_FW up" "$WGOBF_FW down" \
+    && grep -qxF "PostUp = $WGOBF_FW up" "$conf" || { err "$WGOBF_IF.conf из бэкапа не подготовлен"; return 1; }
+}
+
+# state из бэкапа — только известные ключи с верными значениями: они идут в
+# sed, конфиги служб и комплекты клиентов (PORT вида «1|;1e команда» — это уже
+# команда от root). Прочее пропускается; без обязательных — отказ.
+_wgobf_state_clean() {  # state из бэкапа, куда
+  local l k v seen=" " n=0 miss="" ok
+  while IFS= read -r l || [[ -n "$l" ]]; do
+    l="${l%$'\r'}"; k="${l%%=*}"; v="${l#*=}"; ok=0
+    # Пустое значение — то же, что нет ключа; у повторного действует первое
+    [[ "$l" == *=* && -n "$v" && "$seen" != *" $k "* ]] || continue
+    case "$k" in
+      PORT|WG_PORT) valid_port "$v" && ok=1 ;;
+      KEY) [[ "$v" =~ ^[A-Za-z0-9]{1,255}$ ]] && ok=1 ;;
+      MASKING) [[ "$v" =~ ^(STUN|NONE)$ ]] && ok=1 ;;
+      ALLOW_CLEAN|IPV6) [[ "$v" =~ ^[01]$ ]] && ok=1 ;;
+      NET) valid_cidr "$v" && ok=1 ;;
+      NET6) [[ "$v" =~ ^fd[0-9a-f]{2}(:[0-9a-f]{1,4}){3}::/64$ ]] && ok=1 ;;
+      MTU|DUMMY|IDLE) [[ "$v" =~ ^[0-9]{1,5}$ ]] && ok=1 ;;
+      DNS) valid_dns_list "$v" && ok=1 ;;
+      ENDPOINT) valid_ip "$v" && ok=1 ;;
+      SERVER_PUB) [[ "$v" =~ ^[A-Za-z0-9+/=]{1,64}$ ]] && ok=1 ;;
+      DEFP) [[ "$v" =~ $WGOBF_PRESET_RE ]] && ok=1 ;;
+      ROUTE) [[ "$v" =~ ^(direct|warp|xray(:[^|[:space:][:cntrl:]]+)?|exits(:[A-Za-z0-9_]{1,6})?)$ ]] && ok=1 ;;
+      P_*) [[ "${k#P_}" =~ $WGOBF_PRESET_RE && "$v" =~ ^[A-Za-z0-9|]{1,320}$ ]] && ok=1 ;;
+      C_*) [[ "${k#C_}" =~ ^[A-Za-z0-9_-]{1,32}$ && "$v" =~ $WGOBF_PRESET_RE ]] && ok=1 ;;
+    esac
+    if (( ok )); then seen+="$k "; printf '%s\n' "$l"; else n=$((n + 1)); fi
+  done < "$1" > "$2"
+  for k in PORT WG_PORT KEY NET ENDPOINT SERVER_PUB; do [[ "$seen" == *" $k "* ]] || miss+=" $k"; done
+  [[ -z "$miss" ]] || { err "В настройках обфускатора из бэкапа нет верных значений:$miss"; return 1; }
+  (( n )) && warn "Настройки обфускатора из бэкапа: неверных строк пропущено — $n"
+  return 0
+}
+
+# Проверить обфускатор из бэкапа, ничего не меняя на сервере: готовые state и
+# wgobf0.conf — в каталог $2.
+_wgobf_restore_check() {  # <бэкап>/wgobf каталог
+  local src="$1" dir="$2" name
+  [[ -f "$src/etc/${WGOBF_STATE##*/}" && -f "$src/$WGOBF_IF.conf" ]] \
+    || { err "В бэкапе нет настроек обфускатора"; return 1; }
+  _wgobf_state_clean "$src/etc/${WGOBF_STATE##*/}" "$dir/state" || return 1
+  cp "$src/$WGOBF_IF.conf" "$dir/$WGOBF_IF.conf" || return 1
+  # Хуки wgobf0 пишет только Тулза: чужие команды из бэкапа — прочь, свои — на место
+  _wgobf_hooks_reset "$dir/$WGOBF_IF.conf" || return 1
+  # Имя клиента — каталог его комплекта и строка в установщике
+  while IFS= read -r name; do
+    [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || { err "В $WGOBF_IF.conf из бэкапа — недопустимое имя клиента"; return 1; }
+  done < <(sed -n 's/^# client=//p' "$dir/$WGOBF_IF.conf")
+}
+
+# Комплекты клиентов: из бэкапа — только ключи, файлы собираются заново.
+# В комплекте есть install-linux.sh, который запускают от root, — чужой не берём.
+_wgobf_restore_bundles() {  # <бэкап>/wgobf/clients
+  local name priv psk
+  while IFS= read -r name; do
+    [[ -f "$1/$name/wg.conf" ]] || continue
+    priv=$(sed -nE 's/^PrivateKey = ([A-Za-z0-9+/=]{1,64})\r?$/\1/p' "$1/$name/wg.conf" | head -1)
+    psk=$(sed -nE 's/^PresharedKey = ([A-Za-z0-9+/=]{1,64})\r?$/\1/p' "$1/$name/wg.conf" | head -1)
+    [[ -n "$priv" ]] && wgobf_write_bundle "$name" "$priv" "$psk" || warn "Комплект $name не собран"
+  done < <(wgobf_clients)
+  return 0
 }
 
 # Из папки бэкапа (<бэкап>/wgobf): ключи, настройки и клиенты — из бэкапа,
-# служебные файлы — заново текущим кодом.
+# служебные файлы — заново текущим кодом. $2 — каталог с уже проверенными
+# state и wgobf0.conf (_wgobf_restore_check); нет — проверяется здесь.
 wgobf_restore() {
-  local src="$1" port
+  local src="$1" new="${2:-}" port
+  if [[ -z "$new" ]]; then
+    mktmp new -d || return 1
+    _wgobf_restore_check "$src" "$new" || return 1
+  fi
   _wgobf_prepare || return 1
   wgobf_installed && _wgobf_teardown drop
   mkdir -p "$WGOBF_DIR" && chmod 700 "$WGOBF_DIR"
   # Из каталога настроек — только state: конфиг обфускатора и скрипт
   # файрвола wgobf_restart пишет из него заново.
-  [[ -f "$src/etc/${WGOBF_STATE##*/}" ]] || { err "В бэкапе нет настроек обфускатора"; return 1; }
-  install -m 600 "$src/etc/${WGOBF_STATE##*/}" "$WGOBF_STATE"
-  install -m 600 "$src/$WGOBF_IF.conf" "$WGOBF_WG_CONF"
-  # Хуки wgobf0 пишет только Тулза: чужие команды из бэкапа — прочь, свои — на место
-  _wgobf_hooks_reset || return 1
-  if [[ -d "$src/clients" ]]; then
-    mkdir -p "$WGOBF_CLIENTS" && cp -a "$src/clients/." "$WGOBF_CLIENTS/" && chmod 700 "$WGOBF_CLIENTS"
-  fi
+  install -m 600 "$new/state" "$WGOBF_STATE" && install -m 600 "$new/$WGOBF_IF.conf" "$WGOBF_WG_CONF" || return 1
+  [[ -d "$src/clients" ]] && _wgobf_restore_bundles "$src/clients"
   for port in $(wgobf_ports); do
     udp_listening "$port" && warn "UDP $port сейчас занят — обфускатор может не подняться"
   done
