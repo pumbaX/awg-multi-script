@@ -257,12 +257,18 @@ XC = {"outbounds": [{"tag": "sub_a", "protocol": "vless", "settings": {}}, {"tag
                     {"tag": "direct", "protocol": "freedom"}]}
 hdr = base64.b64encode(b"User-Agent: X/1\n").decode()
 setup = (f"mkdir -p \"$XRAY_DIR\"; echo '{json.dumps(XC)}' > \"$XRAY_CONF\"; "
-         f"printf 'URL=https://sub.example/x\\nNAME=Мой\\nEVERY=5\\nHEADERS={hdr}\\nEVIL=$(id)\\nCOUNT=a[$(id)]\\n' > \"$XRAY_DIR/sub.conf\"; "
+         f"printf 'URL=https://sub.example/x\\nNAME=Мой\\nEVERY=5\\nHEADERS={hdr}\\nSKIP=sub_a,sub_b\\nFILTER=RU\\nEVIL=$(id)\\nCOUNT=a[$(id)]\\n' > \"$XRAY_DIR/sub.conf\"; "
          "printf 'URL=file:///etc/shadow\\n' > \"$XRAY_DIR/sub2.conf\"; printf 'sub_a\\tГермания\\n' > \"$XRAY_DIR/sub.list\"; ")
-rc, out, err = restore(before=setup, extra='rm -f "$XRAY_DIR"/sub*; export LC_ALL=C; xray_is_up() { return 0; }; xray_down() { echo "XDOWN $*" >> "$CALLS"; }; ', flags="tunnels")
+# Память — как на небольшом сервере: восстановление не должно в неё упираться
+rc, out, err = restore(before="ulimit -v 1500000; " + setup, extra='rm -f "$XRAY_DIR"/sub*; export LC_ALL=C; xray_is_up() { return 0; }; xray_down() { echo "XDOWN $*" >> "$CALLS"; }; ', flags="tunnels")
 sub = read(ROOT + "/etc/xray/sub.conf") if os.path.exists(ROOT + "/etc/xray/sub.conf") else ""
 chk("подписка Xray восстановлена: адрес, название, заголовки, список", "URL=https://sub.example/x" in sub and "NAME=Мой" in sub
     and "HEADERS=" + hdr in sub and "EVERY=5" in sub and read(ROOT + "/etc/xray/sub.list") == "sub_a\tГермания\n", [sub, out[-900:], err[-300:]])
+chk("…и исключённые серверы с фильтром, без расхода гигабайтов памяти", "SKIP=sub_a,sub_b" in sub and "FILTER=RU" in sub
+    and "rc=0" in out, [sub, out[-900:], err[-300:]])
+libs = "".join(read(p) for p in glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "lib", "*.sh")))
+big = [m for m in re.findall(r"=~[^\n]*?\{\d*,?(\d+)\}", libs) if int(m) >= 1000]
+chk("в регулярках bash нет повторов на тысячи: glibc на них съедает гигабайты", libs and not big, big)
 chk("чужие ключи и адрес не https — нет", "EVIL" not in sub and "COUNT" not in sub and not os.path.exists(ROOT + "/etc/xray/sub2.conf"), sub)
 chk("работающий туннель выключен до замены настроек", "XDOWN quiet" in calls(), calls()[-300:])
 reset(OLD20.replace("PUBALICE=", KEY[0]))

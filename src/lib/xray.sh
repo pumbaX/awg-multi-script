@@ -263,7 +263,7 @@ xray_del_tag() {  # тег
   ok "Выход $1 удалён"
   [[ -n "$(_xsub_tag_id "$1")" ]] && info "Это сервер подписки — при её обновлении он вернётся (насовсем — «Серверы» подписки)"
   (( ${n:-0} )) && info "Его клиенты ($n) — теперь на выходе по умолчанию"
-  _xray_enabled && xray_restart
+  if _xray_enabled; then _xray_apply_restart || return 1; fi
   return 0
 }
 
@@ -272,13 +272,22 @@ xray_mode() { if xray_tun_supported; then echo native; else echo tun2socks; fi; 
 
 _xray_prepare() { py xray-prepare "$XRAY_CONF" "$(xray_mode)" "$XRAY_PEERS"; }
 
+# Настройку поменяли — туннель перезапускается с ней. Не поднялся — она всё
+# равно сохранена, но это не «готово»: бот, панель и CLI покажут ошибку
+_xray_apply_restart() {
+  info "Перезапускаю туннель"
+  xray_restart && return 0
+  err "Изменение сохранено, но туннель Xray с ним не поднялся"
+  return 1
+}
+
 # Выход по умолчанию — для клиентов без своего выхода. Балансировщик выключается.
 xray_main_set() {  # тег
   xray_installed || { err "Xray не установлен"; return 1; }
   xray_tags | grep -qxF "$1" || { err "Выхода $1 нет"; return 1; }
   py xray-main "$XRAY_CONF" "$1" || return 1
   ok "Выход по умолчанию: $1"
-  if _xray_enabled; then info "Перезапускаю туннель"; xray_restart; fi
+  if _xray_enabled; then _xray_apply_restart || return 1; fi
   return 0
 }
 
@@ -307,7 +316,7 @@ xray_client_out() {  # имя тег|default
   # или стал своим; иначе хватает маршрута клиента в xray0
   if [[ "$old" != "$new" && ( "$old" == *"|"* || "$new" == *"|"* ) ]]; then
     _xray_prepare
-    info "Перезапускаю туннель"; xray_restart
+    _xray_apply_restart || return 1
   else
     _tunnel_rules_refresh "$XRAY_PEERS" "$XRAY_IF" "$XRAY_TABLE"
   fi
@@ -353,7 +362,7 @@ xray_client_menu() {
 xray_balancer() {  # стратегия
   py xray-balancer "$XRAY_CONF" "$1" || return 1
   if [[ "$1" == off ]]; then ok "Балансировщик выключен"; else ok "Балансировщик: $1"; fi
-  _xray_enabled && xray_restart
+  if _xray_enabled; then _xray_apply_restart || return 1; fi
   return 0
 }
 
@@ -376,7 +385,7 @@ xray_observatory() {  # url|interval|concurrency значение
     interval) ok "Интервал проверки: $value" ;;
     concurrency) ok "Параллельная проверка: $value" ;;
   esac
-  _xray_enabled && xray_restart
+  if _xray_enabled; then _xray_apply_restart || return 1; fi
   return 0
 }
 
@@ -526,7 +535,7 @@ xray_ru_set() {
     _xray_ru_timer on
     ok "РФ-сайты идут напрямую, базы обновляются раз в неделю"
   fi
-  if _xray_enabled; then info "Перезапускаю туннель"; xray_restart; fi
+  if _xray_enabled; then _xray_apply_restart || return 1; fi
   return 0
 }
 
@@ -1184,7 +1193,7 @@ xray_sub_off() {  # [down]
   log_info "xray: подписка убрана"
   ok "Подписка убрана${gone[*]:+, её серверов: ${#gone[@]}}"
   (( ${moved:-0} )) && info "Клиенты её серверов ($moved) — на выходе по умолчанию"
-  if (( changed )) && _xray_enabled; then info "Перезапускаю туннель"; xray_restart || true; fi
+  if (( changed )) && _xray_enabled; then _xray_apply_restart || return 1; fi
   return 0
 }
 

@@ -274,14 +274,22 @@ fresh()
 out = run(BLOCK + SUB + """
 echo example.com > "$RT_DIR/bad"
 for c in 'xray_balancer random' 'xray_main_set "$(xray_tags | tail -1)"' 'xray_del_tag "$(xray_tags | tail -1)"' xray_restart xray_up; do
-  eval "$c" >/dev/null 2>&1; st "C:$c"; done; rm -f "$XRAY_STATE"; touch "$XRAY_STATE"
+  said=$(eval "$c" 2>&1); rc=$?; st "C:$c"; echo "RC $rc $(grep -c 'Изменение сохранено' <<< "$said")"; done; rm -f "$XRAY_STATE"; touch "$XRAY_STATE"
 xray_down >/dev/null; st OFF; grep "туннель выключен" "$LOG_FILE" | sed 's/^/LOG /'""")
 rows = re.findall("^C:.*", out, re.M)
 chk("смена балансировщика, выхода по умолчанию, удаление выхода, перезапуск при мёртвых выходах — Xray не выключается",
     len(rows) == 5 and all("state=on boot=on fail=notraffic" in x and HELD.search(x) for x in rows), out)
+rcs = re.findall("^RC (\\d+) (\\d+)", out, re.M)
+chk("…и это не «готово»: код ошибки, а у смены настроек — «Изменение сохранено, но не поднялся»",
+    len(rcs) == 5 and all(c != "0" for c, _ in rcs) and [n for _, n in rcs[:3]] == ["1", "1", "1"], out)
 chk("выключил человек — выключен, клиенты напрямую, в журнале видно", "state= boot= fail= " in line("OFF") and VIA0 in line("OFF")
     and "LOG" in out, out)
 
+fresh()
+out = run(BLOCK + SUB + """
+for c in 'xray_balancer random' 'xray_main_set "$(xray_tags | tail -1)"' 'xray_balancer off'; do
+  eval "$c" >/dev/null 2>&1; echo "RC $?"; done""")
+chk("рабочий туннель: смена настроек — «готово»", re.findall("^RC (\\d+)", out, re.M) == ["0", "0", "0"], out)
 print("── Проба через SOCKS ──")
 PROBE = """n=0; sleep() { echo "SLEEP $1" >&2; }; curl() { local u="${!#}" n; n=$(( $(cat "$RT_DIR/n" 2>/dev/null) + 1 )); echo $n > "$RT_DIR/n"
   echo "ASK $u" >> "$RT_DIR/ask"; if (( n >= OKAT )); then printf 204; else printf 000; return 7; fi; }; """

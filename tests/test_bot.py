@@ -1361,7 +1361,9 @@ async def run():
     async def xray_down_call(*args, **kw):
         if args[:2] == ("xray", "status"):
             return botapi.Result(True, 0, {"installed": True, "up": False, "enabled": True, "tags": ["vl1"],
-                                           "fail": "down", "why": "Xray отверг конфиг (22.12 17:42)"}, "", "")
+                                           "fail": "down", "why": "Xray отверг конфиг (22.12 17:42)"},
+                                 "  Туннель   : ▲ включён, но не запущен\n    Причина: Xray отверг конфиг (22.12 17:42). "
+                                 "Тулза сама пробует вернуть его раз в 5 минут", "")
         return await real_call(*args, **kw)
     botapi.call = xray_down_call
     try:
@@ -1370,7 +1372,7 @@ async def run():
         botapi.call = real_call
     cbs = [d for _, d in buttons]
     chk("экран Xray: включён, но лежит — причина и «Выключить» с «Перезапустить», без «Включить»",
-        "Xray отверг конфиг" in text and "xr:down" in cbs and "xr:restart" in cbs and "xr:up" not in cbs, [text, cbs])
+        text.count("Xray отверг конфиг") == 1 and "xr:down" in cbs and "xr:restart" in cbs and "xr:up" not in cbs, [text, cbs])
     # WARP (wg, настроен): кнопка «Обновить скаут» и версия сканера в подсказке
     async def warp_call(*args, **kw):
         if args[:2] == ("warp", "status"):

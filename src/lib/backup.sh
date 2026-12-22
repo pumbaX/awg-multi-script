@@ -409,7 +409,9 @@ _restore_xray_subs() {  # каталог Xray из бэкапа
         HWID|HWID_happ|HWID_incy|HWID_v2raytun) _xsub_hwid_ok "$v" || continue ;;
         HWOWN|STAMP|EVERY|UPDATED|CHECKED|COUNT|EXCL|SKIPPED|UP|DOWN|TOTAL|EXPIRE|INTERVAL)
           [[ "$v" =~ ^[0-9]{1,20}$ ]] || continue ;;
-        SKIP) [[ "$v" =~ ^[A-Za-z0-9_.,-]{1,20000}$ ]] || continue ;;
+        # Длину — отдельно: на повторе {1,20000} glibc съедает гигабайты, и
+        # восстановление убивала нехватка памяти
+        SKIP) (( ${#v} <= 20000 )) && [[ "$v" =~ ^[A-Za-z0-9_.,-]+$ ]] || continue ;;
         FILTER) v="${v//[[:cntrl:]\\]/ }"; v="${v:0:500}" ;;
         CUSTOM|HEADERS)
           base64 -d <<< "$v" > "$hin" 2>/dev/null && _xsub_hdr_clean "$hin" "$hout" || continue
