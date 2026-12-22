@@ -53,17 +53,56 @@ dns_state_line() {
 
 # ── Правила ───────────────────────────────────────────────
 # Работают и в служебных скриптах (emit_script).
+# DNAT в 127.0.0.0/8 ядро пропускает только с route_localnet — и включается он
+# только на интерфейсах клиентов: «all» открыл бы локальные службы сервера
+# (127.0.0.1) всем соседям по сети хостера. Интерфейс создан заново — значение
+# ставит udev из DNS_SYSCTL, не поставил — сторож DNS.
+dns_localnet_up() {
+  local i
+  for i in $(dns_ifaces); do
+    ip link show "$i" &>/dev/null || continue
+    [[ "$(cat "/proc/sys/net/ipv4/conf/$i/route_localnet" 2>/dev/null)" == 1 ]] \
+      || sysctl -qw "net.ipv4.conf.$i.route_localnet=1" 2>/dev/null || true
+  done
+}
+
 dns_rules_up() {
   local p i to="$DNS_PROXY_ADDR:$DNS_PROXY_PORT"
-  # DNAT в 127.0.0.0/8 ядро пропускает только с route_localnet (all — для всех интерфейсов)
-  sysctl -qw net.ipv4.conf.all.route_localnet=1 2>/dev/null || true
   for i in $(dns_ifaces); do
+    # Сами клиенты в 127.0.0.0/8 сервера не ходят: перехваченный DNS попадает туда
+    # позже (nat — после mangle). Раньше route_localnet: он без этого правила — дыра
+    ipt_ins -t mangle PREROUTING -i "$i" -d 127.0.0.0/8 -j DROP -m comment --comment "$DNS_TAG"
     for p in udp tcp; do
       ipt_add -t nat PREROUTING -i "$i" -p "$p" --dport 53 -j DNAT --to-destination "$to" -m comment --comment "$DNS_TAG"
       ipt_ins INPUT -i "$i" -d "$DNS_PROXY_ADDR" -p "$p" --dport "$DNS_PROXY_PORT" -j ACCEPT -m comment --comment "$DNS_TAG"
       ipt_add -t mangle PREROUTING -i "$i" -p "$p" --dport 853 -j DROP -m comment --comment "$DNS_TAG"
     done
   done
+  dns_localnet_up
+}
+
+# route_localnet интерфейсов клиентов — в файл (после перезагрузки и при новом
+# awg0). Прежние версии включали «all» — снять, если его не просит кто-то ещё.
+_dns_sysctl_write() {
+  local i old
+  old=$(cat "$DNS_SYSCTL" 2>/dev/null)
+  for i in $(dns_ifaces); do echo "-net.ipv4.conf.$i.route_localnet=1"; done | write_file "$DNS_SYSCTL" 644
+  if [[ "$old" == *"conf.all.route_localnet"* ]]; then _dns_localnet_all_off; fi
+  dns_localnet_up
+}
+_dns_localnet_all_off() {
+  grep -rqsE '^[[:space:]]*-?net[./]ipv4[./]conf[./]all[./]route_localnet[[:space:]]*=[[:space:]]*1' \
+    --exclude="${DNS_SYSCTL##*/}" /etc/sysctl.d /etc/sysctl.conf /usr/lib/sysctl.d && return 0
+  sysctl -qw net.ipv4.conf.all.route_localnet=0 2>/dev/null || true
+}
+# DNS выключен: интерфейсы клиентов — как были
+_dns_localnet_down() {
+  local i
+  _dns_localnet_all_off
+  for i in $(dns_ifaces); do
+    ip link show "$i" &>/dev/null && sysctl -qw "net.ipv4.conf.$i.route_localnet=0" 2>/dev/null
+  done
+  return 0
 }
 
 # Снимает и правила прежних версий — они ставились без метки.
@@ -83,13 +122,19 @@ dns_rules_down() {
   fi
 }
 
-# Перехват на месте на всех интерфейсах клиентов (после обновления со старой
-# версии правил wgobf0 нет — сторож их доставит)
+# Перехват на месте на всех интерфейсах клиентов — все правила dns_rules_up:
+# пропал один запрет DoT или TCP — часть запросов шла бы открыто
 dns_rules_ok() {
-  local i
+  local i p to="$DNS_PROXY_ADDR:$DNS_PROXY_PORT"
   for i in $(dns_ifaces); do
-    iptables -t nat -C PREROUTING -i "$i" -p udp --dport 53 -j DNAT \
-      --to-destination "$DNS_PROXY_ADDR:$DNS_PROXY_PORT" -m comment --comment "$DNS_TAG" 2>/dev/null || return 1
+    iptables -t mangle -C PREROUTING -i "$i" -d 127.0.0.0/8 -j DROP -m comment --comment "$DNS_TAG" 2>/dev/null || return 1
+    for p in udp tcp; do
+      iptables -t nat -C PREROUTING -i "$i" -p "$p" --dport 53 -j DNAT --to-destination "$to" -m comment --comment "$DNS_TAG" 2>/dev/null \
+        && iptables -C INPUT -i "$i" -d "$DNS_PROXY_ADDR" -p "$p" --dport "$DNS_PROXY_PORT" -j ACCEPT -m comment --comment "$DNS_TAG" 2>/dev/null \
+        && iptables -t mangle -C PREROUTING -i "$i" -p "$p" --dport 853 -j DROP -m comment --comment "$DNS_TAG" 2>/dev/null || return 1
+    done
+    [[ "$(cat "/proc/sys/net/ipv4/conf/$i/route_localnet" 2>/dev/null)" != 0 \
+       || "$(cat /proc/sys/net/ipv4/conf/all/route_localnet 2>/dev/null)" == 1 ]] || return 1
   done
 }
 
@@ -104,13 +149,9 @@ dns_ufw_allow() {
   done
 }
 
-# Точка входа awg-dns-persist.service: ждёт awg0 и ставит правила.
-dns_persist_run() {
-  local i
-  for i in $(seq 1 30); do ip link show "$AWG_IF" &>/dev/null && break; sleep 2; done
-  ip link show "$AWG_IF" &>/dev/null || { echo "awg-dns-persist: $AWG_IF не появился за 60 с" >&2; exit 1; }
-  dns_rules_up
-}
+# Точка входа awg-dns-persist.service: правила — до awg0 (интерфейса они не
+# требуют), иначе первые запросы клиентов после загрузки уходили бы открыто.
+dns_persist_run() { dns_rules_up; }
 
 # Точка входа таймера awg-dns-healthcheck.
 dns_health_run() {
@@ -132,14 +173,14 @@ dns_health_run() {
 }
 
 _dns_emit_helpers() {
-  local common=(AWG_IF WGOBF_IF DNS_TAG DNS_PROXY_ADDR DNS_PROXY_PORT ipt_add ipt_ins dns_ifaces dns_rules_up dns_rules_ok)
+  local common=(AWG_IF WGOBF_IF DNS_TAG DNS_PROXY_ADDR DNS_PROXY_PORT ipt_add ipt_ins dns_ifaces dns_localnet_up dns_rules_up dns_rules_ok)
   emit_script "$DNS_PERSIST_SCRIPT" 'dns_persist_run' "${common[@]}" dns_persist_run || return 1
   emit_script "$DNS_HEALTH_SCRIPT" 'dns_health_run' "${common[@]}" DNS_HEALTH_LOG dns_health_run || return 1
   write_unit awg-dns-persist.service <<EOF
 [Unit]
 Description=AWG Toolza — перехват DNS клиентов в dnscrypt-proxy
-After=network-online.target awg-quick@awg0.service $DNS_UNIT
-Wants=network-online.target
+After=network-pre.target netfilter-persistent.service ufw.service firewalld.service
+Before=awg-quick@awg0.service wg-quick@$WGOBF_IF.service
 
 [Service]
 Type=oneshot
@@ -252,7 +293,7 @@ dns_install() {  # [force] — включить поверх стороннег�
   dns_rules_down
   dns_rules_up
   dns_ufw_allow
-  echo "net.ipv4.conf.all.route_localnet=1" | write_file "$DNS_SYSCTL" 644
+  _dns_sysctl_write
   _dns_emit_helpers || return 1
   printf 'enabled=true\naddr=%s\nport=%s\ninstalled_at=%s\n' "$DNS_PROXY_ADDR" "$DNS_PROXY_PORT" "$(date +%s)" \
     | write_file "$DNS_PROXY_STATE" 644
@@ -353,6 +394,7 @@ dns_uninstall() {  # [purge] — удалить и пакет
   remove_unit awg-dns-healthcheck.timer awg-dns-healthcheck.service awg-dns-persist.service
   rm -f "$DNS_HEALTH_SCRIPT" "$DNS_PERSIST_SCRIPT" "$DNS_SYSCTL"
   dns_rules_down
+  fw_saved_forget "$DNS_TAG"
   if command -v ufw &>/dev/null; then
     ufw_delete_matching "$DNS_TAG"
     for i in $(dns_ifaces); do
@@ -360,7 +402,7 @@ dns_uninstall() {  # [purge] — удалить и пакет
       ufw delete allow in on "$i" to "$DNS_PROXY_ADDR" port "$DNS_PROXY_PORT" proto tcp &>/dev/null || true
     done
   fi
-  sysctl -qw net.ipv4.conf.all.route_localnet=0 2>/dev/null || true
+  _dns_localnet_down
   systemctl disable --now "$DNS_UNIT" "$DNS_SOCKET" &>/dev/null || true
   if [[ "$purge" == purge ]]; then
     apt-get purge -y -q dnscrypt-proxy &>/dev/null || true

@@ -333,13 +333,18 @@ warp_up() {
   for i in 1 2 3; do
     [[ -n "$(iface_egress_ip "$WARP_IF" 5)" ]] && break
     (( i == 3 )) && {
-      err "Через WARP трафик не идёт — выключаю, клиенты остаются напрямую"
+      if [[ -n "$had" && "$(rt_fail_mode warp)" == block ]]; then err "Через WARP трафик не идёт — клиенты ждут его без интернета (режим «блокировать»)"
+      else err "Через WARP трафик не идёт — выключаю, клиенты остаются напрямую"; fi
       [[ "$be" == wg ]] && info "Попробуй найти рабочий endpoint (warpscout) или импортировать профиль"
       [[ "$be" == wg && -z "$(warp_awg_params)" ]] && info "С российских серверов чистый WireGuard к Cloudflare часто режут — помогает профиль с параметрами AmneziaWG (Jc, Jmin, Jmax)"
       # WARP упал раньше, а health-check включён — он и дальше пробует вернуть его сам
       if [[ -n "$had" ]] && unit_active awg-warp-healthcheck.timer; then
         warp_failover
         info "Health-check продолжит пробовать сам и вернёт WARP, когда Cloudflare ответит"
+      # «Блокировать»: перезапуск не удался — это сбой, а не выключение: клиентов не отпускаем
+      elif [[ -n "$had" && "$(rt_fail_mode warp)" == block ]]; then
+        warp_failover
+        info "Выключи WARP — клиенты пойдут напрямую; включи health-check — он вернёт WARP сам"
       else
         warp_down quiet
       fi
@@ -350,20 +355,33 @@ warp_up() {
   _warp_state_write "$be"
   rm -f "$WARP_STATE.failed"
   [[ "$be" == wg ]] && _warp_autostart_install
+  tunnel_fallen_off warp
+  _tunfail_units || true
   ok "WARP включён: клиентов через туннель — $(grep -c . "$WARP_PEERS" || true)"
   info "SSH и трафик самого сервера идут напрямую"
+}
+
+# Остановить WARP, не выключая: warp0 нет, а состояние и автозапуск остаются —
+# «блокировать» держит клиентов, пока warp_up поднимает его снова. usque — при
+# любом бэкенде: после смены бэкенда прежняя служба возвращала бы свой warp0.
+_warp_halt() {
+  rt_down "$WARP_IF" "$WARP_TABLE"
+  systemctl stop awg-usque.service awg-warp.service &>/dev/null || true
+  ip link del "$WARP_IF" &>/dev/null || true
+}
+_warp_autostart_off() { systemctl disable awg-usque.service awg-warp.service &>/dev/null || true; }
+
+# Перезапуск: был включён — остаётся включённым и при неудаче (как упавший)
+warp_restart() {
+  if [[ -f "$WARP_STATE" ]]; then _warp_halt; else warp_down quiet; fi
+  warp_up
 }
 
 warp_down() {
   # Состояние — раньше маршрутов: в режиме «блокировать» rt_down иначе удержал бы клиентов
   rm -f "$WARP_STATE"
-  rt_down "$WARP_IF" "$WARP_TABLE"
-  if [[ "$(warp_backend)" == usque ]]; then
-    systemctl stop awg-usque.service &>/dev/null || true
-    systemctl disable awg-usque.service &>/dev/null || true
-  fi
-  ip link del "$WARP_IF" &>/dev/null || true
-  systemctl disable awg-warp.service &>/dev/null || true
+  _warp_halt
+  _warp_autostart_off
   rm -f "$WARP_STATE" "$WARP_STATE.failed"
   [[ "${1:-}" == quiet ]] || ok "WARP выключен — клиенты идут напрямую"
 }
@@ -382,9 +400,9 @@ warp_failover() {
   rt_down "$WARP_IF" "$WARP_TABLE"
   # usque держит warp0 сам: гасим службу, иначе warp_is_up остаётся истинным,
   # warp_up отвечает «уже включён», а хук usque при реконнекте вернёт правила.
-  if [[ "$(cat "$WARP_BACKEND_FILE" 2>/dev/null)" == usque ]]; then systemctl stop awg-usque.service 2>/dev/null
-  else ip link del "$WARP_IF" 2>/dev/null; fi
-  echo failed > "$WARP_STATE.failed"
+  [[ "$(cat "$WARP_BACKEND_FILE" 2>/dev/null)" == usque ]] && systemctl stop awg-usque.service 2>/dev/null
+  ip link del "$WARP_IF" 2>/dev/null
+  if [[ -f "$WARP_STATE" ]]; then echo failed > "$WARP_STATE.failed"; fi
 }
 
 # Автопилот: WARP молчит — другой узел той же страны (awg2 api warp endpoint auto:
@@ -409,6 +427,8 @@ _warp_autopilot() {
 
 warp_health_recover() {
   local r="$WARP_HEALTH_RETRY" n i src
+  # Автопилот искал узел минуты — за это время WARP могли выключить
+  [[ -f "$WARP_STATE" ]] || return 0
   n=$(( $(cat "$r" 2>/dev/null || echo 0) + 1 ))
   echo "$n" > "$r"
   (( n <= 10 || n % 5 == 0 )) || return 0
@@ -419,6 +439,7 @@ warp_health_recover() {
     # usque поднимает warp0 и маршруты клиентов сам, когда достучится до Cloudflare
     systemctl start awg-usque.service 2>/dev/null || return 0
     for i in {1..15}; do ip link show "$WARP_IF" &>/dev/null && break; sleep 1; done
+    [[ -f "$WARP_STATE" ]] || { systemctl stop awg-usque.service 2>/dev/null; ip link del "$WARP_IF" 2>/dev/null; return 0; }
     if ! { ip link show "$WARP_IF" &>/dev/null && warp_ping; }; then warp_failover; return 0; fi
   else
     WARP_NO_RT=1 warp_wg_bringup 2>/dev/null || return 0
@@ -428,6 +449,8 @@ warp_health_recover() {
       _warp_autopilot || true
       return 0
     fi
+    # Пока пинговали, WARP выключили или включили другой туннель — клиентов не уводим
+    if [[ ! -f "$WARP_STATE" || -n "$(tunnel_conflict warp)" ]]; then ip link del "$WARP_IF" 2>/dev/null; return 0; fi
     src=$(ip -4 -o addr show dev "$WARP_IF" 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}')
     rt_up "$WARP_IF" "$WARP_TABLE" "$WARP_PEERS" "$src" || { warp_failover; return 0; }
   fi
@@ -928,7 +951,10 @@ warp_set_backend() {  # wg|usque — с установкой, если нужн�
   [[ "$target" == "$cur" ]] && { ok "Бэкенд уже $cur"; return 0; }
   if [[ "$target" == wg ]] && ! warp_wg_possible; then err "Нет модуля ядра wireguard"; return 1; fi
   if [[ "$target" == usque ]] && ! warp_usque_possible; then err "usque здесь не работает (нет /dev/net/tun или архитектура)"; return 1; fi
-  warp_is_up && { was_up=1; warp_down quiet; }
+  # Включённый (и упавший) — остановить вместе со службой прежнего бэкенда:
+  # иначе usque поднимал бы свой warp0 рядом с новым
+  if [[ -f "$WARP_STATE" ]]; then was_up=1; _warp_halt; _warp_autostart_off
+  elif warp_is_up; then was_up=1; warp_down quiet; fi
   echo "$target" | write_file "$WARP_BACKEND_FILE" 644
   if ! "warp_${target}_install"; then
     err "Установка $target не удалась — возвращаю $cur"

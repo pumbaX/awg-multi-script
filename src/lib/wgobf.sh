@@ -193,7 +193,7 @@ wgobf_client_pub() {
 # интерфейса у хостера после перезагрузки ничего не ломает.
 wgobf_fw_run() {
   local t net wg_port
-  for t in filter nat; do ipt_del_tagged "$t" "$WGOBF_TAG"; ip6t_del_tagged "$t" "$WGOBF_TAG"; done
+  for t in filter nat mangle; do ipt_del_tagged "$t" "$WGOBF_TAG"; ip6t_del_tagged "$t" "$WGOBF_TAG"; done
   [[ "${1:-}" == up ]] || return 0
   net=$(wgobf_get NET); wg_port=$(wgobf_get WG_PORT)
   [[ -n "$net" && -n "$wg_port" ]] || { echo "wgobf-fw: в $WGOBF_STATE нет NET/WG_PORT" >&2; return 1; }
@@ -201,6 +201,9 @@ wgobf_fw_run() {
   iptables -t nat -A POSTROUTING -s "$net" ! -o "$WGOBF_IF" -j MASQUERADE -m comment --comment "$WGOBF_TAG" || return 1
   iptables -I FORWARD 1 -i "$WGOBF_IF" -j ACCEPT -m comment --comment "$WGOBF_TAG" || return 1
   iptables -I FORWARD 1 -o "$WGOBF_IF" -j ACCEPT -m comment --comment "$WGOBF_TAG" || return 1
+  # Метаданные облака (169.254.169.254) — не для клиентов: там бывают ключи и пароли хостера
+  iptables -t mangle -I PREROUTING 1 -i "$WGOBF_IF" -d 169.254.0.0/16 -j DROP -m comment --comment "$WGOBF_TAG" \
+    || echo "wgobf-fw: запрет 169.254.0.0/16 не встал" >&2
   # Порт WireGuard — только для обфускатора, который ходит через lo. WireGuard
   # слушает и IPv6 — там он тоже закрыт (нет ip6tables — нет и правила)
   iptables -I INPUT 1 -p udp --dport "$wg_port" ! -i lo -j DROP -m comment --comment "$WGOBF_TAG" || return 1
@@ -1806,7 +1809,7 @@ _wgobf_restore_bundles() {  # <бэкап>/wgobf/clients
 # служебные файлы — заново текущим кодом. $2 — каталог с уже проверенными
 # state и wgobf0.conf (_wgobf_restore_check); нет — проверяется здесь.
 wgobf_restore() {
-  local src="$1" new="${2:-}" port
+  local src="$1" new="${2:-}" port why
   if [[ -z "$new" ]]; then
     mktmp new -d || return 1
     _wgobf_restore_check "$src" "$new" || return 1
@@ -1817,13 +1820,17 @@ wgobf_restore() {
   # Из каталога настроек — только state: конфиг обфускатора и скрипт
   # файрвола wgobf_restart пишет из него заново.
   install -m 600 "$new/state" "$WGOBF_STATE" && install -m 600 "$new/$WGOBF_IF.conf" "$WGOBF_WG_CONF" || return 1
+  # IPv6 в туннеле из бэкапа здесь не годится (нет IPv6 у сервера или включено
+  # «РФ мимо VPN» — по IPv6 клиенты обходили бы его) — выключить до сборки комплектов
+  if [[ "$(wgobf_get IPV6)" == 1 ]] && ! why=$(wgobf_ipv6_why); then
+    _wgobf_conf_v6 off | write_file "$WGOBF_WG_CONF.v6" 600 && mv -f "$WGOBF_WG_CONF.v6" "$WGOBF_WG_CONF" || return 1
+    wgobf_unset IPV6
+    warn "IPv6 в туннеле из бэкапа выключен: $why"
+  fi
   [[ -d "$src/clients" ]] && _wgobf_restore_bundles "$src/clients"
   for port in $(wgobf_ports); do
     udp_listening "$port" && warn "UDP $port сейчас занят — обфускатор может не подняться"
   done
-  # IPv6 из бэкапа, а у этого сервера его нет — wgobf0 поднимется, у клиентов будет только IPv4
-  [[ "$(wgobf_get IPV6)" == 1 ]] && ! wgobf_ipv6_why >/dev/null \
-    && warn "IPv6 в туннеле из бэкапа здесь не заработает: $(wgobf_ipv6_why)"
   wgobf_restart || { err "WG + обфускатор восстановлен, но не запустился"; return 1; }
   _wgobf_ufw_open_all
   ufw_forward_accept

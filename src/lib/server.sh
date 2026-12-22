@@ -209,10 +209,33 @@ setup_autostart() {
 S_PROFILE=lite S_PROTO=2.0 S_REGION=world S_DNS="1.1.1.1, 1.0.0.1" MTU=1280
 S_NET="" S_PORT="" S_ENDPOINT_DOMAIN="" S_FIRST_CLIENT="" S_ENDPOINT_V6=0
 
+# Служба метаданных облака (169.254.169.254) отдаёт любому, кто спросил с адреса
+# сервера, его user-data и временные ключи — клиентам VPN она закрыта. «|| true»:
+# не встало это правило — не повод не поднять awg0.
+META_UP="iptables -t mangle -C PREROUTING -i awg0 -d 169.254.0.0/16 -j DROP 2>/dev/null || iptables -t mangle -I PREROUTING -i awg0 -d 169.254.0.0/16 -j DROP || true"
+META_DOWN="iptables -t mangle -D PREROUTING -i awg0 -d 169.254.0.0/16 -j DROP 2>/dev/null || true"
+
 _postup_lines() {
   local net="$1" dev="$2"
-  echo "PostUp = echo 1 > /proc/sys/net/ipv4/ip_forward; iptables -t nat -C POSTROUTING -s $net -o $dev -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s $net -o $dev -j MASQUERADE; iptables -C FORWARD -i awg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD -i awg0 -j ACCEPT; iptables -C FORWARD -o awg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD -o awg0 -j ACCEPT"
-  echo "PostDown = iptables -t nat -D POSTROUTING -s $net -o $dev -j MASQUERADE 2>/dev/null || true; iptables -D FORWARD -i awg0 -j ACCEPT 2>/dev/null || true; iptables -D FORWARD -o awg0 -j ACCEPT 2>/dev/null || true"
+  echo "PostUp = echo 1 > /proc/sys/net/ipv4/ip_forward; iptables -t nat -C POSTROUTING -s $net -o $dev -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s $net -o $dev -j MASQUERADE; iptables -C FORWARD -i awg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD -i awg0 -j ACCEPT; iptables -C FORWARD -o awg0 -j ACCEPT 2>/dev/null || iptables -I FORWARD -o awg0 -j ACCEPT; $META_UP"
+  echo "PostDown = iptables -t nat -D POSTROUTING -s $net -o $dev -j MASQUERADE 2>/dev/null || true; iptables -D FORWARD -i awg0 -j ACCEPT 2>/dev/null || true; iptables -D FORWARD -o awg0 -j ACCEPT 2>/dev/null || true; $META_DOWN"
+}
+
+# awg0.conf прежних версий и из старых бэкапов — без запрета метаданных: дописать
+# в конец своих же строк PostUp/PostDown. Чужие (правленые руками) не трогать.
+# 0 — запрет в файле есть.
+conf_meta_sync() {
+  [[ -f "$SERVER_CONF" ]] || return 1
+  grep -qF -- "$META_UP" "$SERVER_CONF" && return 0
+  local up="iptables -I FORWARD -o awg0 -j ACCEPT" down="iptables -D FORWARD -o awg0 -j ACCEPT 2>/dev/null || true" new
+  grep -qE "^PostUp = .*; iptables -C FORWARD -o awg0 -j ACCEPT 2>/dev/null \|\| $up\$" "$SERVER_CONF" || return 1
+  # Через переменную: оборванный awk не должен оставить пустой awg0.conf
+  new=$(awk -v up="$up" -v down="$down" -v mu="; $META_UP" -v md="; $META_DOWN" '
+    function ends(t) { return length($0) >= length(t) && substr($0, length($0) - length(t) + 1) == t }
+    /^PostUp = / && ends(up) { $0 = $0 mu }
+    /^PostDown = / && ends(down) { $0 = $0 md }
+    { print }' "$SERVER_CONF") && [[ "$new" == *"$META_UP"* ]] || return 1
+  printf '%s\n' "$new" | write_file "$SERVER_CONF" 600
 }
 
 # Клиентский конфиг. $1 файл, $2 приватный ключ, $3 адрес, $4 psk, $5 DNS, $6 MTU,

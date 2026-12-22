@@ -286,12 +286,22 @@ domain_points_here() {
 
 # Доходит ли трафик через SOCKS5. Настоящий запрос наружу: прокси может
 # принимать соединения и никуда их не отправлять. В stdout — код ответа.
+# Пять попыток, адрес чередуется: балансировщик Xray мог отдать запрос мёртвому
+# серверу подписки; пока нет замеров (первые секунды после запуска), leastPing
+# отдаёт запрос первому выходу списка — отказ сразу, пауза длиннее; а сам адрес
+# проверки бывает закрыт у выхода. Вместе — до 33 с: «api xray probe» ждут 40 с.
+# Адреса — здесь, а не в константе: функция вшивается в службу маршрутов.
 socks_probe() {
-  local addr="$1" code opt
+  local addr="$1" code try t opt url at=0
   command -v curl &>/dev/null || return 0
-  for opt in --socks5-hostname --socks5; do
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$opt" "$addr" \
-             http://cp.cloudflare.com/generate_204 2>/dev/null || true)
+  for try in "8 --socks5-hostname http://cp.cloudflare.com/generate_204" \
+             "6 --socks5-hostname https://www.gstatic.com/generate_204" \
+             "5 --socks5 http://cp.cloudflare.com/generate_204" \
+             "5 --socks5-hostname https://www.gstatic.com/generate_204" \
+             "5 --socks5-hostname http://cp.cloudflare.com/generate_204"; do
+    if (( at )); then sleep $(( $(date +%s) - at < 2 ? 3 : 1 )); fi
+    read -r t opt url <<< "$try"; at=$(date +%s)
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$t" "$opt" "$addr" "$url" 2>/dev/null || true)
     [[ "$code" == 204 || "$code" == 200 ]] && return 0
   done
   echo "${code:-нет ответа}"

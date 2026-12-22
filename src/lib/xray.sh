@@ -19,13 +19,23 @@ xray_installed() { [[ -x "$XRAY_BIN" && -f "$XRAY_CONF" ]]; }
 # Сбой включённого Xray: down — Xray не запущен (xray0 нет); notraffic — запущен,
 # но служба маршрутов не дождалась трафика через выход (ссылка устарела, сервер
 # выхода лежит) — клиенты Xray не в туннеле. Пока маршруты ждут (при загрузке до
-# минуты) — не сбой. Пусто и 1 — сбоя нет или Xray выключен.
+# минуты) — не сбой. Пусто и 1 — сбоя нет или Xray выключен. $XRAY_STATE.fail —
+# сбой, записанный при нём самом (что, причина, когда): держится, пока маршруты не
+# встанут, — и на время попыток сторожа, иначе бот слал бы «снова работает» зря.
 xray_fail() {
   [[ -f "$XRAY_STATE" ]] || return 1
+  if [[ -s "$XRAY_STATE.fail" ]] && ! unit_active "$XRAY_ROUTING_UNIT"; then head -1 "$XRAY_STATE.fail"; return 0; fi
   if ! ip link show "$XRAY_IF" &>/dev/null && ! unit_active "$XRAY_UNIT"; then echo down; return 0; fi
   systemctl is-failed --quiet "$XRAY_ROUTING_UNIT" 2>/dev/null && { echo notraffic; return 0; }
   return 1
 }
+# Почему: «причина (когда)»; пусто — сбоя нет или причина не записана
+xray_fail_why() {
+  local f="$XRAY_STATE.fail"
+  xray_fail >/dev/null && [[ -s "$f" ]] || return 0
+  echo "$(sed -n 2p "$f") ($(date -d "@$(sed -n 3p "$f")" '+%d.%m %H:%M' 2>/dev/null))"
+}
+_xray_fail_set() { printf '%s\n%s\n%s\n' "$1" "$2" "$(date +%s)" > "$XRAY_STATE.fail" 2>/dev/null || true; }  # down|notraffic причина
 xray_state_get() { sed -n "s/^$1=//p" "$XRAY_STATE" 2>/dev/null | head -1; }
 xray_tags() {
   [[ -f "$XRAY_CONF" ]] || return 1
@@ -209,7 +219,8 @@ xray_add_link() {  # ссылка
   py xray-add "$XRAY_CONF" <<< "$ob" 2>/dev/null || rc=$?
   (( rc == 3 )) && { err "Выход $tag уже есть"; return 1; }
   (( rc == 0 )) || { err "Не удалось записать конфиг"; return 1; }
-  ok "Выход $tag добавлен и выбран активным"
+  if [[ "$(py xray-balancer-get "$XRAY_CONF" 2>/dev/null || echo off)" != off ]]; then ok "Выход $tag добавлен в балансировщик"
+  else ok "Выход $tag добавлен и выбран активным"; fi
   if xray_is_up; then info "Туннель работает на прежнем выходе — перезапусти его"; fi
 }
 
@@ -252,7 +263,7 @@ xray_del_tag() {  # тег
   ok "Выход $1 удалён"
   [[ -n "$(_xsub_tag_id "$1")" ]] && info "Это сервер подписки — при её обновлении он вернётся (насовсем — «Серверы» подписки)"
   (( ${n:-0} )) && info "Его клиенты ($n) — теперь на выходе по умолчанию"
-  xray_is_up && xray_restart
+  _xray_enabled && xray_restart
   return 0
 }
 
@@ -267,7 +278,7 @@ xray_main_set() {  # тег
   xray_tags | grep -qxF "$1" || { err "Выхода $1 нет"; return 1; }
   py xray-main "$XRAY_CONF" "$1" || return 1
   ok "Выход по умолчанию: $1"
-  if xray_is_up; then info "Перезапускаю туннель"; xray_restart; fi
+  if _xray_enabled; then info "Перезапускаю туннель"; xray_restart; fi
   return 0
 }
 
@@ -342,7 +353,7 @@ xray_client_menu() {
 xray_balancer() {  # стратегия
   py xray-balancer "$XRAY_CONF" "$1" || return 1
   if [[ "$1" == off ]]; then ok "Балансировщик выключен"; else ok "Балансировщик: $1"; fi
-  xray_is_up && xray_restart
+  _xray_enabled && xray_restart
   return 0
 }
 
@@ -365,7 +376,7 @@ xray_observatory() {  # url|interval|concurrency значение
     interval) ok "Интервал проверки: $value" ;;
     concurrency) ok "Параллельная проверка: $value" ;;
   esac
-  xray_is_up && xray_restart
+  _xray_enabled && xray_restart
   return 0
 }
 
@@ -515,7 +526,7 @@ xray_ru_set() {
     _xray_ru_timer on
     ok "РФ-сайты идут напрямую, базы обновляются раз в неделю"
   fi
-  if xray_is_up; then info "Перезапускаю туннель"; xray_restart; fi
+  if _xray_enabled; then info "Перезапускаю туннель"; xray_restart; fi
   return 0
 }
 
@@ -914,7 +925,7 @@ _xray_enabled() { [[ -f "$XRAY_STATE" ]] || xray_is_up; }
 # (сеть недоступна — дальше не пробуем). Работающий туннель перезапускается,
 # только если серверы поменялись.
 _xray_sub_sync() {  # адрес 0|1 варианты [файл своих заголовков]
-  local d res changed gone=() n bad moved="" why="" meta=() f v rc=0 got="" tries=() app=()
+  local d res changed gone=() n bad moved="" why="" meta=() f v rc=0 got="" tries=() app=() sum=""
   XSUB_WHY=""
   mktmp d -d || return 1
   read -r -a tries <<< "${3:-saved}"
@@ -925,7 +936,7 @@ _xray_sub_sync() {  # адрес 0|1 варианты [файл своих за�
     _xsub_fetch "$1" "$2" "$d" "$d/h.$v"; rc=$?
     (( rc == 1 )) && { _xsub_fail "$XSUB_WHY"; return 1; }
     if (( rc == 0 )); then
-      py xray-sub-parse "$d/body" "$d/parsed.json" "$(_xsub_pfx)" 2>"$d/perr" && { got="$v"; break; }
+      py xray-sub-parse "$d/body" "$d/parsed.json" "$(_xsub_pfx)" "$XRAY_CONF" "$(_xsub_all).ids" 2>"$d/perr" && { got="$v"; break; }
       why=$(tail -1 "$d/perr")
     else
       why="$XSUB_WHY"
@@ -950,6 +961,13 @@ _xray_sub_sync() {  # адрес 0|1 варианты [файл своих за�
   [[ -n "$bad" ]] && warn "Этот Xray не принимает серверы: $(paste -sd, <<< "$bad" | sed 's/,/, /g')"
   n=$(_xsub_count "$d/parsed.json") || n=0
   (( n > 0 )) || { _xsub_fail "Ни один сервер подписки не принят этим Xray — обнови Xray (Установить / обновить)"; return 1; }
+  # С этими же серверами туннель недавно не поднялся — работающий по таймеру не
+  # останавливать каждый час заново: снова через 6 часов, когда список сменится или руками
+  sum=$(py xray-sub-hash "$d/parsed.json") || sum=""
+  if [[ -n "${XSUB_AUTO:-}" && -n "$sum" && "$sum" == "$(_xsub_get REJECT)" ]] && xray_is_up && ! xray_fail >/dev/null \
+     && (( $(date +%s) - $(_xsub_num REJECTED) < 21600 )); then
+    _xsub_fail "Туннель с серверами подписки не поднялся (через них не идёт трафик) — оставлены прежние, новая попытка позже"; return 1
+  fi
   mkdir -p "$d/bak" && cp -a "$XRAY_CONF" "$d/bak/config.json" || return 1
   for f in "$XRAY_SUB_LIST" "$XRAY_PEERS" "$XRAY_PEERS.wgobf"; do [[ -f "$f" ]] && cp -a "$f" "$d/bak/"; done
   if ! res=$(py xray-sub-apply "$XRAY_CONF" "$d/parsed.json" "$XRAY_SUB_LIST" "$(_xsub_pfx)"); then
@@ -965,17 +983,22 @@ _xray_sub_sync() {  # адрес 0|1 варианты [файл своих за�
   fi
   if (( changed )) && _xray_enabled; then
     info "Серверы подписки поменялись — перезапускаю туннель"
+    log_info "xray: подписка — серверы поменялись, перезапуск туннеля"
     if ! xray_restart; then
       _xsub_rollback "$d/bak"; _xray_prepare || true
       warn "Туннель с новыми серверами не поднялся — возвращаю прежние"
-      xray_up || true
+      # Запомнить и когда не поднялись оба (сеть, провайдер): туннель на прежних
+      # вернёт сторож, и рвать его ради того же списка каждый час нельзя
+      [[ -n "$sum" ]] && _xsub_set "REJECT=$sum" "REJECTED=$(date +%s)"
+      if ! xray_up; then _xsub_fail "Туннель не поднялся ни с новыми серверами подписки, ни с прежними — Xray остаётся включённым, пробую вернуть прежние раз в 5 минут"; return 1; fi
       _xsub_fail "Туннель с серверами подписки не поднялся (через них не идёт трафик) — оставлены прежние"; return 1
     fi
   fi
   mapfile -t meta < <(py xray-sub-meta "$d/headers")
   write_file "$(_xsub_all)" 600 < "$d/all"
+  write_file "$(_xsub_all).ids" 600 < "$d/all.ids"
   _xsub_set "${meta[@]}" "${app[@]}" "COUNT=$n" "SKIPPED=$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("skipped", 0)))' "$d/parsed.json")" \
-    "UPDATED=$(date +%s)" "CHECKED=$(date +%s)" "ERROR=" \
+    "UPDATED=$(date +%s)" "CHECKED=$(date +%s)" "ERROR=" "REJECT=" "REJECTED=0" \
     "EXCL=$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("excluded", 0)))' "$d/parsed.json")"
   ok "Подписка: серверов $n$( (( changed )) || echo ", без изменений")$( (( $(_xsub_num EXCL) )) && echo ", исключено $(_xsub_num EXCL)")"
   (( ${moved:-0} )) && info "Клиенты ушедших серверов ($moved) — на выходе по умолчанию"
@@ -1104,8 +1127,9 @@ xray_sub_update_all() {
 }
 
 xray_sub_update() {  # [auto] — auto: только если подошёл срок (таймер)
-  local url ins
+  local url ins XSUB_AUTO=""
   xray_installed || { err "Xray не установлен"; return 1; }
+  [[ "${1:-}" == auto ]] && XSUB_AUTO=1
   if ! xray_sub_on; then [[ "${1:-}" == auto ]] && return 0; err "Подписка не задана"; return 1; fi
   if [[ "${1:-}" == auto ]]; then
     touch "$XRAY_DIR/.sub-heal" 2>/dev/null || true
@@ -1155,7 +1179,7 @@ xray_sub_off() {  # [down]
   (( ${#subs[@]} )) && moved=$(_xray_peers_untag "${subs[@]}")
   _xray_prepare || true
   _xsub_forget
-  rm -f "$XRAY_SUB_LIST" "$(_xsub_all)"
+  rm -f "$XRAY_SUB_LIST" "$(_xsub_all)" "$(_xsub_all).ids"
   xray_sub_any || { rm -f "$XRAY_DIR/.sub-heal"; _xray_sub_timer off; }
   log_info "xray: подписка убрана"
   ok "Подписка убрана${gone[*]:+, её серверов: ${#gone[@]}}"
@@ -1368,7 +1392,7 @@ xray_sub_app_menu() {
 
 # ── Маршрутизация (awg-xray-routing.service) ──────────────
 xray_routing_run() {
-  local i nat=""
+  local i nat="" end
   if [[ "${1:-}" == stop ]]; then rt_down "$XRAY_IF" "$XRAY_TABLE"; return 0; fi
   # Inbound tun самого Xray выбирает выход клиента по его адресу — без NAT
   grep -qx 'tun_mode=native' "$XRAY_STATE" 2>/dev/null && nat=nonat
@@ -1376,12 +1400,19 @@ xray_routing_run() {
   ip link show "$XRAY_IF" &>/dev/null || { echo "$XRAY_IF не появился" >&2; return 1; }
   ip addr add "$XRAY_TUN_ADDR" dev "$XRAY_IF" 2>/dev/null || true
   ip link set "$XRAY_IF" up
-  # Мёртвый выход — не повод оставить клиентов без интернета: ждём до
-  # минуты (при загрузке сеть поднимается не сразу), потом идём напрямую.
-  for i in $(seq 1 8); do
-    socks_probe "$XRAY_SOCKS" >/dev/null && { rt_up "$XRAY_IF" "$XRAY_TABLE" "$XRAY_PEERS" "" "$nat"; return; }
+  # Мёртвый выход — не повод оставить клиентов без интернета: ждём около двух
+  # минут (при загрузке сеть поднимается не сразу; служба ждёт 180 с), потом идём напрямую.
+  end=$((SECONDS + ${XRAY_ROUTE_WAIT:-100}))      # XRAY_ROUTE_WAIT — для тестов
+  while true; do
+    if socks_probe "$XRAY_SOCKS" >/dev/null; then
+      rt_up "$XRAY_IF" "$XRAY_TABLE" "$XRAY_PEERS" "" "$nat" || return 1
+      rm -f "$XRAY_STATE.fail"
+      return 0
+    fi
+    (( SECONDS < end )) || break
     sleep 5
   done
+  _xray_fail_set notraffic "через выход трафик не идёт"
   echo "через Xray трафик не идёт — клиенты Xray не переведены в туннель" >&2
   echo "$XRAY_CHECK_HINT (Туннели → Xray → Диагностика)" >&2
   return 1
@@ -1389,7 +1420,7 @@ xray_routing_run() {
 
 _xray_emit_routing() {
   emit_script "$XRAY_ROUTING_SCRIPT" 'xray_routing_run "$@"' XRAY_IF XRAY_TABLE XRAY_PEERS XRAY_STATE \
-    XRAY_TUN_ADDR XRAY_SOCKS XRAY_CHECK_HINT socks_probe "${RT_FUNCS[@]}" xray_routing_run
+    XRAY_TUN_ADDR XRAY_SOCKS XRAY_CHECK_HINT socks_probe _xray_fail_set "${RT_FUNCS[@]}" xray_routing_run
 }
 
 _xray_write_units() {  # режим
@@ -1427,6 +1458,8 @@ ConditionPathExists=$XRAY_STATE
 
 [Service]
 ExecStart=$T2S_BIN --device tun://$XRAY_IF --proxy socks5://$XRAY_SOCKS --loglevel warn
+# Упавший tun2socks поднимается сам, но xray0 — уже новый: маршруты — заново
+ExecStartPost=-/usr/bin/systemctl --no-block restart $XRAY_ROUTING_UNIT
 Restart=always
 RestartSec=3
 
@@ -1459,31 +1492,79 @@ EOF
 }
 
 # ── Включение / выключение ────────────────────────────────
+# Остановить Xray, не выключая: состояние и автозапуск остаются — в режиме
+# «блокировать» клиенты ждут его, а не уходят напрямую.
+_xray_halt() {
+  systemctl stop "$XRAY_ROUTING_UNIT" &>/dev/null || true
+  systemctl stop "$XRAY_TUN_UNIT" "$XRAY_UNIT" &>/dev/null || true
+  systemctl reset-failed "$XRAY_ROUTING_UNIT" "$XRAY_TUN_UNIT" "$XRAY_UNIT" &>/dev/null || true
+  # ExecStop маршрутов уже удержал клиентов — второй раз ни к чему
+  if rt_held "$XRAY_TABLE" && ! rt_table_live "$XRAY_TABLE"; then rt_fw_down "$XRAY_IF"
+  else rt_down "$XRAY_IF" "$XRAY_TABLE"; fi
+  ip link del "$XRAY_IF" &>/dev/null || true
+}
+
+# Не поднялся: был включён (перезапуск, повторное «Включить») — остаётся
+# включённым: «блокировать» держит клиентов, а сторож пробует раз в пять минут.
+# Включали впервые — выключается совсем.
 xray_up() {
-  local mode=native why owners i units
+  local had="" XRAY_WHY="" kind=down
   server_exists || { err "Сначала создай сервер"; return 1; }
   xray_installed || { err "Сначала установи Xray"; return 1; }
   xray_is_up && { info "Xray уже включён"; return 0; }
-  [[ -n "$(xray_tags)" ]] || { err "Нет ни одного выхода — добавь выход ссылкой"; return 1; }
   tunnel_guard xray || return 1
+  [[ -f "$XRAY_STATE" ]] && had=1
+  if _xray_up_run; then
+    rm -f "$XRAY_STATE.fail"
+    log_info "xray: туннель включён"
+    tunnel_fallen_off xray
+    _tunfail_units || true
+    ok "Xray включён ($(xray_state_get tun_mode)): клиентов через туннель — $(grep -c . "$XRAY_PEERS" || true)"
+    return 0
+  fi
+  if [[ -z "$had" ]]; then
+    log_warn "xray: туннель не включился — ${XRAY_WHY:-причина неизвестна}"
+    [[ -f "$XRAY_STATE" ]] || return 1
+    xray_down quiet
+    info "Клиенты остались на прямом маршруте"
+    return 1
+  fi
+  _xray_halt
+  [[ "$XRAY_WHY" != *"трафик не идёт"* ]] || kind=notraffic
+  _xray_fail_set "$kind" "${XRAY_WHY:-не запустился}"
+  # Сторож — единственный, кто вернёт его без человека: сброшен — поставить
+  _tunfail_units || true
+  log_warn "xray: туннель не поднялся — ${XRAY_WHY:-причина неизвестна}; остаётся включённым, пробую вернуть раз в 5 минут"
+  if [[ "$(rt_fail_mode xray)" == block ]]; then
+    warn "Xray остаётся включённым: клиенты ждут его без интернета (режим «блокировать»), сторож пробует вернуть раз в 5 минут"
+    info "Выключи Xray — клиенты пойдут напрямую"
+  else warn "Xray остаётся включённым: клиенты пока идут напрямую, сторож пробует вернуть его раз в 5 минут"; fi
+  return 1
+}
+
+_xray_up_run() {
+  local mode=native why owners i units
+  [[ -n "$(xray_tags)" ]] || { XRAY_WHY="нет ни одного выхода"; err "Нет ни одного выхода — добавь выход ссылкой"; return 1; }
   if ! xray_tun_supported; then
     mode=tun2socks
     info "Эта сборка Xray без inbound tun — xray0 поднимет tun2socks"
-    t2s_install_bin || return 1
+    t2s_install_bin || { XRAY_WHY="не скачался tun2socks"; return 1; }
   fi
   peers_sync "$XRAY_PEERS"; peers_seed "$XRAY_PEERS"
-  py xray-prepare "$XRAY_CONF" "$mode" "$XRAY_PEERS" || { err "Не удалось подготовить конфиг"; return 1; }
+  py xray-prepare "$XRAY_CONF" "$mode" "$XRAY_PEERS" || { XRAY_WHY="конфиг не собрался"; err "Не удалось подготовить конфиг"; return 1; }
   # Прежние версии запускали Xray временными юнитами с теми же именами
   systemctl stop "$XRAY_ROUTING_UNIT" "$XRAY_TUN_UNIT" "$XRAY_UNIT" &>/dev/null || true
   systemctl reset-failed "$XRAY_TUN_UNIT" "$XRAY_UNIT" &>/dev/null || true
   owners=$(xray_port_owners)
   if [[ -n "$owners" ]]; then
+    XRAY_WHY="$XRAY_SOCKS занят другим процессом"
     err "$XRAY_SOCKS уже занят — Xray не запустится:"
     sed 's/^/      /' <<< "$owners"
     info "Если это забытый ручной запуск: pkill -f 'xray run'"
     return 1
   fi
   if ! why=$(xray_test); then
+    XRAY_WHY="Xray отверг конфиг"
     err "Xray отверг конфиг:"
     sed 's/^/      /' <<< "$why"
     info "Разбор по выходам — «Диагностика»"
@@ -1497,27 +1578,28 @@ xray_up() {
   systemctl start "${units[@]}" &>/dev/null
   for i in $(seq 1 20); do ip link show "$XRAY_IF" &>/dev/null && break; sleep 0.5; done
   if ! unit_active "$XRAY_UNIT" || ! ip link show "$XRAY_IF" &>/dev/null; then
+    XRAY_WHY="Xray не поднял $XRAY_IF"
     err "Xray не поднял $XRAY_IF: journalctl -u $XRAY_UNIT -n 30"
-    xray_down quiet
     return 1
   fi
   info "Проверяю, идёт ли трафик через Xray..."
   if ! why=$(socks_probe "$XRAY_SOCKS"); then
-    err "Через Xray трафик не идёт (ответ: $why) — туннель не включаю"
+    XRAY_WHY="через выход трафик не идёт (ответ: $why)"
+    err "Через Xray трафик не идёт (ответ: $why)"
     info "${XRAY_CHECK_HINT^}"
-    info "Клиенты остались на прямом маршруте"
-    xray_down quiet
     return 1
   fi
-  systemctl start "$XRAY_ROUTING_UNIT" || { err "Маршруты не применились: journalctl -u $XRAY_ROUTING_UNIT"; xray_down quiet; return 1; }
+  systemctl start "$XRAY_ROUTING_UNIT" || { XRAY_WHY="маршруты не применились"; err "Маршруты не применились: journalctl -u $XRAY_ROUTING_UNIT"; return 1; }
   systemctl enable "${units[@]}" "$XRAY_ROUTING_UNIT" &>/dev/null
-  ok "Xray включён ($mode): клиентов через туннель — $(grep -c . "$XRAY_PEERS" || true)"
+  return 0
 }
 
 xray_down() {
   # Состояние — раньше остановки: ExecStop маршрутов в режиме «блокировать»
   # иначе удержал бы клиентов, а ConditionPathExists не даст Xray стартовать
-  rm -f "$XRAY_STATE"
+  # В журнал — и кто выключил: «сам выключился» иначе не разобрать
+  [[ -f "$XRAY_STATE" ]] && log_info "xray: туннель выключен (${FUNCNAME[1]:-?})"
+  rm -f "$XRAY_STATE" "$XRAY_STATE.fail"
   systemctl stop "$XRAY_ROUTING_UNIT" &>/dev/null || true
   systemctl disable "$XRAY_ROUTING_UNIT" "$XRAY_TUN_UNIT" "$XRAY_UNIT" &>/dev/null || true
   systemctl stop "$XRAY_TUN_UNIT" "$XRAY_UNIT" &>/dev/null || true
@@ -1527,7 +1609,13 @@ xray_down() {
   [[ "${1:-}" == quiet ]] || ok "Xray выключен — клиенты идут напрямую"
 }
 
-xray_restart() { xray_down quiet; xray_up; }
+# Перезапуск: включённый остаётся включённым и при неудаче (xray_up)
+xray_restart() {
+  # Работает без файла состояния (стёрт) — всё равно включён: перезапуск не выключает
+  if [[ ! -f "$XRAY_STATE" ]] && xray_is_up; then echo active | write_file "$XRAY_STATE" 644; fi
+  if [[ -f "$XRAY_STATE" ]]; then _xray_halt; else xray_down quiet; fi
+  xray_up
+}
 
 xray_remove() {
   read_confirm "${R}  Удалить Xray (бинарь, конфиг с выходами, службы)? (введи yes): ${N}" || return 0
@@ -1545,11 +1633,12 @@ xray_uninstall() {
 
 # ── Статус и диагностика ──────────────────────────────────
 xray_status() {
-  local n total name tag fail t gone
+  local n total name tag fail t gone why=""
   if ! xray_installed; then echo -e "  Xray      : ${D}○ не установлен${N}"; return 0; fi
   _xray_facts
   echo -e "  Версия    : $(xray_version)"
   fail=$(xray_fail)
+  if [[ -n "$fail" ]]; then why=$(xray_fail_why); fi
   if [[ "$fail" == notraffic ]]; then
     echo -e "  Туннель   : ${R}▲ включён, но через выход трафик не идёт${N} — клиенты Xray не в туннеле"
     echo -e "  ${D}  ${XRAY_CHECK_HINT^}${N}"
@@ -1562,6 +1651,7 @@ xray_status() {
   else
     echo -e "  Туннель   : ${D}○ выключен${N}"
   fi
+  [[ -z "$why" ]] || echo -e "  ${D}  Причина: $why. Тулза сама пробует вернуть его раз в 5 минут${N}"
   if (( ${#_XF_TAGS[@]} > 6 )); then
     echo -e "  Выходы    : ${W}${#_XF_TAGS[@]}${N} ${D}($(printf '%s\n' "${_XF_TAGS[@]}" | grep -cE '^sub[2-9]?_') из подписок)${N}"
   else echo -e "  Выходы    : ${W}${_XF_TAGS[*]:-нет}${N}"; fi
@@ -1592,12 +1682,13 @@ xray_status() {
 # XRAY_CHECK_URL (реальная задержка), до сервера — TCP (пинг); по 8 разом.
 # Итог — в $XRAY_DIR/check.tsv: «тег, мс через выход (0 — не ответил), мс TCP
 # (0 — не соединился), когда»; статус показывает его у выходов. auto — не чаще
-# раза в 50 минут (таймер подписки). XRAY_CHECK_BASE — первый порт (тесты).
+# раза в 50 минут (таймер подписки), но сразу, если серверы с тех пор менялись.
+# XRAY_CHECK_BASE — первый порт (тесты).
 xray_check() {  # [auto] [ТЕГ…]
-  local auto=0 f="$XRAY_DIR/check.tsv" d base pid="" i try now all ok=0 tag ms best="" bms=0 dead=() nm
+  local auto=0 f="$XRAY_DIR/check.tsv" d base last pid="" i try now all ok=0 tag ms best="" bms=0 dead=() nm bal
   [[ "${1:-}" == auto ]] && { auto=1; shift; }
   if ! xray_installed; then (( auto )) && return 0; err "Xray не установлен"; return 1; fi
-  if (( auto )) && [[ -f "$f" ]] && (( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) < 3000 )); then return 0; fi
+  if (( auto )) && [[ -f "$f" && ! "$XRAY_CONF" -nt "$f" ]] && (( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) < 3000 )); then return 0; fi
   mktmp d -d || return 1
   for try in 1 2 3; do
     base=${XRAY_CHECK_BASE:-$(( 41000 + RANDOM % 15000 ))}
@@ -1605,12 +1696,15 @@ xray_check() {  # [auto] [ТЕГ…]
     if [[ ! -s "$d/map" ]]; then (( auto )) || info "Выходов нет — проверять нечего"; return 0; fi
     "$XRAY_BIN" run -c "$d/c.json" > "$d/xlog" 2>&1 &
     pid=$!
-    for i in $(seq 1 30); do
+    # Ждём последний вход, а не первый: с сотней выходов на слабом VPS Xray
+    # запускается не мгновенно, и ещё не открытые входы сошли бы за «не отвечает»
+    last=$(tail -1 "$d/map" | cut -f2)
+    for i in $(seq 1 100); do
       kill -0 "$pid" 2>/dev/null || break
-      grep -q . < <(ss -ltnH "sport = :$base" 2>/dev/null) && break
-      sleep 0.1
+      if (: < "/dev/tcp/127.0.0.1/$last") 2>/dev/null; then break 2; fi
+      sleep 0.2
     done
-    kill -0 "$pid" 2>/dev/null && break
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
     pid=""
   done
   if [[ -z "$pid" ]]; then err "Xray для проверки не запустился: $(tail -1 "$d/xlog" 2>/dev/null)"; return 1; fi
@@ -1635,6 +1729,12 @@ xray_check() {  # [auto] [ТЕГ…]
   if (( ok )); then ok "Отвечают $ok из $all, быстрее всех — $best ($bms мс)"
   else err "Не отвечает ни один выход из $all"; fi
   (( ${#dead[@]} )) && warn "Не отвечают: $(printf '%s, ' "${dead[@]:0:8}" | sed 's/, $//')$( (( ${#dead[@]} > 8 )) && echo " и ещё $(( ${#dead[@]} - 8 ))")"
+  # random и roundRobin отдают соединения всем выходам подряд, и неживым тоже
+  if (( ok && ${#dead[@]} )); then
+    bal=$(py xray-balancer-get "$XRAY_CONF" 2>/dev/null)
+    [[ "$bal" == random || "$bal" == roundRobin ]] \
+      && warn "Балансировщик $bal отдаёт клиентов и неотвечающим выходам — сайты будут открываться через раз. Переключи его на leastPing: он выбирает только живые"
+  fi
   return 0
 }
 

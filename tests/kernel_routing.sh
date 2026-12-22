@@ -18,6 +18,7 @@ WARP_PEERS="$T/warp.peers"; echo "10.23.45.2" > "$WARP_PEERS"
 WARP_STATE="$T/warp.state"; touch "$WARP_STATE"; XRAY_STATE="$T/xray.state"; EXITS_STATE="$T/exits.state"; XRAY_PEERS="$T/xray.peers"
 TUNFAIL_CONF="$T/tunnel-fail.conf"; TUNFAIL_LOG="$T/tunfail.log"; WGOBF_STATE="$T/wgobf"; VKBLOCK_CONF="$T/vk.conf"
 RUDIRECT_DIR="$T/rud"; RUDIRECT_CONF="$RUDIRECT_DIR/rudirect.conf"; RUDIRECT_USER="$T/user"; RUDIRECT_LOG="$T/rud.log"
+TUNFAIL_RUN="$T/tunfail"; NETWORKD_DROPIN="$T/networkd.conf"; DNS_SYSCTL="$T/dns.sysctl"; FW_SAVED_DIR="$T/iptables"
 DIAG_FWD=/proc/sys/net/ipv4/ip_forward
 ipt_add() { :; }; ipt_ins() { :; }; ipt_del() { :; }; ipt_del_grep() { :; }; ipt_del_tagged() { :; }
 systemctl() { return 1; }
@@ -221,6 +222,36 @@ rt_up tun0 100 -
 ok "поднят tun2socks — удержание WARP снято, клиент в tun0" '! grep -q "lookup 200" <<< "$(ip rule show)" && [[ "$(rg 1.1.1.1 10.23.45.2)" == *"dev tun0"* ]]'
 tunfail_guard_run >/dev/null
 ok "сторож при живом tun2socks WARP не держит" '! grep -q "lookup 200" <<< "$(ip rule show)"'
+rt_down tun0 100; ip link del tun0
+
+echo "── правила клиентов пропали или меняются на ходу ──"
+rm -f "$TUNFAIL_CONF"; touch "$WARP_STATE"; mkwarp
+for i in $(seq 1 300); do echo "10.77.$((i / 200)).$((i % 200 + 1))"; done > "$WARP_PEERS"; echo "10.23.45.2" >> "$WARP_PEERS"
+rt_up warp0 200 "$WARP_PEERS"
+ip rule flush; ip rule add lookup main priority 32766; ip rule add lookup default priority 32767   # как systemd-networkd при перезапуске
+ok "правила снёс systemd-networkd — клиент WARP пошёл бы с адреса сервера" '[[ "$(rg 1.1.1.1 10.23.45.2)" == *"dev eth0"* ]]'
+tunfail_guard_run >/dev/null
+ok "сторож вернул правила и в режиме «напрямую»" \
+  '[[ "$(rg 1.1.1.1 10.23.45.2)" == *"dev warp0"* ]] && (( $(ip rule show | grep -c "lookup 200") == 301 ))'
+ok "…и правило «к клиентам — по main»" 'grep -q "to 10.23.45.0/24 lookup main" <<< "$(ip rule show)"'
+ip monitor rule > "$T/mon" 2>/dev/null & M=$!; sleep 0.3
+echo "10.23.45.3" >> "$WARP_PEERS"; rt_up warp0 200 "$WARP_PEERS"; sleep 0.3; kill "$M" 2>/dev/null
+ok "повторный подъём со списком на одного больше: прежние правила не снимались ни на миг" \
+  '! grep -q "^Deleted.*lookup 200" "$T/mon" && [[ "$(rg 1.1.1.1 10.23.45.3)" == *"dev warp0"* ]]'
+echo "10.23.45.3" > "$WARP_PEERS"; rt_rules_file "$WARP_PEERS" 200
+ok "300 клиентов сняли разом — лишних правил не осталось" \
+  '(( $(ip rule show | grep -c "lookup 200") == 1 )) && [[ "$(rg 1.1.1.1 10.23.45.2)" == *"dev eth0"* ]]'
+for i in $(seq 1 400); do ip rule add from "10.78.$((i / 200)).$((i % 200 + 1))" lookup 200 priority 200; done
+rt_rules_clear 200
+ok "rt_rules_clear снимает и 401 правило" '! grep -q "lookup 200" <<< "$(ip rule show)"'
+echo "warp=block" > "$TUNFAIL_CONF"; rt_up warp0 200 "$WARP_PEERS"
+ip monitor route > "$T/mon" 2>/dev/null & M=$!; sleep 0.3
+rt_down warp0 200; sleep 0.3; kill "$M" 2>/dev/null
+ok "«блокировать»: выключение на миг таблицу не опустошает (unreachable не снимается)" '! grep -q "^Deleted unreachable" "$T/mon" && tunfail_held warp'
+ip link del warp0
+echo "10.23.45.2" > "$WARP_PEERS"; tunfail_guard_run >/dev/null
+ok "удержание: снятый клиент отпущен, добавленный удержан" \
+  '[[ "$(rg 1.1.1.1 10.23.45.3)" == *"dev eth0"* && "$(rg 1.1.1.1 10.23.45.2)" == *"No route"* ]]'
 elif [[ "$PART" == rudirect ]]; then
 mkwarp; rt_up warp0 200 "$WARP_PEERS"
 mkdir -p "$RUDIRECT_DIR" "$RUDIRECT_USER"
@@ -247,6 +278,20 @@ ok "250 правил клиентов, pipefail — правила на мест
 f=0; for i in $(seq 1 40); do tunfail_held warp && f=$((f + 1)); done
 ok "…и удержание WARP не мерещится" '(( f == 0 ))'
 while ip rule del lookup 300 2>/dev/null; do :; done
+echo "── свои списки: широкая подсеть, домены ──"
+cp "$RUDIRECT_USER/tunnel.list" "$T/tl"; cp "$RUDIRECT_USER/direct.list" "$T/dl"
+printf '77.90.0.0/16\nbank.example\n' >> "$RUDIRECT_USER/tunnel.list"; echo "77.90.1.1" >> "$RUDIRECT_USER/direct.list"
+getent() { [[ "$2" == bank.example ]] && echo "77.91.5.5 STREAM bank.example"; }
+rudirect_run apply
+ok "«через туннель» 77.90.0.0/16 действует, хотя в списке РФ сети уже" \
+  '! ipset test awg2-ru 77.90.200.1 2>/dev/null && ipset test awg2-ru 77.89.200.1 2>/dev/null'
+ok "…а свой адрес «напрямую» внутри неё — напрямую" 'ipset test awg2-ru 77.90.1.1 2>/dev/null'
+ok "сводка без вычеркнутых сетей: $(rudirect_summary)" '[[ "$(rudirect_summary)" == "сетей РФ 1020, своих напрямую 2, через туннель 3" ]]'
+ok "домен «через туннель» — исключён" '! ipset test awg2-ru 77.91.5.5 2>/dev/null'
+getent() { return 2; }; rudirect_run apply
+ok "DNS молчит (сбой, загрузка раньше сети) — исключение по прошлому адресу осталось" '! ipset test awg2-ru 77.91.5.5 2>/dev/null'
+unset -f getent; cp "$T/tl" "$RUDIRECT_USER/tunnel.list"; cp "$T/dl" "$RUDIRECT_USER/direct.list"; rudirect_run apply
+ok "домен убрали из списка — забыт и его адрес" 'ipset test awg2-ru 77.91.5.5 2>/dev/null'
 echo "── Куда идёт адрес (ядро) ──"
 rudirect_on() { [[ "$(_rud_get ON)" == 1 ]]; }
 out=$(diag_route alice 77.1.1.1); ok "сеть России — rudirect: $out" '[[ "$out" == *$'"'"'\trudirect\teth0\t'"'"'* ]]'
@@ -352,10 +397,55 @@ ok "dns_rules_up доставил его — снова dnscrypt, без дуб�
   '[[ "$(q "$CW" dns)" == "DNSCRYPT 1.1.1.1" && "$(iptables -t nat -S PREROUTING | grep -c "wgobf0.*dport 53")" == 2 ]]'
 # Обфускатор подняли уже после DNS: правила на wgobf0 стоят без интерфейса
 ip link del wgobf0; dns_rules_down; dns_rules_up; wgobf_link
+# route_localnet нового интерфейса на сервере ставит udev из файла sysctl
+if declare -F _dns_sysctl_write >/dev/null; then _dns_sysctl_write; ok "файл sysctl — по интерфейсам, без «all»" \
+  'grep -qx -- "-net.ipv4.conf.wgobf0.route_localnet=1" "$DNS_SYSCTL" && ! grep -q "conf.all" "$DNS_SYSCTL"'; fi
 ok "wgobf0 появился после включения DNS — перехват сразу работает" '[[ "$(q "$CW" dns)" == "DNSCRYPT 1.1.1.1" && "$(q "$CW" dot)" == NO* ]]'
+echo "── службы сервера на 127.0.0.1 снаружи закрыты ──"
+# Пакет на 127.0.0.1:10808 — готовым заголовком через шлюз: сам отправитель такой адрес наружу не выпустит
+cat > "$T/lo.py" <<'PY'
+import socket, struct, sys
+src, gw = sys.argv[1:3]
+udp = struct.pack(">HHHH", 40000, 10808, 8 + len(src), 0) + src.encode()
+ip = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0, socket.inet_aton(src), socket.inet_aton("127.0.0.1"))
+socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW).sendto(ip + udp, (gw, 0))
+PY
+python3 -I -c 'import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 10808))
+while True: print(s.recv(99).decode(), file=open(sys.argv[1], "a"), flush=True)' "$T/lo.got" & S3=$!
+trap 'kill $CA $CW $NET $S1 $S2 $S3 2>/dev/null' EXIT
+lo_try() {  # netns свой_адрес шлюз — дошло ли до службы на 127.0.0.1
+  : > "$T/lo.got"; nsenter -t "$1" -n python3 -I "$T/lo.py" "$2" "$3"; sleep 0.3; [[ -s "$T/lo.got" ]] && echo OPEN || echo NO
+}
+sleep 0.3
+sysctl -qw net.ipv4.conf.eth0.route_localnet=1
+ok "проба верная: с route_localnet на eth0 служба на 127.0.0.1 снаружи видна" '[[ "$(lo_try "$NET" 203.0.113.1 203.0.113.10)" == OPEN ]]'
+sysctl -qw net.ipv4.conf.eth0.route_localnet=0
+ok "сосед по сети хостера (eth0) — нет" '[[ "$(lo_try "$NET" 203.0.113.1 203.0.113.10)" == NO ]]'
+ok "клиент AWG и клиент обфускатора — нет" '[[ "$(lo_try "$CA" 10.23.45.2 10.23.45.1)" == NO && "$(lo_try "$CW" 10.66.66.2 10.66.66.1)" == NO ]]'
+ok "…а их DNS перехвачен по-прежнему" '[[ "$(q "$CA" dns)" == "DNSCRYPT 1.1.1.1" && "$(q "$CW" dns)" == "DNSCRYPT 1.1.1.1" ]]'
+echo "net.ipv4.conf.all.route_localnet=1" > "$DNS_SYSCTL"; sysctl -qw net.ipv4.conf.all.route_localnet=1
+_dns_sysctl_write
+ok "обновление со старой версии: «all» снят, перехват работает" \
+  '[[ "$(cat /proc/sys/net/ipv4/conf/all/route_localnet)" == 0 && "$(q "$CA" dns)" == "DNSCRYPT 1.1.1.1" ]]'
+for r in "-t mangle -D PREROUTING -i awg0 -p tcp --dport 853 -j DROP" "-D INPUT -i wgobf0 -d 127.0.2.1 -p tcp --dport 53 -j ACCEPT" \
+         "-t nat -D PREROUTING -i awg0 -p tcp --dport 53 -j DNAT --to-destination 127.0.2.1:53"; do
+  iptables $r -m comment --comment awg2-dns
+  ok "сброшено «${r:0:44}…» — dns_rules_ok видит" '! dns_rules_ok'
+  dns_rules_up
+done
+ok "…и всё снова на месте" 'dns_rules_ok'
 dns_rules_down
 ok "выключили DNS — правила сняты, клиенты снова ходят к своему DNS" \
   '! grep -q awg2-dns <<< "$(iptables-save)" && [[ "$(q "$CW" dns)" == "LEAK 1.1.1.1" && "$(q "$CW" dot)" == DOT-OPEN ]]'
+mkdir -p "$FW_SAVED_DIR"; SAVED="$T/clean.v4"
+{ echo "*mangle"; echo ":PREROUTING ACCEPT [0:0]"; echo "-A PREROUTING -s 192.0.2.7/32 -m comment --comment awg2-dns-mine -j DROP"; echo COMMIT; } > "$SAVED"
+{ sed '$d' "$SAVED"; echo '-A PREROUTING -m set --match-set awg2-vk dst -m addrtype ! --dst-type LOCAL -m comment --comment awg2-vkblock -j DROP'
+  echo '[5:300] -A PREROUTING -i awg0 -p tcp -m tcp --dport 853 -m comment --comment "awg2-dns" -j DROP'; echo COMMIT; } > "$FW_SAVED_DIR/rules.v4"
+ok "сохранённые правила с набором, которого нет, iptables-restore не принимает" '! iptables-restore --test < "$FW_SAVED_DIR/rules.v4" 2>/dev/null'
+fw_saved_forget awg2-vkblock awg2-dns
+ok "после выключения функций их строк там нет, чужие на месте — файл принимается" \
+  'cmp -s "$FW_SAVED_DIR/rules.v4" "$SAVED" && iptables-restore --test < "$FW_SAVED_DIR/rules.v4"'
 elif [[ "$PART" == wgobf6 ]]; then
 echo "── WG + обфускатор: правила IPv6 в туннеле — настоящие iptables и ip6tables ──"
 ip6tables -t nat -S POSTROUTING &>/dev/null || { echo "ПРОПУСК wgobf6: нет ip6tables с таблицей nat"; exit 0; }
@@ -394,7 +484,7 @@ ok "down — ни одного правила обфускатора ни в ipt
   '! grep -q awg-wgobf <<< "$(iptables-save; ip6tables-save)"'
 sed -i '/^IPV6=/d' "$WGOBF_STATE"; wgobf_fw_run up 2>/dev/null
 ok "IPv6 в туннеле выключен — в ip6tables только закрытый порт WireGuard" \
-  '[[ "$(ip6tables-save | grep -c awg-wgobf)" == 1 ]] && [[ "$(iptables-save | grep -c awg-wgobf)" == 4 ]]'
+  '[[ "$(ip6tables-save | grep -c awg-wgobf)" == 1 ]] && [[ "$(iptables-save | grep -c awg-wgobf)" == 5 ]]'
 elif [[ "$PART" == wgobfcli ]]; then
 echo "── Клиент обфускатора на Linux: ответы на входящие (SSH) — мимо туннеля, настоящие ip rule ──"
 _wgobf_keep_script > "$T/keep.sh"
@@ -503,12 +593,22 @@ ok "обе молчат, «напрямую» — правила сняты, к�
 node_on a; hc 2
 ok "a вернулась после «напрямую» — правила клиентов снова на месте, общий выход через a" \
   '[[ "$(rg 1.1.1.1 10.23.45.2)" == *"dev awg-exit-a"* ]] && grep -q "from 10.23.45.2 lookup 202" <<< "$(ip rule show)"'
+ip rule flush; ip rule add lookup main priority 32766
+hc 1
+ok "правила клиентов пропали — сторож вернул, хотя ноды не менялись" '[[ "$(rg 1.1.1.1 10.23.45.2)" == *"dev awg-exit-a"* ]]'
+node_on b; hc 2; exits_routing_run refresh
+ip monitor rule > "$T/mon" 2>/dev/null & M=$!; sleep 0.3
+echo "10.23.45.4" >> "$EXITS_PEERS"; exits_routing_run refresh; sleep 0.3; kill "$M" 2>/dev/null
+# Здесь ECMP: клиент попадает на любую из двух нод — какую, решает ядро
+ok "добавили клиента — правила остальных не снимались" \
+  '! grep -q "^Deleted.*from 10.23.45.2 " "$T/mon" && [[ "$(rg 1.1.1.1 10.23.45.4)" == *"dev awg-exit-"[ab]* ]]'
+node_off b
 eval "$orig_online"                           # настоящая проверка: у сервера в тесте интернета нет
 iptables -I OUTPUT -o eth0 -j REJECT          # и не ждём таймаутов — отказ сразу
 node_off a; node_off b
 hc 3
 ok "все молчат, у сервера нет интернета — ноды не трогаем" \
-  '[[ "$(rg 1.1.1.1 10.23.45.2)" == *"dev awg-exit-a"* ]] && grep -q "у сервера нет выхода в интернет" "$EXITS_HEALTH_LOG"'
+  '[[ "$(rg 1.1.1.1 10.23.45.2)" == *"dev awg-exit-"[ab]* ]] && grep -q "у сервера нет выхода в интернет" "$EXITS_HEALTH_LOG"'
 fi
 echo "проверок: $((pass+fail)), провалов: $fail"
 (( fail == 0 ))

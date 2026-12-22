@@ -129,8 +129,9 @@ peers_all() {  # файл
 # Клиенты обфускатора со своим выходом — в «.wgobf» рядом.
 _xray_outs() { grep -hF '|' "$XRAY_PEERS" "$XRAY_PEERS.wgobf" 2>/dev/null | sort; }
 _xray_outs_apply() {  # прежний вывод _xray_outs
-  [[ "$(_xray_outs)" != "$1" ]] && xray_is_up || return 0
+  [[ "$(_xray_outs)" != "$1" ]] && _xray_enabled || return 0
   _xray_prepare || return 1
+  xray_is_up || return 0          # упал — сторож поднимет уже с этим конфигом
   info "Перезапускаю туннель"; xray_restart
 }
 
@@ -161,7 +162,7 @@ _tunnel_peer_drop() {  # ip
 # опираются только на константы и базовые помощники.
 RT_FUNCS=(valid_ip valid_cidr conf_iface_get server_net ipt_add ipt_ins ipt_del
           ipt_del_grep ipt_del_tagged rp_filter_loose rt_local_rule rt_fw_up rt_fw_down rt_up rt_down
-          rt_rules_clear rt_rules_file rt_fail_name rt_fail_mode rt_fail_route rt_tunnel_on rt_table_live rt_release_held
+          rt_rules_clear rt_rules_want rt_rules_sync rt_rules_file rt_live_drop rt_held rt_fail_name rt_fail_mode rt_fail_route rt_tunnel_on rt_table_live rt_release_held
           RT_LOCAL_PRIO SERVER_CONF AWG_IF WGOBF_IF WGOBF_STATE TUNFAIL_CONF TUNFAIL_LOG WARP_STATE XRAY_STATE
           EXITS_STATE T2S_UNIT T2S_TABLE WARP_TABLE XRAY_TABLE EXITS_TABLE EXITS_TABLE_BASE EXITS_TABLE_MAX)
 
@@ -223,24 +224,79 @@ rt_release_held() {  # таблица, которую не трогать
   return 0
 }
 
+# До первого отказа ip: правил бывает больше сотен (клиенты AWG и обфускатора),
+# предел — только от зацикливания
 rt_rules_clear() {  # таблица
   local guard=0
-  while (( guard++ < 256 )) && ip rule del lookup "$1" 2>/dev/null; do :; done
+  while (( guard++ < 5000 )) && ip rule del lookup "$1" 2>/dev/null; do :; done
 }
 
-# Правила «адрес → таблица» по списку («IP» или «IP|выход» в строке). Рядом —
+# Таблица удерживает клиентов упавшего туннеля: под маршрутом (или вместо него)
+# «недоступно» (режим «блокировать»)
+rt_held() { [[ "$(ip route show table "$1" 2>/dev/null)" == *"unreachable default"* ]]; }
+
+# Живой маршрут по умолчанию — прочь, «недоступно» под ним остаётся: ip route
+# flush снимал бы и его, и клиенты на миг уходили бы напрямую
+rt_live_drop() {  # таблица
+  local guard=0
+  while (( guard++ < 16 )) && rt_table_live "$1" && ip route del unicast default table "$1" 2>/dev/null; do :; done
+  return 0
+}
+
+# Клиенты списка («IP» или «IP|выход» в строке) → строки «адрес таблица». Рядом —
 # «<список>.wgobf»: клиенты WG + обфускатора (wgobf0), уведённые в тот же
 # туннель. Отдельный файл — синхронизация со списком клиентов AWG его не трогает.
-rt_rules_file() {  # файл таблица
+rt_rules_want() {  # файл таблица
   local f line ip
   for f in "$1" "$1.wgobf"; do
     [[ -f "$f" ]] || continue
-    while IFS= read -r line; do
-      ip="${line%%|*}"
-      valid_ip "$ip" && ip rule add from "$ip" lookup "$2" priority "$2"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      ip="${line%%|*}"; ip="${ip//[[:space:]]/}"
+      valid_ip "$ip" && echo "$ip $2"
     done < "$f"
   done
   return 0
+}
+
+# Правила таблиц $2… — ровно по списку «адрес|подсеть таблица» (stdin): сначала
+# добавляются недостающие, потом снимаются лишние. Снятые все разом и
+# поставленные заново на время пересборки пускали бы клиентов напрямую.
+# RT_ADDED — сколько правил добавлено; 1 — какое-то не встало.
+RT_ADDED=0
+rt_rules_sync() {  # приоритет таблица...
+  local prio="$1" tables rules line n src t k rc=0 out guard
+  local -A want=() have=()
+  shift
+  tables=" $* "
+  RT_ADDED=0
+  while read -r src t; do [[ -n "$src" && -n "$t" ]] && want["$prio $src $t"]=1; done
+  rules=$(ip rule show 2>/dev/null)
+  local extra=()
+  while IFS= read -r line; do
+    [[ "$line" =~ ^([0-9]+):[[:space:]]+(.*[^[:space:]])[[:space:]]*$ ]] || continue
+    n="${BASH_REMATCH[1]}"; k="${BASH_REMATCH[2]}"
+    t="${k##* }"
+    [[ "$k" == *"lookup $t" && "$tables" == *" $t "* ]] || continue
+    if [[ "$k" =~ ^from\ ([0-9./]+)\ lookup\ [0-9]+$ ]]; then src="${BASH_REMATCH[1]}"; else src=""; fi
+    if [[ -n "$src" && -n "${want["$n $src $t"]:-}" && -z "${have["$n $src $t"]:-}" ]]; then have["$n $src $t"]=1
+    else extra+=("$n $k"); fi
+  done <<< "$rules"
+  for k in "${!want[@]}"; do
+    [[ -z "${have["$k"]:-}" ]] || continue
+    read -r n src t <<< "$k"
+    if out=$(ip rule add from "$src" lookup "$t" priority "$n" 2>&1); then RT_ADDED=$((RT_ADDED + 1))
+    elif [[ "$out" != *"File exists"* ]]; then echo "${out:-правило $src → $t не встало}" >&2; rc=1; fi
+  done
+  for k in "${extra[@]}"; do
+    # shellcheck disable=SC2086  # «from … lookup …» — слова команды ip
+    ip rule del ${k#* } priority "${k%% *}" 2>/dev/null || true
+  done
+  return "$rc"
+}
+
+# Правила «адрес → таблица» — по списку клиентов
+rt_rules_file() {  # файл таблица
+  rt_rules_sync "$2" "$2" < <(rt_rules_want "$1" "$2") || true
 }
 
 # Трафик к самим клиентам VPN (подсети awg0 и wgobf0) — по main, мимо таблиц
@@ -308,7 +364,7 @@ rt_fw_down() {  # устройство
 # rt_up УСТРОЙСТВО ТАБЛИЦА ФАЙЛ_КЛИЕНТОВ|- [SRC]
 # «-» вместо файла — вся подсеть клиентов (как у tun2socks).
 rt_up() {  # устройство таблица peers|- [src] [nonat]
-  local dev="$1" table="$2" peers="$3" src="${4:-}" net
+  local dev="$1" table="$2" peers="$3" src="${4:-}" net rc=0
   net=$(server_net) || return 1
   if [[ -n "$src" ]]; then
     ip route replace default dev "$dev" src "$src" table "$table" || return 1
@@ -316,22 +372,24 @@ rt_up() {  # устройство таблица peers|- [src] [nonat]
     ip route replace default dev "$dev" table "$table" || return 1
   fi
   rt_fail_route "$table"
-  rt_release_held "$table"
-  rt_rules_clear "$table"
+  # NAT и FORWARD — раньше правил: первый пакет клиента не уйдёт в туннель без NAT.
+  # Удержание другого туннеля снимается последним — клиенты уже в этом
+  rt_fw_up "$dev" "${5:-}" || rc=1
   if [[ "$peers" == - ]]; then
-    ip rule add from "$net" lookup "$table" priority "$table" || return 1
+    rt_rules_sync "$table" "$table" <<< "$net $table" || return 1
   else
     rt_rules_file "$peers" "$table"
   fi
-  rt_fw_up "$dev" "${5:-}"
+  rt_release_held "$table"
+  return "$rc"
 }
 
 rt_down() {  # устройство таблица
   # Режим block и туннель включён — он упал, а не выключен: клиентов не
   # отпускаем, в таблице остаётся только «недоступно»
   if [[ "$(rt_fail_mode "$2")" == block ]] && rt_tunnel_on "$2"; then
-    ip route flush table "$2" 2>/dev/null || true
     ip route replace unreachable default metric 4096 table "$2" 2>/dev/null || true
+    rt_live_drop "$2"
     rt_fw_down "$1"
     mkdir -p "$(dirname "$TUNFAIL_LOG")" 2>/dev/null
     echo "[$(date '+%F %T')] $1 упал — клиенты удержаны до его возврата (режим «блокировать»)" >> "$TUNFAIL_LOG" 2>/dev/null
@@ -370,6 +428,16 @@ tunnel_guard() {  # имя → 1, если занято другим тунне�
   return 1
 }
 
+# Туннель $1 включился — прежние, что включены, но лежат, выключить совсем: их
+# health-check, сторож или автозапуск вернули бы второй туннель поверх этого.
+tunnel_fallen_off() {  # warp|xray|tun2socks|exits
+  if [[ "$1" != warp && -f "$WARP_STATE" ]]; then info "WARP был включён, но лежал — выключаю"; warp_down quiet; fi
+  if [[ "$1" != xray && -f "$XRAY_STATE" ]]; then info "Xray был включён, но не работал — выключаю"; xray_down quiet; fi
+  if [[ "$1" != tun2socks ]] && rt_tunnel_on "$T2S_TABLE"; then info "tun2socks был включён, но не работал — выключаю"; t2s_down quiet; fi
+  if [[ "$1" != exits ]] && rt_tunnel_on "$EXITS_TABLE"; then info "Exit-ноды были включены, но не работали — выключаю"; exits_down quiet; fi
+  return 0
+}
+
 # Аварийный сброс: гасит все туннели и возвращает клиентов на прямой
 # маршрут. Из настроек ничего не удаляется.
 tunnels_panic_reset() {
@@ -381,7 +449,9 @@ tunnels_panic_reset() {
   fi
   # Состояния — раньше остановки и маршрутов: в режиме «блокировать» rt_down
   # и остановка служб иначе удержали бы клиентов включённого туннеля
-  rm -f "$XRAY_STATE" "$EXITS_STATE" "$WARP_STATE"
+  # Файл exit-нод — ещё и настройки (основная и запасные, режим): гасим только «включены»
+  rm -f "$XRAY_STATE" "$WARP_STATE" "$WARP_STATE.failed"
+  [[ -f "$EXITS_STATE" ]] && exits_state_set state inactive
   # Автозапуск тоже снимаем: иначе после перезагрузки туннель вернётся
   for u in "$XRAY_ROUTING_UNIT" "$XRAY_TUN_UNIT" "$XRAY_UNIT" "$T2S_UNIT" "$EXITS_HEALTH_TIMER" "$EXITS_UNIT" \
            awg-usque.service awg-warp.service; do
@@ -408,10 +478,10 @@ tunnels_panic_reset() {
 }
 
 # ── Выбор клиентов для туннеля ────────────────────────────
-# Правила работающего туннеля пересобираются по списку целиком.
+# Правила работающего туннеля — по списку. Туннель упал, а его клиенты удержаны
+# («блокировать») — тоже: убранный из списка идёт напрямую, добавленный ждёт с остальными.
 _tunnel_rules_refresh() {  # файл устройство таблица
-  ip link show "$2" &>/dev/null || return 0
-  rt_rules_clear "$3"
+  ip link show "$2" &>/dev/null || { rt_tunnel_on "$3" && rt_held "$3"; } || return 0
   rt_rules_file "$1" "$3"
 }
 

@@ -27,7 +27,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 # По убыванию длительности: долгие — первыми, короткие заполняют промежутки
 SUITES = ["panel", "toolza", "xray_sub", "regress_f2f3", "bot", "web", "wgobf", "kernel_routing", "amnezia", "cps",
-          "kernel_fix", "share_persistence", "meta_menu", "deep_robustness", "api_lock", "reliability", "net", "admins"]
+          "kernel_fix", "share_persistence", "meta_menu", "deep_robustness", "api_lock", "reliability", "net", "admins", "tunnels"]
 # Браузерные наборы ждут ответа на каждом шаге — у них обычный приоритет; остальные
 # (nice 10) берут процессор, который те не заняли: работы столько же, а таймаутов нет
 BROWSER = {"panel", "web"}
@@ -46,7 +46,7 @@ opt = ap.parse_args()
 # быстром прогоне правка src гоняет бота, только если задет API (api.sh, помощник
 # на Python, Xray, обфускатор); остальное — полным прогоном перед релизом
 SHELL = ["toolza", "regress_f2f3", "xray_sub", "kernel_fix", "kernel_routing", "amnezia", "cps", "meta_menu",
-         "api_lock", "wgobf", "deep_robustness", "share_persistence", "reliability"]
+         "api_lock", "wgobf", "deep_robustness", "share_persistence", "reliability", "tunnels"]
 BOTPY = ["bot", "deep_robustness", "share_persistence"]
 RULES = [
     ("awg_bot/awgbot/webapp/", ["panel", "web"]),
@@ -57,8 +57,8 @@ RULES = [
     ("awg_bot/awgbot/admins.py", ["admins"] + BOTPY),
     ("awg_bot/", BOTPY),
     ("awg-bot-install.sh", ["reliability", "bot", "toolza"]),
-    ("src/lib/xray", ["xray_sub", "toolza", "bot"]),
-    ("src/lib/wgobf", ["wgobf", "toolza", "bot"]),
+    ("src/lib/xray", ["xray_sub", "toolza", "tunnels", "bot"]),
+    ("src/lib/wgobf", ["wgobf", "toolza", "tunnels", "bot"]),
     ("src/lib/amnezia", ["amnezia", "toolza"]),
     ("src/lib/module", ["kernel_fix", "toolza"]),
     ("src/lib/api.sh", SHELL + ["bot"]),
@@ -72,7 +72,7 @@ RULES = [
     (".github/", []),
     ("tests/run_all.py", []),
     ("tests/parts.py", ["toolza", "bot"]),
-    ("tests/ipemu.py", ["toolza", "kernel_routing"]),
+    ("tests/ipemu.py", ["toolza", "tunnels", "kernel_routing"]),
     ("tests/kernel_routing.sh", ["kernel_routing"]),
     ("tests/panel_", ["panel"]),
     ("tests/web_", ["web"]),

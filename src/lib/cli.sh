@@ -44,7 +44,14 @@ tunnel_cli() {  # туннель действие
   case "$a" in
     up) "$up" ;;
     down) "$down" ;;
-    restart) "$down" quiet; "$up" ;;
+    restart)
+      # Перезапуск — не выключение: туннель остаётся включённым, «блокировать» держит клиентов
+      case "$t" in
+        warp) warp_restart ;;
+        xray) xray_restart ;;
+        exits) if exits_is_up; then systemctl restart "$EXITS_UNIT" && ok "Exit-ноды перезапущены"; else exits_up; fi ;;
+        *) if t2s_is_up; then systemctl restart "$T2S_UNIT" && ok "tun2socks перезапущен"; else t2s_up; fi ;;
+      esac ;;
   esac
 }
 

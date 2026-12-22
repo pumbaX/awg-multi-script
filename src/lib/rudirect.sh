@@ -85,18 +85,22 @@ _rud_fetch() {
 # разрешаются в адреса при каждом применении — таймер перечитывает их раз в час.
 _rud_user_file() { echo "$RUDIRECT_USER/$1.list"; }   # direct|tunnel
 
+# DNS не ответил (сбой, служба на загрузке стартует раньше сети) — берутся
+# адреса с прошлого раза: иначе сайт из «через туннель» уходил бы напрямую.
 _rud_user_cidrs() {  # direct|tunnel → подсети
-  local f line h
+  local f line h ips old new=""
   f=$(_rud_user_file "$1")
-  [[ -s "$f" ]] || return 0
+  old="$RUDIRECT_DIR/dns-$1"
+  [[ -s "$f" ]] || { rm -f "$old"; return 0; }
   while IFS= read -r line; do
     line="${line%%#*}"; line="${line//[[:space:]]/}"
     [[ -n "$line" ]] || continue
-    if [[ "$line" =~ ^[0-9./]+$ ]]; then echo "$line"
-    else
-      for h in $(getent ahostsv4 "$line" 2>/dev/null | awk '{print $1}' | sort -u); do echo "$h/32"; done
-    fi
-  done < "$f" | _antiscan_parse 4
+    if [[ "$line" =~ ^[0-9./]+$ ]]; then echo "$line"; continue; fi
+    ips=$(getent ahostsv4 "$line" 2>/dev/null | awk '{print $1}' | sort -u)
+    [[ -n "$ips" ]] || ips=$(awk -v d="$line" '$1 == d {print $2}' "$old" 2>/dev/null)
+    for h in $ips; do echo "$h/32"; new+="$line $h"$'\n'; done
+  done < "$f" > >(_antiscan_parse 4)
+  printf '%s' "$new" | write_file "$old" 600
 }
 
 _rud_has_domains() { grep -hvE '^[[:space:]]*(#|$)|^[[:space:]]*[0-9./]+[[:space:]]*(#.*)?$' "$(_rud_user_file direct)" "$(_rud_user_file tunnel)" 2>/dev/null | grep -q .; }
@@ -193,7 +197,11 @@ _rud_apply() {
   _rud_user_cidrs tunnel | sort -u > "$d/excl"
   : > "$d/tg"
   rudirect_tg_on && _rud_tg_nets > "$d/tg"
-  { _antiscan_parse 4 < "$RUDIRECT_DIR/ru.list"; cat "$d/my" "$d/tg"; } | sort -u > "$d/v4"
+  # Сети списка целиком внутри «через туннель» — не в набор: в hash:net
+  # побеждает самый узкий префикс, и «77.88.8.0/24» из списка перекрыла бы
+  # исключение «77.88.0.0/16». Свои «напрямую» остаются: уже — значит, нарочно.
+  _antiscan_inside out "$d/excl" < "$d/tg" > "$d/tg.f" && mv -f "$d/tg.f" "$d/tg"
+  { _antiscan_parse 4 < "$RUDIRECT_DIR/ru.list" | _antiscan_inside out "$d/excl"; cat "$d/my" "$d/tg"; } | sort -u > "$d/v4"
   nd=$(grep -c . "$d/my" || true); nt=$(grep -c . "$d/excl" || true)
   nx=$(sort -u "$d/my" "$d/tg" | grep -c . || true)       # не сети России: свои и Telegram
   if ! n=$(_antiscan_load "$RUDIRECT_SET" inet "$d/v4" "$d/excl"); then
@@ -252,7 +260,7 @@ _rudirect_emit() {
   emit_script "$RUDIRECT_SCRIPT" 'rudirect_run "$@"' \
     RUDIRECT_DIR RUDIRECT_CONF RUDIRECT_USER RUDIRECT_LOG RUDIRECT_SET RUDIRECT_TAG RUDIRECT_MARK RUDIRECT_PRIO \
     RUDIRECT_SRCS RUDIRECT_MIN RUDIRECT_MINADDR RUDIRECT_MAX4 RUDIRECT_RPF RUDIRECT_TG_NETS AWG_IF WGOBF_IF OWN_IFACES \
-    write_file _rud_get _rud_set _rud_log _rud_fail _antiscan_parse _antiscan_span _antiscan_load rudirect_tg_on _rud_tg_nets \
+    write_file _rud_get _rud_set _rud_log _rud_fail _antiscan_parse _antiscan_span _antiscan_load _antiscan_inside rudirect_tg_on _rud_tg_nets \
     _rud_fetch _rud_user_file _rud_user_cidrs _rud_has_domains _rud_rule _rud_ip_rule_on _rud_uplinks \
     _rud_rpf_strict _rud_rpf_ok _rud_rpf_loose _rud_rules_up \
     _rud_rules_down rudirect_rules_ok _rud_apply rudirect_down rudirect_run || return 1
@@ -268,6 +276,8 @@ Before=network-pre.target ufw.service netfilter-persistent.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=$RUDIRECT_SCRIPT apply
+# Второй проход — как только появится сеть: домены своих списков и rp_filter аплинка
+ExecStartPost=-/usr/bin/systemctl --no-block start ${RUDIRECT_TIMER%.timer}.service
 
 [Install]
 WantedBy=multi-user.target
@@ -305,7 +315,7 @@ rudirect_enable() {
   fi
   need_cmds ipset:ipset flock:util-linux || return 1
   _rud_set ON 1
-  _rudirect_emit || { err "Не удалось записать службу"; return 1; }
+  _rudirect_emit || { _rud_set ON 0; err "Не удалось записать службу"; return 1; }
   info "Скачиваю и проверяю список сетей России..."
   "$RUDIRECT_SCRIPT" update || rc=$?
   if (( rc )); then
@@ -320,6 +330,7 @@ rudirect_enable() {
   fi
   systemctl enable "$RUDIRECT_UNIT" &>/dev/null || true
   systemctl enable --now "$RUDIRECT_TIMER" &>/dev/null || true
+  networkd_keep_rules
   log_info "РФ напрямую: включено"
   ok "РФ напрямую включено: $(rudirect_summary)"
   cc=$(rudirect_abroad) && warn "$(_rud_abroad_text "$cc")"
@@ -335,6 +346,7 @@ rudirect_disable() {
   exec 9>"$RUDIRECT_DIR/.lock"
   flock -w 20 9 && held=1
   rudirect_down
+  fw_saved_forget "$RUDIRECT_TAG"
   (( held )) || _rud_log "выключение: замок занят дольше 20 с — снято без него"
   exec 9>&-
   _rud_log "выключено"
@@ -444,21 +456,15 @@ _rud_reapply() {
   _rudirect_emit && "$RUDIRECT_SCRIPT" apply || { err "Не удалось применить — журнал «РФ напрямую»"; return 1; }
 }
 
-# Таймер молчит дольше трёх часов (сброшен, заглох) — перезапустить
 rudirect_watchdog() {
-  local age
   rudirect_on || return 0
-  [[ -f "$RUDIRECT_DIR/heal" ]] || return 0
-  age=$(( $(date +%s) - $(stat -c %Y "$RUDIRECT_DIR/heal" 2>/dev/null || echo 0) ))
-  (( age < 10800 )) && return 0
-  touch "$RUDIRECT_DIR/heal"
-  timer_heal "$RUDIRECT_TIMER"
-  systemctl start --no-block "${RUDIRECT_TIMER%.timer}.service" &>/dev/null || true
+  blocklist_watchdog "$RUDIRECT_DIR/heal" "$RUDIRECT_CONF" "$RUDIRECT_UNIT" "$RUDIRECT_TIMER" _rudirect_emit
 }
 
 rudirect_remove() {
   remove_unit "$RUDIRECT_TIMER" "${RUDIRECT_TIMER%.timer}.service" "$RUDIRECT_UNIT"
   rudirect_down
+  fw_saved_forget "$RUDIRECT_TAG"
   rm -rf "$RUDIRECT_DIR" "$RUDIRECT_SCRIPT" "$RUDIRECT_LOG"
 }
 

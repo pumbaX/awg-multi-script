@@ -7,6 +7,7 @@
 """
 import base64
 import difflib
+import hashlib
 import importlib
 import io
 import json
@@ -1995,6 +1996,13 @@ def cmd_xray_add(path):
         if set(r.get("inboundTag") or []) & KNOWN_IN and not r.get("balancerTag") \
                 and not own_rule(r, XRAY_CLIENT_RULE):
             r["outboundTag"] = ob["tag"]
+    # Балансировщик включён — новый выход в нём и в замерах, как и остальные
+    routing = conf.get("routing") or {}
+    for b in routing.get("balancers") or []:
+        if isinstance(b, dict):
+            b["selector"] = proxy_tags(conf)
+    if routing.get("balancers") and isinstance(conf.get("observatory"), dict):
+        conf["observatory"]["subjectSelector"] = proxy_tags(conf)
     jsave(path, conf)
 
 
@@ -2027,7 +2035,9 @@ def cmd_xray_restore_clean(path):
         die("не объект JSON")
     is_tag = lambda v: isinstance(v, str) and v != ""          # noqa: E731
     as_list = lambda v: v if isinstance(v, list) else []       # noqa: E731
-    outs = [o for o in as_list(conf.get("outbounds"))
+    # masterKeyLog — запись в любой файл от root: своей такой настройки нет ни у кого.
+    # sockopt остаётся: цепочки и метки владелец мог поставить себе сам
+    outs = [_sub_strip(o, {"masterkeylog"}) for o in as_list(conf.get("outbounds"))
             if isinstance(o, dict) and (o.get("tag") is None or is_tag(o.get("tag")))]
     tags = {o["tag"] for o in outs if is_tag(o.get("tag"))}
     if not any(is_tag(o.get("tag")) and o.get("protocol") not in SKIP_PROTO for o in outs):
@@ -2120,7 +2130,7 @@ def cmd_xray_check_conf(path, out, base, *tags):
     """Конфиг проверки выходов: на каждый выход (все или названные) — свой вход
     SOCKS 127.0.0.1:base+номер и правило «вход → выход»; остальные выходы — как
     есть (на них ссылаются цепочки). Печатает «тег<TAB>порт входа<TAB>адрес
-    сервера<TAB>порт сервера»."""
+    сервера<TAB>порт сервера»; порт 0 — сервер на UDP, TCP-пинга у него нет."""
     conf = jload(path)
     obs = [o for o in conf.get("outbounds", []) if isinstance(o, dict) and o.get("tag")]
     proxies = proxy_tags(conf)
@@ -2131,8 +2141,12 @@ def cmd_xray_check_conf(path, out, base, *tags):
         ins.append({"listen": "127.0.0.1", "port": port, "protocol": "socks", "tag": "chk-%d" % i,
                     "settings": {"auth": "noauth"}})
         rules.append({"type": "field", "inboundTag": ["chk-%d" % i], "outboundTag": t})
-        srv = _sub_servers(next(o for o in obs if o["tag"] == t))
+        ob = next(o for o in obs if o["tag"] == t)
+        srv = _sub_servers(ob)
         host, sport = srv[0] if srv else ("", 0)
+        if ob.get("protocol") in ("hysteria", "wireguard") \
+                or (ob.get("streamSettings") or {}).get("network") in ("hysteria", "kcp", "mkcp", "quic"):
+            sport = 0
         rows.append("%s\t%d\t%s\t%s" % (t, port, str(host).replace("\t", " "), sport if isinstance(sport, int) else 0))
     jsave(out, {"log": {"loglevel": "none"}, "inbounds": ins, "outbounds": obs,
                 "routing": {"domainStrategy": "AsIs", "rules": rules}})
@@ -2140,16 +2154,20 @@ def cmd_xray_check_conf(path, out, base, *tags):
         print("\n".join(rows))
 
 
+XRAY_CHECK_URL2 = "http://cp.cloudflare.com/generate_204"
+
+
 def cmd_xray_check_run(mapfile, url, timeout="8"):
-    """Проверить выходы по карте из xray-check-conf, по 8 разом: запрос к url через
+    """Проверить выходы по карте из xray-check-conf, по 16 разом: запрос к url через
     вход SOCKS каждого (мс до ответа, 0 — не ответил) и TCP до сервера (мс, 0 —
-    не соединился). Печатает «тег<TAB>мс<TAB>мс TCP»."""
+    не соединился). Не ответил — ещё раз и другому адресу: один потерянный запрос
+    или закрытый у выхода gstatic — не «сервер умер». Печатает «тег<TAB>мс<TAB>мс TCP»."""
     import concurrent.futures as cf
     import socket
     import subprocess
     rows = [ln.rstrip("\n").split("\t") for ln in open(mapfile, encoding="utf-8") if ln.count("\t") == 3]
 
-    def real(r):
+    def ask(r, url):
         try:
             p = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code} %{time_total}", "--max-time", timeout,
                                 "--socks5-hostname", "127.0.0.1:" + r[1], url],
@@ -2158,6 +2176,9 @@ def cmd_xray_check_run(mapfile, url, timeout="8"):
             return max(1, int(float(t) * 1000)) if code in ("204", "200") else 0
         except (subprocess.SubprocessError, ValueError, OSError):
             return 0
+
+    def real(r):
+        return ask(r, url) or ask(r, XRAY_CHECK_URL2)
 
     def tcp(r):
         if not r[2] or not r[3].isdigit() or r[3] == "0":
@@ -2169,7 +2190,7 @@ def cmd_xray_check_run(mapfile, url, timeout="8"):
         except (OSError, ValueError):
             return 0
 
-    with cf.ThreadPoolExecutor(8) as ex:
+    with cf.ThreadPoolExecutor(16) as ex:
         reals, tcps = list(ex.map(real, rows)), list(ex.map(tcp, rows))
     for r, a, b in zip(rows, reals, tcps):
         print("%s\t%d\t%d" % (r[0], a, b))
@@ -2270,24 +2291,83 @@ def _sub_addr_ok(host):
     return bool(re.fullmatch(r"[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)*", h))
 
 
-def _sub_strip(obj):
-    """Без sockopt и dialerProxy на любой глубине (xhttp extra тоже несёт streamSettings)."""
+# Чего в чужом выходе быть не должно: метка и привязка пакетов, цепочки выходов;
+# masterKeyLog — Xray дописывал бы строки в любой файл сервера от root;
+# certificateFile и keyFile — чтение любого файла.
+SUB_DROP = {"sockopt", "dialerproxy", "masterkeylog", "certificatefile", "keyfile"}
+
+
+def _sub_strip(obj, drop=SUB_DROP):
+    """Без ключей из drop на любой глубине (xhttp extra тоже несёт streamSettings).
+    Имена — без регистра, как их читает сам Xray (Go): «SockOpt» для него — тот
+    же sockopt; casefold — и для «ſockopt» (Go сводит и такие буквы)."""
     if isinstance(obj, dict):
-        return {k: _sub_strip(v) for k, v in obj.items() if k not in ("sockopt", "dialerProxy")}
+        return {k: _sub_strip(v, drop) for k, v in obj.items() if k.casefold() not in drop}
     if isinstance(obj, list):
-        return [_sub_strip(v) for v in obj]
+        return [_sub_strip(v, drop) for v in obj]
     return obj
 
 
+def _sub_twins(obj):
+    """Ключ записан дважды, разным регистром: проверили бы один, а Xray взял бы другой."""
+    if isinstance(obj, dict):
+        return len({k.casefold() for k in obj}) != len(obj) or any(map(_sub_twins, obj.values()))
+    return isinstance(obj, list) and any(map(_sub_twins, obj))
+
+
+def _sub_addrs(obj):
+    """Все address на любой глубине: vnext, servers, прямо в settings, downloadSettings у xhttp."""
+    if isinstance(obj, list):
+        return [a for v in obj for a in _sub_addrs(v)]
+    if not isinstance(obj, dict):
+        return []
+    out = []
+    for k, v in obj.items():
+        out += [v if isinstance(v, str) else ""] if k.casefold() == "address" and v is not None else _sub_addrs(v)
+    return out
+
+
+SUB_LOCAL_NETS = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+    "::/127", "fe80::/10", "fc00::/7")]
+
+
+def _sub_local_names(hosts, wait=8):
+    """Домены, которые ведут на сам сервер или в частную сеть. DNS не ответил
+    за wait секунд — не судим: из-за сбоя DNS серверы из списка не выпадают."""
+    import socket
+    import threading
+    bad = set()
+
+    def look(h):
+        try:
+            for r in socket.getaddrinfo(h, None, type=socket.SOCK_STREAM):
+                ip = ipaddress.ip_address(r[4][0].split("%")[0])
+                ip = getattr(ip, "ipv4_mapped", None) or ip
+                if any(ip.version == n.version and ip in n for n in SUB_LOCAL_NETS):
+                    bad.add(h)
+        except (OSError, ValueError, UnicodeError):
+            pass
+
+    # Потоки-демоны: зависший резолвер не держит разбор подписки
+    ths = [threading.Thread(target=look, args=(h,), daemon=True) for h in hosts]
+    for t in ths:
+        t.start()
+    end = time.monotonic() + wait
+    for t in ths:
+        t.join(max(0, end - time.monotonic()))
+    return set(bad)
+
+
 def _sub_clean(ob):
-    """Только выход: протокол, settings, streamSettings (без sockopt), mux. None — не годится."""
+    """Только выход: протокол, settings, streamSettings (без SUB_DROP), mux. None — не годится."""
     if not isinstance(ob, dict) or ob.get("protocol") not in SUB_PROTO or not isinstance(ob.get("settings"), dict):
         return None
     out = {"protocol": ob["protocol"], "settings": _sub_strip(ob["settings"])}
     for k in ("streamSettings", "mux"):
         if isinstance(ob.get(k), dict):
             out[k] = _sub_strip(ob[k])
-    return out
+    return None if _sub_twins(out) else out
 
 
 def _sub_b64(text):
@@ -2352,9 +2432,37 @@ def _sub_from_json(data):
     return found
 
 
-def cmd_xray_sub_parse(body, out, prefix=SUB_TAG):
+def _sub_id(ob):
+    return hashlib.sha256(_sub_ident(ob).encode()).hexdigest()[:16]
+
+
+def _sub_known_tags(prefix, conf, ids):
+    """Теги серверов с прошлого раза: отпечаток сервера → тег. Из конфига Xray и
+    файла ids («тег<TAB>отпечаток» — там и исключённые)."""
+    known = {}
+    try:
+        for ln in open(ids, encoding="utf-8") if ids else []:
+            tag, sep, h = ln.strip().partition("\t")
+            if sep and tag.startswith(prefix):
+                known[h] = tag
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(conf, encoding="utf-8") as f:
+            outs = json.load(f).get("outbounds") or []
+        mine = {_sub_id(o): o["tag"] for o in outs if isinstance(o, dict) and str(o.get("tag") or "").startswith(prefix)}
+    except (OSError, ValueError, AttributeError, TypeError):
+        mine = {}
+    # Расходятся (восстановлен бэкап) — прав конфиг: по его тегам записаны клиенты
+    known = {h: t for h, t in known.items() if t not in mine.values()}
+    known.update(mine)
+    return known
+
+
+def cmd_xray_sub_parse(body, out, prefix=SUB_TAG, conf="", ids=""):
     """Тело подписки → JSON {format, items: [{name, ob}], skipped, notes}. prefix —
-    начало тегов этой подписки (sub_, sub2_…)."""
+    начало тегов этой подписки (sub_, sub2_…); conf и ids — конфиг Xray и файл
+    отпечатков: сервер сохраняет тег с прошлого раза, где бы он ни стоял в списке."""
     if not re.fullmatch(r"sub[2-9]?_", prefix):
         die("префикс тегов подписки: sub_ или sub2_…sub9_")
     import contextlib
@@ -2422,10 +2530,14 @@ def cmd_xray_sub_parse(body, out, prefix=SUB_TAG):
             continue
         pairs.append((_sub_link_name(ln), ob, False))
     items, seen = [], {}
+    pairs = [(name, _sub_clean(ob), weak) for name, ob, weak in pairs]
+    names = {str(a).strip().strip("[]").lower().rstrip(".") for _, ob, _ in pairs[:SUB_MAX * 3] if ob for a in _sub_addrs(ob)}
+    local = _sub_local_names(sorted(h for h in names if _sub_addr_ok(h) and not re.fullmatch(r"[0-9.]+|.*:.*", h)))
     for name, ob, weak in pairs:
-        ob = _sub_clean(ob)
         servers = _sub_servers(ob) if ob else []
-        if not ob or not servers or not all(_sub_addr_ok(h) for h, _ in servers):
+        if not ob or not servers or not all(
+                _sub_addr_ok(h) and h.strip().lower().rstrip(".") not in local
+                for h in [h for h, _ in servers] + _sub_addrs(ob)):
             skipped += 1
             stubs.append(name)
             if ob and len(notes) < 5:
@@ -2452,16 +2564,26 @@ def cmd_xray_sub_parse(body, out, prefix=SUB_TAG):
                 said.append(t)
         die("в подписке нет серверов, которые понимает Xray" + (" (пропущено: %d)" % skipped if skipped else "")
             + (": " + ", ".join("«%s»" % t for t in said[:3]) if said else ""))
-    taken = set()
+    # Несколько серверов на одном адресе и порту (CDN) различаются номером _2, _3.
+    # Номер — за сервером, а не за местом в списке: провайдер переставил строки —
+    # клиенты и исключения остаются на своих серверах
+    known, taken = _sub_known_tags(prefix, conf, ids), set()
     for it in items:
         host, port = _sub_servers(it["ob"])[0]
-        base = prefix + re.sub(r"[^A-Za-z0-9]", "_", host.strip("[]"))[:40] + "_" + re.sub(r"[^0-9]", "", str(port))[:5]
-        tag, i = base, 2
-        while tag in taken:
+        it["id"] = _sub_id(it["ob"])
+        it["base"] = prefix + re.sub(r"[^A-Za-z0-9]", "_", host.strip("[]"))[:40] + "_" + re.sub(r"[^0-9]", "", str(port))[:5]
+        it["name"] = it["name"] or "%s:%s" % (host, port)
+        tag = known.get(it["id"], "")
+        if re.fullmatch(re.escape(it["base"]) + r"(_\d+)?", tag) and tag not in taken:
+            it["tag"] = tag
+            taken.add(tag)
+    for it in items:
+        base, i = it.pop("base"), 2
+        tag = it.get("tag") or base
+        while "tag" not in it and tag in taken:
             tag, i = "%s_%d" % (base, i), i + 1
         taken.add(tag)
         it["ob"]["tag"] = it["tag"] = tag
-        it["name"] = it["name"] or "%s:%s" % (host, port)
     jsave(out, {"format": fmt, "items": items, "skipped": skipped, "notes": notes})
 
 
@@ -2507,6 +2629,12 @@ def cmd_xray_sub_probe(parsed, out, idx=""):
                 "outbounds": obs + [{"protocol": "freedom", "tag": "direct"}]})
 
 
+def cmd_xray_sub_hash(parsed):
+    """Отпечаток списка серверов — без порядка и имён."""
+    obs = sorted(json.dumps(it["ob"], sort_keys=True) for it in jload(parsed)["items"])
+    print(hashlib.sha256("\n".join(obs).encode()).hexdigest()[:32])
+
+
 def cmd_xray_sub_drop(parsed, *idxs):
     """Убрать выходы, которых этот Xray не принимает (номера с 0); печатает их имена."""
     data = jload(parsed)
@@ -2542,6 +2670,7 @@ def cmd_xray_sub_skip(parsed, allfile, skipfile, text=""):
         if not (man or flt):
             keep.append(it)
     write_atomic(allfile, "".join(rows), 0o600)
+    write_atomic(allfile + ".ids", "".join("%s\t%s\n" % (it["tag"], it.get("id", "")) for it in data["items"]), 0o600)
     if data["items"] and not keep:
         die("все серверы подписки исключены — оставь хотя бы один")
     data["excluded"] = len(data["items"]) - len(keep)
@@ -2578,7 +2707,9 @@ def cmd_xray_sub_apply(path, parsed, names, prefix=SUB_TAG):
             b["selector"] = list(tags)
     if isinstance(conf.get("observatory"), dict):
         conf["observatory"]["subjectSelector"] = list(tags)
-    changed = json.dumps(old, sort_keys=True) != json.dumps(new, sort_keys=True)
+    # Тот же набор в другом порядке — не повод перезапускать туннель
+    as_set = lambda obs: sorted(json.dumps(o, sort_keys=True) for o in obs)     # noqa: E731
+    changed = as_set(old) != as_set(new)
     if changed:
         jsave(path, conf)
     write_atomic(names, "".join("%s\t%s\n" % (it["tag"], _sub_name(it["name"]).replace("\t", " "))
@@ -2706,14 +2837,14 @@ def _obs_concurrency_norm(raw):
 
 def _observatory(tags, prev=None):
     """Блок observatory для leastPing/leastLoad. prev — прежние настройки
-    (чтобы смена стратегии не затирала URL/интервал/concurrency)."""
+    (чтобы смена стратегии не затирала URL/интервал/concurrency). Замеры — все
+    разом, пока не выключено явно (false): по одному Xray ждёт интервал после
+    каждого выхода, и с подпиской на 30 серверов умерший числился бы живым полчаса."""
     prev = prev if isinstance(prev, dict) else {}
     url = prev.get("probeUrl") if _obs_url_ok(prev.get("probeUrl")) else XRAY_OBS_URL
     interval = _obs_interval_norm(prev.get("probeInterval")) or XRAY_OBS_INTERVAL
-    out = {"subjectSelector": list(tags), "probeUrl": url, "probeInterval": interval}
-    if prev.get("enableConcurrency") is True:
-        out["enableConcurrency"] = True
-    return out
+    return {"subjectSelector": list(tags), "probeUrl": url, "probeInterval": interval,
+            "enableConcurrency": prev.get("enableConcurrency") is not False}
 
 
 def _obs_info(conf):
@@ -2814,10 +2945,7 @@ def cmd_xray_observatory_set(path, field, value):
         on = _obs_concurrency_norm(value)
         if on is None:
             die("concurrency: on|off")
-        if on:
-            obs["enableConcurrency"] = True
-        else:
-            obs.pop("enableConcurrency", None)
+        obs["enableConcurrency"] = on
     else:
         die("поле: url|interval|concurrency")
     conf["observatory"] = obs
@@ -2977,6 +3105,10 @@ def cmd_xray_prepare(path, mode, peers=""):
         inb = [i for i in inb if i.get("protocol") != "tun"]
         want = "socks-in"
     conf["inbounds"] = inb
+    # SOCKS — туда же, куда клиенты: через него awg2 проверяет, идёт ли трафик.
+    # Без правила Xray брал первый выход списка, а не выбранный — и туннель с
+    # рабочим выходом «не поднимался» из-за чужого мёртвого (и наоборот)
+    want_in = list(dict.fromkeys([want, "socks-in"]))
 
     routing = conf.setdefault("routing", {})
     routing.setdefault("domainStrategy", "AsIs")
@@ -2985,11 +3117,11 @@ def cmd_xray_prepare(path, mode, peers=""):
     for r in rules:
         tags = r.get("inboundTag")
         if isinstance(tags, list) and any(t in known for t in tags):
-            r["inboundTag"] = [want]
+            r["inboundTag"] = list(want_in)
             touched = True
     ptags = proxy_tags(conf)
     if not touched:
-        rules.append({"type": "field", "inboundTag": [want],
+        rules.append({"type": "field", "inboundTag": list(want_in),
                       "outboundTag": ptags[0] if ptags else "proxy"})
 
     existing = {o.get("tag") for o in conf.get("outbounds", []) if o.get("tag")}
@@ -3005,6 +3137,7 @@ def cmd_xray_prepare(path, mode, peers=""):
     obs = conf.get("observatory")
     if obs and balancers:
         obs["subjectSelector"] = [t for t in obs.get("subjectSelector") or [] if t in existing]
+        obs.setdefault("enableConcurrency", True)       # прежние версии: см. _observatory
     elif obs:
         conf.pop("observatory")
     btags = {b.get("tag") for b in balancers}
@@ -4734,7 +4867,7 @@ COMMANDS = {
     "xray-main": cmd_xray_main, "xray-main-get": cmd_xray_main_get,
     "xray-ru": cmd_xray_ru, "xray-prepare": cmd_xray_prepare,
     "xray-sub-parse": cmd_xray_sub_parse, "xray-sub-meta": cmd_xray_sub_meta, "xray-sub-probe": cmd_xray_sub_probe,
-    "xray-sub-drop": cmd_xray_sub_drop, "xray-sub-apply": cmd_xray_sub_apply,
+    "xray-sub-hash": cmd_xray_sub_hash, "xray-sub-drop": cmd_xray_sub_drop, "xray-sub-apply": cmd_xray_sub_apply,
     "xray-check-conf": cmd_xray_check_conf, "xray-check-run": cmd_xray_check_run, "xray-sub-skip": cmd_xray_sub_skip,
     "pcap-analyze": cmd_pcap_analyze, "safe-untar": cmd_safe_untar,
     "cert-find": cmd_cert_find, "changelog-json": cmd_changelog_json,

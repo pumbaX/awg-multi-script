@@ -50,10 +50,11 @@ tunnels_remove_all() {
   cascade_uninstall quiet
   if [[ -f "$DNS_PROXY_STATE" ]]; then
     dns_rules_down
+    fw_saved_forget "$DNS_TAG"
     ufw_delete_matching "$DNS_TAG"
     systemctl disable --now dnscrypt-proxy.service dnscrypt-proxy.socket &>/dev/null || true
     [[ -f "$DNS_PROXY_BACKUP_CONF" ]] && cp -a "$DNS_PROXY_BACKUP_CONF" "$DNS_PROXY_CONF"
-    sysctl -qw net.ipv4.conf.all.route_localnet=0 2>/dev/null || true
+    _dns_localnet_down
   fi
   rm -rf "$WARP_DIR" "$WARP_CONF" /usr/local/bin/wgcf "$WARP_BACKEND_FILE" "$WARP_HEALTH_SCRIPT" \
     "$USQUE_DIR" "$USQUE_BIN" "$USQUE_SYSCTL" "$WARPSCOUT_DIR" "$WARPSCOUT_BIN" \

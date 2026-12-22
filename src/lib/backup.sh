@@ -304,7 +304,8 @@ _restore_warp() {  # каталог бэкапа
   [[ -d "$src" ]] || return 0
   # Работающий туннель — выключить: без состояния он жил бы на старых
   # настройках до перезагрузки, а после неё клиенты молча пошли бы напрямую
-  warp_is_up && warp_down quiet >/dev/null
+  # (и упавший: «блокировать» держало бы его клиентов без интернета)
+  { warp_is_up || [[ -f "$WARP_STATE" ]]; } && warp_down quiet >/dev/null
   if [[ -d "$src/wgcf" ]]; then
     # Только данные аккаунта: в каталоге лежит и скрипт автозапуска, который
     # служба выполняет от root, — его Тулза пишет сама, из бэкапа не берём.
@@ -337,8 +338,8 @@ _restore_tunnels() {  # каталог бэкапа
   mktmp x -d || return 1
   py safe-untar "$arch" "$x" || { warn "Настройки туннелей не распаковались"; return 0; }
   # Работающие — выключить до замены настроек (как WARP выше)
-  xray_is_up && xray_down quiet >/dev/null
-  exits_is_up && exits_down quiet >/dev/null
+  { xray_is_up || [[ -f "$XRAY_STATE" ]]; } && xray_down quiet >/dev/null
+  { exits_is_up || rt_tunnel_on "$EXITS_TABLE"; } && exits_down quiet >/dev/null
   t2s_is_up && t2s_down quiet >/dev/null
   if [[ -f "$x$XRAY_CONF" ]]; then
     # Xray работает от root: из чужого конфига — только выходы и маршруты,
@@ -593,6 +594,7 @@ _backup_restore_run() {  # распакованный бэкап, провере
   fi
   # Бэкап с другого VPS: NAT — на аплинк этого сервера
   conf_uplink_sync force || true
+  conf_meta_sync || true
   client_files_sync_suffix
   # awg0 — сразу, до туннелей: не поднялся — прежний сервер возвращается, и
   # остальное не тронуто. На чистом сервере возвращать нечего — ставим всё

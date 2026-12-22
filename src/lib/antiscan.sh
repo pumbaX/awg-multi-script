@@ -110,17 +110,31 @@ _antiscan_server_addrs() { ip -o addr show scope global 2>/dev/null | awk '{sub(
 _antiscan_addr_sig() { _antiscan_server_addrs | sort -u | cksum | cut -d' ' -f1; }
 
 _antiscan_auto_allow() {
-  {
-    _antiscan_server_addrs
-    [[ -n "${SSH_CONNECTION:-}" ]] && echo "${SSH_CONNECTION%% *}"
-    ss -tnpH state established 2>/dev/null | awk '/"sshd/ {print $4}' | sed -E 's/^\[?([^]]*)\]?:[0-9]+$/\1/'
-  } | sed 's/^::ffff://' | grep -E '^[0-9a-fA-F.:]+$' | sort -u
+  { _antiscan_server_addrs; _antiscan_ssh_peers; } | grep -E '^[0-9a-fA-F.:]+$' | sort -u
+}
+
+# Соединения sshd, где уже вошли. Подбирающий пароль сканер — тоже «установленное
+# соединение», и попадал бы в исключения навсегда. До входа у всех процессов
+# соединения в имени скобки: «sshd: root [priv]», «[net]», «[accepted]»; после
+# входа есть процесс без них («sshd: root@pts/0»). Имя не прочлось — считаем
+# вошедшим: лучше лишнее исключение, чем закрытый SSH.
+_antiscan_ssh_conns() {
+  local line a pid t
+  while IFS= read -r line; do
+    a=$(awk '{print $4}' <<< "$line")
+    for pid in $(grep -oE 'pid=[0-9]+' <<< "$line") none; do
+      t=$(tr '\0' ' ' 2>/dev/null < "${ANTISCAN_PROC:-/proc}/${pid#pid=}/cmdline") || t=""
+      if [[ "$pid" == none ]]; then [[ "$line" == *pid=* ]] && break
+      elif [[ "$t" =~ ^sshd[a-z-]*:.*\[(priv|net|accepted|preauth)\] ]]; then continue; fi
+      echo "$a"; break
+    done
+  done < <(ss -tnpH state established 2>/dev/null | grep '"sshd' || true) | sed -E 's/^\[?([^]]*)\]?:[0-9]+$/\1/'
 }
 
 _antiscan_ssh_peers() {
   {
     [[ -n "${SSH_CONNECTION:-}" ]] && echo "${SSH_CONNECTION%% *}"
-    ss -tnpH state established 2>/dev/null | awk '/"sshd/ {print $4}' | sed -E 's/^\[?([^]]*)\]?:[0-9]+$/\1/'
+    _antiscan_ssh_conns
   } | sed 's/^::ffff://' | grep -E '^[0-9a-fA-F.:]+$' | sort -u
 }
 
@@ -399,7 +413,7 @@ _antiscan_emit() {
     OWN_IFACES \
     ANTISCAN_MAX4 ANTISCAN_MAX6 \
     write_file valid_ip _antiscan_lists _antiscan_get _antiscan_set _antiscan_log _antiscan_enabled_lists _antiscan_parse \
-    _antiscan_names _antiscan_server_addrs _antiscan_addr_sig _antiscan_auto_allow _antiscan_ssh_peers _antiscan_client_ip \
+    _antiscan_names _antiscan_server_addrs _antiscan_addr_sig _antiscan_auto_allow _antiscan_ssh_conns _antiscan_ssh_peers _antiscan_client_ip \
     _antiscan_span _antiscan_fetch_all _antiscan_rule _antiscan_rule_up \
     _antiscan_rule_down _antiscan_rule_first antiscan_rules_ok _antiscan_load _antiscan_inside _antiscan_covers _antiscan_allow_rows \
     _antiscan_apply _antiscan_apply_in antiscan_down \
@@ -453,7 +467,7 @@ antiscan_enable() {
   need_cmds ipset:ipset flock:util-linux || return 1
   [[ -n "$(_antiscan_get LISTS)" ]] || _antiscan_set LISTS "scan skipa gov"
   _antiscan_set ON 1
-  _antiscan_emit || { err "Не удалось записать службу антисканера"; return 1; }
+  _antiscan_emit || { _antiscan_set ON 0; err "Не удалось записать службу антисканера"; return 1; }
   info "Скачиваю и проверяю списки..."
   "$ANTISCAN_SCRIPT" update || rc=$?
   if (( rc )); then
@@ -484,6 +498,7 @@ antiscan_disable() {
   exec 9>"$ANTISCAN_DIR/.lock"
   flock -w 20 9 && held=1
   antiscan_down
+  fw_saved_forget "$ANTISCAN_TAG"
   (( held )) || _antiscan_log "выключение: замок занят дольше 20 с — снято без него"
   exec 9>&-
   log_info "антисканер выключен"
@@ -568,7 +583,8 @@ _antiscan_show() {
   local id file label min on n upd err ssh
   hdr "Антисканер"
   echo -e "  ${D}Новые входящие подключения из сетей сканеров РКН и госорганов"
-  echo -e "  отбрасываются до SSH, Xray и панелей. VPN-трафик клиентов не трогается.${N}"
+  echo -e "  отбрасываются до SSH, Xray и панелей. VPN-трафик клиентов не трогается."
+  echo -e "  Порты каскадов и контейнеров (Docker) он не закрывает — только службы самого сервера.${N}"
   echo ""
   if antiscan_on; then
     if antiscan_rules_ok; then echo -e "  Состояние : ${G}● включён${N} — $(antiscan_summary)"
@@ -630,20 +646,14 @@ do_antiscan_menu() {
   done
 }
 
-# Таймер молчит дольше трёх часов (сброшен, заглох) — перезапустить
 antiscan_watchdog() {
-  local age
   antiscan_on || return 0
-  [[ -f "$ANTISCAN_DIR/heal" ]] || return 0
-  age=$(( $(date +%s) - $(stat -c %Y "$ANTISCAN_DIR/heal" 2>/dev/null || echo 0) ))
-  (( age < 10800 )) && return 0
-  touch "$ANTISCAN_DIR/heal"
-  timer_heal "$ANTISCAN_TIMER"
-  systemctl start --no-block "${ANTISCAN_TIMER%.timer}.service" &>/dev/null || true
+  blocklist_watchdog "$ANTISCAN_DIR/heal" "$ANTISCAN_CONF" "$ANTISCAN_UNIT" "$ANTISCAN_TIMER" _antiscan_emit
 }
 
 antiscan_remove() {
   remove_unit "$ANTISCAN_TIMER" "${ANTISCAN_TIMER%.timer}.service" "$ANTISCAN_UNIT"
   antiscan_down
+  fw_saved_forget "$ANTISCAN_TAG"
   rm -rf "$ANTISCAN_DIR" "$ANTISCAN_SCRIPT" "$ANTISCAN_LOG"
 }

@@ -385,7 +385,7 @@ chk("Xray: два выхода, балансировщик, РФ напряму�
 obs = xc.get("observatory") or {}
 chk("Xray: leastPing ставит observatory по умолчанию",
     obs.get("probeUrl") == "https://www.google.com/generate_204"
-    and obs.get("probeInterval") == "1m" and "enableConcurrency" not in obs
+    and obs.get("probeInterval") == "1m" and obs.get("enableConcurrency") is True
     and set(obs.get("subjectSelector") or []) == {o["tag"] for o in xc["outbounds"] if o["protocol"] == "vless"},
     obs)
 
@@ -430,7 +430,16 @@ py xray-observatory-get "{XC}"
 og3 = json.loads(out.strip().splitlines()[-1]) if rc == 0 else {}
 chk("Xray: снова leastPing — observatory снова по умолчанию (после random)",
     og3.get("on") is True and og3.get("probeUrl") == "https://www.google.com/generate_204"
-    and og3.get("probeInterval") == "1m" and og3.get("enableConcurrency") is False, out)
+    and og3.get("probeInterval") == "1m" and og3.get("enableConcurrency") is True, out)
+# Параллельные замеры: выключенные руками остаются выключенными, конфиг прежних версий — включаются
+rc, out, _ = bash(f'''py xray-observatory-set "{XC}" concurrency off >/dev/null; py xray-prepare "{XC}" native; py xray-observatory-get "{XC}"
+python3 - "{XC}" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1])); del c["observatory"]["enableConcurrency"]; json.dump(c, open(sys.argv[1], "w"))
+PY
+py xray-prepare "{XC}" native; py xray-observatory-get "{XC}"''')
+chk("Xray: замеры всех выходов разом — у прежних конфигов включаются, выключенные руками не трогаются",
+    [json.loads(x)["enableConcurrency"] for x in out.strip().splitlines()[-2:]] == [False, True], out)
 
 rc, out, _ = bash(f'py xray-del "{XC}" proxy_two_example_com; py xray-prepare "{XC}" native; cat "{XC}"')
 xc = json.loads(out)
@@ -744,7 +753,7 @@ rc, out, _ = bash(f'py xray-prepare "{XF}" native && py xray-main "{XF}" B && py
 xf = json.load(open(XF))
 mains = [r for r in xf["routing"]["rules"] if r.get("inboundTag")]
 chk("Xray: чужой тег tun — одно общее правило, выход по умолчанию меняется",
-    rc == 0 and out.strip() == "B" and len(mains) == 1 and mains[0] == {"type": "field", "inboundTag": ["tun-in"], "outboundTag": "B"}
+    rc == 0 and out.strip() == "B" and len(mains) == 1 and mains[0] == {"type": "field", "inboundTag": ["tun-in", "socks-in"], "outboundTag": "B"}
     and xf["inbounds"][0]["tag"] == "tun-in", [out, xf])
 chk("Xray: у входа tun имя xray0 и в старом конфиге без имени — Xray 26.x иначе называет его utunN",
     xf["inbounds"][0]["settings"].get("name") == "xray0", xf["inbounds"][0])
@@ -791,7 +800,8 @@ emit_script "$USQUE_UP_HOOK" 'usque_on_connect' WARP_IF WARP_TABLE WARP_PEERS US
 ls "{ROOT}/scripts"''')
 # ══ часть: основа
 scripts = out.split()
-chk("скрипты сгенерированы", rc == 0 and len(scripts) == 11, err + out)
+# Сторож туннелей выписывают и сами туннели при включении — мог появиться раньше
+chk("скрипты сгенерированы", rc == 0 and len(set(scripts) - {"TUNFAIL_SCRIPT"}) == 11, err + out)
 for s in scripts:
     r = subprocess.run(["bash", "-n", os.path.join(ROOT, "scripts", s)], capture_output=True, text=True)
     chk(f"bash -n {s}", r.returncode == 0, r.stderr)
@@ -2521,7 +2531,7 @@ rc, out, err = bash(f'py xray-restore-clean "{XRC}" && py xray-prepare "{XRC}" n
 xc = json.load(open(XRC))
 chk("Xray из бэкапа: правило своего tun с чужим тегом сохраняется (выход b), кривые записи — убраны без падения",
     rc == 0 and out.strip().splitlines()[-1] == "b" and "\x1b" not in out and "Traceback" not in err
-    and [r for r in xc["routing"]["rules"] if r.get("inboundTag")] == [{"inboundTag": ["tun-in"], "outboundTag": "b"}],
+    and [r for r in xc["routing"]["rules"] if r.get("inboundTag")] == [{"inboundTag": ["tun-in", "socks-in"], "outboundTag": "b"}],
     [out, err[-300:], xc["routing"]])
 chk("адрес tun2socks не по формату не восстановлен", not os.path.exists(os.path.join(ROOT, "etc/tun2socks/proxy.txt")))
 with open(os.path.join(ROOT, "etc/dnscrypt-proxy/dnscrypt-proxy.toml")) as f:
@@ -5757,7 +5767,7 @@ chk("сторож: третий провал — клиенты напрямую
     out.index("FAILOVER") < out.index("AUTOPILOT") < out.index("RECOVER") and "FAILOVER: клиенты идут напрямую" in out, out)
 rc, out, _ = bash(APRE + 'ip() { [[ "$1 $2" == "link del" ]] && echo "DEL"; return 0; }; warp_ping() { return 1; }; '
                   'warp_wg_bringup() { :; }; _warp_autopilot() { echo AUTOPILOT; }; tunnel_conflict() { :; }; '
-                  'rm -f "$WARP_HEALTH_RETRY"; warp_health_recover')
+                  'rm -f "$WARP_HEALTH_RETRY"; echo active > "$WARP_STATE"; warp_health_recover; rm -f "$WARP_STATE"')
 chk("попытка вернуть WARP: узел молчит — warp0 снят, автопилот ищет другой", "DEL" in out and "AUTOPILOT" in out, out)
 rc, out, _ = bash(WSPRE + '_warp_health_emit && cat "$WARP_HEALTH_SCRIPT"')
 chk("скрипт сторожа несёт автопилот и путь к awg2", "_warp_autopilot ()" in out and "SCRIPT_PATH=" in out

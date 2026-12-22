@@ -135,6 +135,7 @@ smtpblock_disable() {
   rm -f "$SMTPBLOCK_FLAG"
   remove_unit "$SMTPBLOCK_TIMER" "${SMTPBLOCK_TIMER%.timer}.service" "$SMTPBLOCK_UNIT"
   smtpblock_down
+  fw_saved_forget "$SMTPBLOCK_TAG"
   log_info "почта (порт 25): открыта для клиентов"
   ok "Порт 25 снова открыт для клиентов VPN"
 }
@@ -168,20 +169,14 @@ do_smtpblock_menu() {
   done
 }
 
-# Таймер молчит дольше трёх часов (сброшен, заглох) — перезапустить
 smtpblock_watchdog() {
-  local f="${SMTPBLOCK_FLAG%/*}/.smtpblock-heal" age
   smtpblock_on || return 0
-  [[ -f "$f" ]] || return 0
-  age=$(( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) ))
-  (( age < 10800 )) && return 0
-  touch "$f"
-  timer_heal "$SMTPBLOCK_TIMER"
-  systemctl start --no-block "${SMTPBLOCK_TIMER%.timer}.service" &>/dev/null || true
+  blocklist_watchdog "${SMTPBLOCK_FLAG%/*}/.smtpblock-heal" "$SMTPBLOCK_FLAG" "$SMTPBLOCK_UNIT" "$SMTPBLOCK_TIMER" _smtpblock_emit
 }
 
 smtpblock_remove() {
   remove_unit "$SMTPBLOCK_TIMER" "${SMTPBLOCK_TIMER%.timer}.service" "$SMTPBLOCK_UNIT"
   smtpblock_down
+  fw_saved_forget "$SMTPBLOCK_TAG"
   rm -f "$SMTPBLOCK_FLAG" "${SMTPBLOCK_FLAG%/*}/.smtpblock-heal" "$SMTPBLOCK_SCRIPT"
 }

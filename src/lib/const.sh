@@ -340,6 +340,9 @@ RUBLOCK_MARK="0x52420000/0xffff0000" RUBLOCK_PRIO=85
 RUBLOCK_UNIT="awg2-rublock.service" RUBLOCK_TIMER="awg2-rublock-update.timer"
 
 # ── Почта: исходящий SMTP (порт 25) клиентов закрыт ──
+# Правила, сохранённые «netfilter-persistent save» (iptables-persistent)
+FW_SAVED_DIR="/etc/iptables"
+
 SMTPBLOCK_FLAG="$STATE_DIR/smtpblock"        # есть файл — включено
 SMTPBLOCK_SCRIPT="/usr/local/bin/awg2-smtpblock"
 SMTPBLOCK_TAG="awg2-smtpblock"
@@ -350,6 +353,8 @@ TUNFAIL_CONF="/etc/awg2/tunnel-fail.conf"    # warp=block, xray=direct… (не�
 TUNFAIL_SCRIPT="/usr/local/bin/awg2-tunfail"
 TUNFAIL_LOG="/var/log/awg2-tunfail.log"
 TUNFAIL_UNIT="awg2-tunfail.service" TUNFAIL_TIMER="awg2-tunfail.timer"
+TUNFAIL_RUN="/run/awg2-tunfail"              # когда сторож пробовал вернуть туннель: …-xray, …-t2s
+NETWORKD_DROPIN="/etc/systemd/networkd.conf.d/50-awg2-keep-rules.conf"
 
 # Интерфейсы, которые поднимает сам awg2: их адрес не может быть Endpoint
 # клиента, и маршрут через них — не аплинк сервера.

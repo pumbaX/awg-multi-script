@@ -92,6 +92,8 @@ EOF
     return 1
   fi
   for i in $(seq 1 10); do grep -q "lookup $T2S_TABLE" <<< "$(ip rule show)" && break; sleep 0.5; done
+  tunnel_fallen_off tun2socks
+  _tunfail_units || true
   ok "tun2socks включён: все клиенты идут через $proxy"
 }
 

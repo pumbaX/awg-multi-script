@@ -173,7 +173,7 @@ _api_status() {
     _kv tunnels.xray "$(_api_tun xray_is_up "$XRAY_CONF")"
     # Для оповещений бота: Xray включён, а не работает (down|notraffic)
     if [[ -f "$XRAY_STATE" ]]; then
-      _kv tunnels.xray_fail "$(xray_fail)"; _kv tunnels.xray_block:b "$(_b tunfail_block xray)"
+      _kv tunnels.xray_fail "$(xray_fail)"; _kv tunnels.xray_why "$(xray_fail_why)"; _kv tunnels.xray_block:b "$(_b tunfail_block xray)"
     fi
     _kv tunnels.tun2socks "$(_api_tun t2s_is_up "$T2S_CONF")"
     _kv tunnels.exits "$(_api_tun exits_is_up "$EXITS_DIR"/awg-exit-*.conf)"
@@ -668,7 +668,7 @@ _api_warp() {
     install) if [[ "$be" == wg ]]; then warp_wg_install; else warp_usque_install; fi ;;
     up) warp_up ;;
     down) warp_down ;;
-    restart) warp_down quiet; warp_up ;;
+    restart) warp_restart ;;
     # Для уведомлений бота: отвечает ли поднятый warp0. С health-check
     # проверяет он сам — тогда без пинга, кроме «probe ping» (бот ждёт конца
     # сбоя); failover — клиентов увёл health-check
@@ -725,7 +725,7 @@ _api_xray() {
         xray_client_outs | tr '|' '\t' | _kvr clients name ip out
         # Выходы для карточек: протокол, защита, транспорт, адрес
         printf '%s\n' "${outs[@]}" | _kvr outs tag proto sec net host port:n name ms:n tcp:n at:n
-        _kv ru:b "$(_b xray_ru_on)"; _kv fail "$(xray_fail)"; _kv sub:b "$(_b xray_sub_any)"
+        _kv ru:b "$(_b xray_ru_on)"; _kv fail "$(xray_fail)"; _kv why "$(xray_fail_why)"; _kv sub:b "$(_b xray_sub_any)"
         _kv sub_name "$(xray_sub_on && xray_sub_name)"
         # Подписки: номер, начало тегов её серверов, название — группы на экранах
         local sid

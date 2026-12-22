@@ -428,6 +428,8 @@ _helpers_refresh_run() {  # отметка штамп
     # Прежние версии ставили блок DoT в FORWARD ниже ACCEPT — он не работал;
     # перехват на wgobf0 (WG + обфускатор) — с v1.2.64
     iface_up && { dns_rules_down; dns_rules_up; dns_ufw_allow; }
+    # Прежние версии включали route_localnet на всех интерфейсах, и на внешнем
+    _dns_sysctl_write
   fi
   if (( $(cascade_count) )); then
     _cascade_persist && cascade_apply_all
@@ -443,7 +445,11 @@ _helpers_refresh_run() {  # отметка штамп
   rublock_on && _rublock_emit &>/dev/null
   smtpblock_on && _smtpblock_emit &>/dev/null
   rudirect_on && _rudirect_emit &>/dev/null
-  tunfail_any_block && _tunfail_emit &>/dev/null
+  if rublock_on || rudirect_on; then networkd_keep_rules; fi
+  # Прежние версии оставляли включённым упавший туннель, когда включали другой:
+  # после перезагрузки поднимались оба
+  if warp_failed && [[ -n "$(tunnel_conflict warp)" ]]; then warp_down quiet &>/dev/null; fi
+  if [[ -f "$XRAY_STATE" ]] && ! xray_is_up && [[ -n "$(tunnel_conflict xray)" ]]; then xray_down quiet &>/dev/null; fi
   # Маршруты Xray: с v1.2.0 перед inbound tun нет NAT (свой выход клиенту)
   [[ -f "$XRAY_ROUTING_SCRIPT" ]] && _xray_emit_routing
   # Xray 26.7+ без имени у входа tun поднимает utunN вместо xray0 — имя в
@@ -457,7 +463,14 @@ _helpers_refresh_run() {  # отметка штамп
     _xray_write_units "$(unit_file_exists "$XRAY_TUN_UNIT" && echo tun2socks || echo native)" &>/dev/null
     [[ -f "$XRAY_STATE" ]] || systemctl reset-failed "$XRAY_ROUTING_UNIT" &>/dev/null
   fi
-  wgobf_installed && _wgobf_write_service_files
+  # Сторож правил клиентов — у всех включённых туннелей, а не только «блокировать»
+  _tunfail_need && _tunfail_units &>/dev/null
+  if wgobf_installed; then
+    _wgobf_write_service_files
+    ip link show "$WGOBF_IF" &>/dev/null && ipt_ins -t mangle PREROUTING -i "$WGOBF_IF" -d 169.254.0.0/16 -j DROP -m comment --comment "$WGOBF_TAG"
+  fi
+  # Метаданные хостера закрыты клиентам и на серверах, созданных раньше
+  conf_meta_sync && iface_up && ipt_ins -t mangle PREROUTING -i "$AWG_IF" -d 169.254.0.0/16 -j DROP
   # С v1.2.72 клиенты в туннеле видят соседей: правило «к клиентам — по main»
   # ставит подъём туннеля, а уже работающему — сразу
   if grep -qE "lookup [0-9]+\$" <<< "$(ip rule show 2>/dev/null)"; then

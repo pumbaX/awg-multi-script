@@ -17,6 +17,8 @@ REJECTME. Перезапуск туннеля — заглушка с журна
 import base64
 import json
 import os
+import re
+import subprocess
 import sys
 import time
 
@@ -43,7 +45,11 @@ with open(XSTUB, "w") as f:
     f.write(r"""#!/usr/bin/env bash
 [[ "$1" == version ]] && { echo "Xray 26.3.27 (stub)"; exit 0; }
 # Проверка выходов: «run -c» без -test — работает, пока не убьют
-[[ "$1" == run && " $* " != *" -test "* ]] && { echo "$*" >> "${SUBSRV:-/tmp}/xray-runs"; exec sleep 30; }
+[[ "$1" == run && " $* " != *" -test "* ]] && { echo "$*" >> "${SUBSRV:-/tmp}/xray-runs"; exec python3 -I -c 'import json, socket, sys, time
+time.sleep(0.5); ss = []
+for i in json.load(open(sys.argv[1]))["inbounds"]:
+    s = socket.socket(); s.setsockopt(1, 2, 1); s.bind(("127.0.0.1", i["port"])); s.listen(5); ss.append(s)
+time.sleep(30)' "$3"; }
 f=""; while (( $# )); do [[ "$1" == -c ]] && { f="$2"; shift; }; shift; done
 grep -q REJECTME "$f" && { echo "failed: REJECTME"; exit 23; }
 grep -q '"protocol": "hysteria"' "$f" && { echo "infra/conf: unknown config id: hysteria"; exit 23; }
@@ -88,6 +94,7 @@ xray_restart() {{
 xray_up() {{ echo "xray_up" >> "$CALLS"; return 0; }}
 xray_down() {{ echo "xray_down" >> "$CALLS"; rm -f "$XRAY_STATE"; }}
 xray_is_up() {{ [[ -f "$XRAY_STATE" ]]; }}
+xray_fail() {{ return 1; }}
 peers_sync() {{ :; }}
 '''
 WRAP = os.path.join(TMP, "awg2-api-sub")
@@ -200,6 +207,44 @@ chk("JSON-конфиги Xray (Remnawave, Marzban): выходы с именам
 chk("из чужого выхода убраны sockopt (метка, интерфейс), dialerProxy и sendThrough — и в xhttp extra",
     it and "sockopt" not in s0 and "dialerProxy" not in s0 and "sendThrough" not in s0 and '"mark"' not in s0
     and it[0]["ob"]["streamSettings"]["xhttpSettings"]["extra"]["downloadSettings"]["address"] == "dl.example.net", s0)
+
+
+def evil(stream=None, settings=None):
+    """Подписка из одного сервера с чужими настройками → его выход (или None)."""
+    st = {"vnext": [{"address": "ok.example.net", "port": 443, "users": [{"id": UUID, "encryption": "none"}]}]}
+    st.update(settings or {})
+    dd, _ = parse(json.dumps([{"remarks": "E", "outbounds": [{"protocol": "vless", "settings": st, "streamSettings": stream or {}}]},
+                              {"remarks": "ok", "outbounds": [{"protocol": "trojan", "settings": {"servers": [
+                                  {"address": "fi2.example.net", "port": 443, "password": "p"}]}}]}]))
+    return next((json.dumps(i["ob"], ensure_ascii=False) for i in dd.get("items", []) if i["name"] == "E"), None)
+
+
+e = evil({"SockOpt": {"DialerProxy": "x", "mark": 201}, "\u017fockopt": {"mark": 202}, "security": "tls",
+          "tlsSettings": {"serverName": "s", "masterKeyLog": "/etc/passwd", "MasterKeyLog": "/etc/shadow",
+                          "certificates": [{"certificateFile": "/etc/awg2/x", "keyfile": "/etc/awg2/y"}]}})
+chk("те же настройки другим регистром (Xray его не различает) и запись ключей TLS в файл — убраны",
+    e and '"serverName": "s"' in e and not re.search("(?i)ockopt|dialerproxy|masterkeylog|certificatefile|keyfile|20[12]", e), e)
+e = [evil(settings={"Vnext": [{"address": "127.0.0.1", "port": 1}]}), evil(settings={"address": "127.0.0.1", "port": 1}),
+     evil({"network": "xhttp", "xhttpSettings": {"extra": {"downloadSettings": {"address": "127.0.0.1", "port": 1}}}})]
+chk("внутренний адрес в обход проверки: второй ключ другим регистром, прямо в settings, downloadSettings — сервер пропущен",
+    e == [None] * 3 and evil() is not None, e)
+HP = os.path.join(TMP, "helper_mod.py")
+sh(f'printf "%s\\n" "$_PY_HELPER" > "{HP}"')
+r = subprocess.run([sys.executable, "-I", "-c", """
+import importlib.util, socket, sys, time
+s = importlib.util.spec_from_file_location("h", sys.argv[1]); h = importlib.util.module_from_spec(s); s.loader.exec_module(h)
+A = {"lo.example.net": ["127.0.0.1"], "mix.example.net": ["8.8.8.8", "10.0.0.5"], "six.example.net": ["::1"], "map.example.net": ["::ffff:127.0.0.1"],
+     "ok.example.net": ["8.8.8.8", "2606:4700::1"], "fake.example.net": ["198.18.0.7"]}
+def gai(host, *a, **k):
+    if host == "slow.example.net": time.sleep(30)
+    if host not in A: raise socket.gaierror(-2, "нет")
+    return [(2, 1, 6, "", (ip, 0)) for ip in A[host]]
+socket.getaddrinfo = gai
+t = time.time()
+print(sorted(h._sub_local_names(list(A) + ["none.example.net", "slow.example.net"], 1)), time.time() - t < 5)
+""", HP], capture_output=True, text=True, timeout=60)
+chk("домен сервера ведёт на 127.0.0.1 или в частную сеть — пропуск; DNS не ответил, fake-ip — не повод",
+    r.stdout.strip() == "['lo.example.net', 'map.example.net', 'mix.example.net', 'six.example.net'] True", [r.stdout, r.stderr[-400:]])
 for label, body, want in (
         ("sing-box", json.dumps({"outbounds": [{"type": "vless", "server": "a.example.net"}]}), "sing-box"),
         ("Clash", "proxies:\n  - name: a\n    type: vless\n", "Clash"),
@@ -222,6 +267,30 @@ chk("внутренние адреса (127.0.0.1, частные, localhost, ::
 d, out = parse("\n".join([L_TROJAN, L_TROJAN, L_TROJAN.replace("secret", "other")]))
 chk("повтор сервера — один раз; тот же адрес с другим ключом — свой тег с номером",
     [i["tag"] for i in d.get("items", [])] == ["sub_fi1_example_net_443", "sub_fi1_example_net_443_2"], out)
+# CDN: адрес и порт у серверов общий, различаются путём. Провайдер переставил строки
+CDN = {k: f"vless://{UUID}@cdn.example.net:443?security=tls&type=ws&path=/{k}#{k}" for k in ("nl", "de", "ru", "fi")}
+
+
+def cdn(order, args="", skip=""):
+    open(os.path.join(TMP, "body"), "w").write("\n".join(CDN[k] for k in order))
+    open(os.path.join(TMP, "skip"), "w").write(skip)
+    _, o, er = sh(f'cd "{TMP}"; py xray-sub-parse body parsed.json sub_ {args}; py xray-sub-skip parsed.json all skip; cp all.ids prev.ids; '
+                  'py xray-sub-apply conf parsed.json names sub_; py xray-main-get conf; cut -f1,2,3 all')
+    return {ln.split("\t")[1]: (ln.split("\t")[0][24:], ln.split("\t")[2]) for ln in o.splitlines() if "\t" in ln}, o + er
+
+
+sh(f'py xray-default "{TMP}/conf"')
+T2 = "sub_cdn_example_net_443_2"
+a, o1 = cdn(["nl", "de", "ru"], "conf prev.ids", T2)
+b, o2 = cdn(["ru", "fi", "de", "nl"], "conf prev.ids", T2)
+chk("CDN: серверы переставлены — теги, исключённый сервер и клиенты остаются на своих, новому — свободный номер",
+    a == {"nl": ("", "0"), "de": ("2", "1"), "ru": ("3", "0")} and b == dict(a, fi=("4", "0")), [o1, o2])
+b, o2 = cdn(["de", "ru", "fi", "nl"], "conf prev.ids", T2)
+chk("…тот же набор в другом порядке — «без изменений», туннель не перезапускается", '"changed": false' in o2, o2)
+os.remove(os.path.join(TMP, "prev.ids"))
+b, o2 = cdn(["de", "fi", "ru", "nl"], "conf prev.ids")
+chk("…файла отпечатков ещё нет (обновление со старой версии) — теги берутся из конфига Xray",
+    b == {"nl": ("", "0"), "de": ("2", "0"), "ru": ("3", "0"), "fi": ("4", "0")}, [b, o2])
 many = "\n".join("trojan://p@s%d.example.net:443#S%d" % (i, i) for i in range(130))
 d, out = parse(many)
 chk("больше 100 серверов — берутся первые 100, с пометкой", len(d.get("items", [])) == 100
@@ -330,6 +399,11 @@ chk("туннель с новыми серверами не поднялся —
     not r.get("ok") and json.dumps(conf(), sort_keys=True) == before and open(SUBLIST).read() == list_before
     and open(PEERS).read() == peers_before and "xray_up" in calls()
     and "оставлены прежние" in (api("xray", "sub")["data"]["error"]), [r.get("log"), calls()])
+AUTO = 'sed -i "s/^CHECKED=.*/CHECKED=1/; s/^UPDATED=.*/UPDATED=1/" "$XRAY_SUB_CONF"; : > "$CALLS"; '
+rc, out, _ = sh(AUTO + 'xray_sub_update auto; echo "T1=$(grep -c xray_restart "$CALLS")"; '
+                'sed -i "s/^REJECTED=.*/REJECTED=1/" "$XRAY_SUB_CONF"; ' + AUTO + f'touch "{SUBSRV}/restartfail"; xray_sub_update auto; echo "T2=$(grep -c xray_restart "$CALLS")"')
+chk("таймер с тем же нерабочим списком рабочий туннель каждый час не рвёт — новая попытка через 6 часов",
+    "T1=0" in out and "T2=1" in out and json.dumps(conf(), sort_keys=True) == before, out)
 os.remove(STATEF)
 for label, kw, want in (("404", {"rc": 22, "err": "curl: (22) The requested URL returned error: 404"}, "ошибкой 404"),
                         ("таймаут", {"rc": 28, "err": "curl: (28) Operation timed out"}, "не ответил за 60 с"),
@@ -657,7 +731,8 @@ CHK = os.path.join(TMP, "chkbin")
 os.makedirs(CHK, exist_ok=True)
 with open(os.path.join(CHK, "curl"), "w") as f:
     f.write("""#!/usr/bin/env bash
-p=""; while (( $# )); do [[ "$1" == --socks5-hostname ]] && { p="${2##*:}"; shift; }; shift; done
+p=""; u="${!#}"; while (( $# )); do [[ "$1" == --socks5-hostname ]] && { p="${2##*:}"; shift; }; shift; done
+[[ "$u" == *gstatic* && " $FAKE_GSTATIC " == *" $p "* ]] && { printf '000 0.000'; exit 7; }
 echo "$p" >> "$SUBSRV/chk-calls"
 [[ " $FAKE_DEAD " == *" $p "* ]] && { printf '000 0.000'; exit 7; }
 printf '204 0.%03d' $(( 100 + (p - 45000) * 10 ))
@@ -665,8 +740,8 @@ printf '204 0.%03d' $(( 100 + (p - 45000) * 10 ))
 os.chmod(os.path.join(CHK, "curl"), 0o755)
 
 
-def capi(*a, dead=""):
-    return api(*a, env={"PATH": CHK + ":" + ENV["PATH"], "XRAY_CHECK_BASE": "45000", "FAKE_DEAD": dead})
+def capi(*a, dead="", gstatic=""):
+    return api(*a, env={"PATH": CHK + ":" + ENV["PATH"], "XRAY_CHECK_BASE": "45000", "FAKE_DEAD": dead, "FAKE_GSTATIC": gstatic})
 
 
 CHECKF = os.path.join(XDIR, "check.tsv")
@@ -703,6 +778,29 @@ os.utime(CHECKF, (time.time() - 3600,) * 2)
 r = capi("xray", "check", "auto")
 chk("check auto: час прошёл — проверяет, молча, итог — в журнал", r.get("ok")
     and open(os.path.join(SUBSRV, "chk-calls")).read().count("\n") > calls_before and "Отвечают" not in r.get("log", ""), r)
+XC = os.path.join(XDIR, "config.json")
+os.utime(CHECKF, (os.path.getmtime(XC) - 5,) * 2)
+n0 = open(os.path.join(SUBSRV, "chk-calls")).read().count("\n")
+capi("xray", "check", "auto")
+chk("check auto: серверы менялись после проверки — проверяет сразу, прежний итог не выдаётся за новый",
+    open(os.path.join(SUBSRV, "chk-calls")).read().count("\n") > n0)
+r = capi("xray", "check", gstatic="45000 45001")
+chk("проверка: у выхода закрыт gstatic или запрос потерялся — второй адрес, а не «не отвечает»",
+    "Не отвечают" not in r.get("log", "") and "Отвечают %d из %d" % (len(xt), len(xt)) in r.get("log", ""), r.get("log"))
+conf0 = open(XC).read()
+said = {}
+for strat in ("random", "roundRobin", "leastPing"):
+    sh('py xray-balancer "$XRAY_CONF" %s' % strat)
+    said[strat] = "Переключи его на leastPing" in capi("xray", "check", dead="45001").get("log", "")
+said["живые"] = "Переключи его" in capi("xray", "check").get("log", "")
+chk("проверка: random и roundRobin при неотвечающих выходах — совет перейти на leastPing; при leastPing — нет",
+    said == {"random": True, "roundRobin": True, "leastPing": False, "живые": False}, said)
+hy = {"outbounds": [{"tag": "hy", "protocol": "hysteria", "settings": {"address": "h.example.net", "port": 443}},
+                    {"tag": "tc", "protocol": "trojan", "settings": {"servers": [{"address": "t.example.net", "port": 443}]}}]}
+json.dump(hy, open(os.path.join(TMP, "hy.json"), "w"))
+rc, out, _ = sh('py xray-check-conf "%s/hy.json" "%s/hy.out" 45000' % (TMP, TMP))
+chk("проверка: у сервера на UDP (hysteria2) TCP-пинга нет — и не ждём его", [x.split("\t")[3] for x in out.strip().splitlines()] == ["0", "443"], out)
+open(XC, "w").write(conf0)
 svc = open(os.path.join(UNITS, "awg-xray-sub.service")).read()
 chk("таймер подписки: после обновления — проверка выходов (сбой проверки не роняет службу)",
     "ExecStartPost=-" in svc and "api xray check auto" in svc, svc)

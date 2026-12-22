@@ -5,9 +5,9 @@
 #
 # Маршруты: общая таблица 202 (одна нода или ECMP между всеми), плюс
 # персональные таблицы 210-249 — клиенту можно назначить свою ноду.
-# Номер персональной таблицы — порядок ноды в отсортированном списке: между
-# остановкой и запуском правила пересоздаются целиком, поэтому сдвиг номера
-# после добавления ноды ничего не ломает.
+# Номер персональной таблицы — порядок ноды в отсортированном списке: после
+# добавления или удаления ноды маршруты и правила сверяются целиком
+# (exits_routing_refresh), поэтому сдвиг номера ничего не ломает.
 #
 # exits_state: «active|inactive», mode=all|peers, balancer=single|ecmp, single_exit=,
 # order= (запасные ноды общего выхода по порядку, через запятую),
@@ -106,6 +106,14 @@ exits_rules_clear() {
 # через неё; упала или не поднята — в её таблице общий выход (вернётся нода —
 # сторож вернёт и маршрут, правило клиента не трогая); удалена — общая таблица.
 exits_peer_rule() {  # строка «живые ноды через пробел, по порядку»
+  local pip table
+  read -r pip table < <(_exits_peer_want "$1" "${2:-}")
+  [[ -n "$pip" && -n "$table" ]] || return 0
+  ip rule add from "$pip" lookup "$table" priority "$EXITS_TABLE" || true
+}
+
+# Маршрут в таблице клиента — на месте; печатает «адрес таблица»
+_exits_peer_want() {  # строка «живые ноды через пробел, по порядку»
   local line="${1//[[:space:]]/}" live=() pip pnode="" table t
   read -r -a live <<< "${2:-}"
   pip="${line%%|*}"
@@ -122,7 +130,39 @@ exits_peer_rule() {  # строка «живые ноды через пробе�
     fi
     [[ "$table" == "$t" ]] && rt_fail_route "$t"
   fi
-  ip rule add from "$pip" lookup "$table" priority "$EXITS_TABLE" || true
+  echo "$pip $table"
+}
+
+# Правила клиентов — по спискам и режиму: недостающие добавить, лишние снять.
+# Маршруты персональных таблиц ставит _exits_peer_want раньше правил.
+_exits_rules_apply() {  # живые ноды...
+  local line net want="" t
+  # Клиенты WG + обфускатора — своим списком, при любом режиме клиентов AWG
+  if [[ -f "$EXITS_PEERS.wgobf" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do want+="$(_exits_peer_want "$line" "$*")"$'\n'; done < "$EXITS_PEERS.wgobf"
+  fi
+  if [[ "$(exits_state_get mode)" == peers ]]; then
+    if [[ -f "$EXITS_PEERS" ]]; then
+      while IFS= read -r line || [[ -n "$line" ]]; do want+="$(_exits_peer_want "$line" "$*")"$'\n'; done < "$EXITS_PEERS"
+    fi
+  else
+    net=$(server_net) || return 1
+    want+="$net $EXITS_TABLE"$'\n'
+  fi
+  # shellcheck disable=SC2046  # номера таблиц — по словам
+  rt_rules_sync "$EXITS_TABLE" "$EXITS_TABLE" $(seq "$EXITS_TABLE_BASE" "$EXITS_TABLE_MAX") <<< "$want"
+}
+
+# «Недоступно» во всех таблицах exit-нод, где есть клиенты (живых нод нет, режим
+# «блокировать»): сперва оно, потом прочь мёртвый маршрут
+_exits_hold() {
+  local t rules
+  rules=$(ip rule show 2>/dev/null)
+  for t in "$EXITS_TABLE" $(seq "$EXITS_TABLE_BASE" "$EXITS_TABLE_MAX"); do
+    [[ "$t" == "$EXITS_TABLE" ]] || grep -qE "lookup $t\$" <<< "$rules" || continue
+    ip route replace unreachable default metric 4096 table "$t" 2>/dev/null || true
+    rt_live_drop "$t"
+  done
 }
 
 # ── Сторож нод ────────────────────────────────────────────
@@ -229,33 +269,22 @@ exits_why_text() {  # link|silent|nonet → пояснение
   esac
 }
 
-# Есть правила клиентов exit-нод (общая или персональные таблицы)
-_exits_has_rules() {
-  ip rule show 2>/dev/null | awk -v a="$EXITS_TABLE" -v lo="$EXITS_TABLE_BASE" -v hi="$EXITS_TABLE_MAX" '
-    $(NF - 1) == "lookup" && ($NF == a || ($NF >= lo && $NF <= hi)) { f = 1 } END { exit !f }'
-}
-
-# Живые ноды поменялись — маршруты на ходу. Правила клиентов не трогаем: так
-# нет мгновения, когда клиент уходит напрямую.
+# Маршруты и правила — по спискам и живым нодам, на ходу: сперва маршруты, потом
+# недостающие правила, лишние снимаются последними. Так нет мгновения, когда
+# клиент exit-нод уходит напрямую.
 exits_routing_refresh() {
   local live=() rules n t
   mapfile -t live < <(exits_live_nodes)
-  if ! _exits_has_rules; then
-    # Правил нет: ноды лежали в режиме «напрямую» (или маршруты ещё не ставились)
-    if (( ${#live[@]} )); then exits_routing_start; fi
-    return
-  fi
-  rules=$(ip rule show 2>/dev/null)
   if (( ! ${#live[@]} )); then
     if [[ "$(rt_fail_mode exits)" == block ]]; then
       # Как при упавшем туннеле: в таблицах только «недоступно», клиенты ждут
-      for t in "$EXITS_TABLE" $(seq "$EXITS_TABLE_BASE" "$EXITS_TABLE_MAX"); do
-        [[ "$t" == "$EXITS_TABLE" ]] || grep -qE "lookup $t\$" <<< "$rules" || continue
-        ip route flush table "$t" 2>/dev/null || true
-        ip route replace unreachable default metric 4096 table "$t" 2>/dev/null || true
-      done
+      _exits_hold
+      _exits_rules_apply
+      # Новой таблице (нода клиента сменилась) — тоже «недоступно»
+      _exits_hold
     else
       exits_rules_clear
+      echo "живых exit-нод нет — клиенты идут напрямую" >&2
     fi
     return 0
   fi
@@ -265,11 +294,37 @@ exits_routing_refresh() {
   # Персональные ноды: живая — своя, упавшая — общий выход
   while IFS= read -r n; do
     t=$(exits_table_for "$n") || continue
-    grep -qE "lookup $t\$" <<< "$rules" || continue
     if [[ " ${live[*]} " == *" $n "* ]]; then ip route replace default dev "awg-exit-$n" table "$t" 2>/dev/null || true
     else _exits_shared_route "$t" "${live[@]}" || true; fi
     rt_fail_route "$t"
   done < <(exits_nodes)
+  _exits_rules_apply "${live[@]}" || return 1
+  # Удержанный другой туннель — отпустить, таблицы без клиентов — очистить
+  rt_release_held "$EXITS_TABLE"
+  rules=$(ip rule show 2>/dev/null)
+  for t in $(seq "$EXITS_TABLE_BASE" "$EXITS_TABLE_MAX"); do
+    grep -qE "lookup $t\$" <<< "$rules" || ip route flush table "$t" 2>/dev/null || true
+  done
+  return 0
+}
+
+# Маршрут общего выхода и правила клиентов на месте (живых нод нет — нечего и сверять)
+_exits_intact() {
+  local rules n line t live
+  live=$(exits_live_nodes)
+  [[ -n "$live" ]] || return 0
+  rt_table_live "$EXITS_TABLE" || return 1
+  rules=$(ip rule show 2>/dev/null)
+  if [[ "$(exits_state_get mode)" != peers ]]; then
+    n=$(server_net) || return 0
+    [[ "$rules" == *"from $n lookup $EXITS_TABLE"* ]] || return 1
+  fi
+  while read -r line t; do
+    [[ "$rules" =~ from\ ${line//./\\.}\ lookup\ ([0-9]+) ]] || return 1
+    t="${BASH_REMATCH[1]}"
+    (( t == EXITS_TABLE || (t >= EXITS_TABLE_BASE && t <= EXITS_TABLE_MAX) )) || return 1
+    (( t == EXITS_TABLE )) || rt_table_live "$t" || return 1
+  done < <(if [[ "$(exits_state_get mode)" == peers ]]; then rt_rules_want "$EXITS_PEERS" 0; else rt_rules_want "$EXITS_PEERS.wgobf" 0; fi)
   return 0
 }
 
@@ -301,6 +356,8 @@ exits_health_run() {
   now=$(date +%s)
   for i in "${!nodes[@]}"; do
     n="${nodes[$i]}"
+    # Пока шла проба, ноду удалили — её состояние досталось бы новой с тем же именем
+    [[ -f "$EXITS_DIR/awg-exit-$n.conf" ]] || continue
     read -r st fails oks since why <<< "$(_exits_hstate "$n")"
     if [[ "${res[$i]}" == ok ]]; then
       fails=0; oks=$((oks + 1))
@@ -318,9 +375,20 @@ exits_health_run() {
     fi
     _exits_hset "$n" "$st" "$fails" "$oks" "$since" "$why"
   done
-  (( changed )) || return 0
   rt_tunnel_on "$EXITS_TABLE" || return 0
-  exits_routing_refresh
+  # Служба маршрутов не дождалась нод при загрузке — запустить: ноды уже подняты
+  if [[ -n "$(exits_live_nodes)" ]] && systemctl is-failed --quiet "$EXITS_UNIT" 2>/dev/null; then
+    _exits_hlog "ноды поднялись — запускаю маршруты клиентов"
+    systemctl reset-failed "$EXITS_UNIT" 2>/dev/null
+    systemctl --no-block start "$EXITS_UNIT" 2>/dev/null
+    return 0
+  fi
+  if (( ! changed )); then
+    # Маршрут или правила сняли мимо Тулзы (перезапуск systemd-networkd) — вернуть
+    _exits_intact && return 0
+    _exits_hlog "маршруты или правила клиентов пропали — возвращаю"
+  fi
+  exits_routing_refresh 2>/dev/null
   after=$(exits_shared_now)
   if [[ "$after" != "$before" ]]; then
     if [[ -n "$after" ]]; then _exits_hlog "общий выход: ${before:-нет} → $after"
@@ -330,52 +398,27 @@ exits_health_run() {
   return 0
 }
 
+# Запуск службы: дождаться интерфейсов нод (при загрузке они появляются не
+# сразу) и поставить маршруты. На ходу ждать незачем — exits_routing_refresh.
 exits_routing_start() {
-  local mode up=() live=() n i net line
-  mode=$(exits_state_get mode); mode="${mode:-all}"
-  # При загрузке интерфейсы нод появляются не сразу
+  local up=() n i
   for i in $(seq 1 20); do
     mapfile -t up < <(exits_up_nodes)
     (( ${#up[@]} == $(exits_nodes | grep -c .) )) && break
     sleep 0.5
   done
   (( ${#up[@]} )) || { echo "ни одна exit-нода не поднята" >&2; return 1; }
-  mapfile -t live < <(exits_live_nodes)
-  net=$(server_net) || return 1
-  rt_release_held "$EXITS_TABLE"
-  exits_rules_clear
+  server_net >/dev/null || return 1
   for n in "${up[@]}"; do rt_fw_up "awg-exit-$n"; done
-  if (( ${#live[@]} )); then _exits_shared_route "$EXITS_TABLE" "${live[@]}" || return 1; fi
-  # Режим «блокировать»: нода упала — клиенты в «недоступно», а не напрямую
-  rt_fail_route "$EXITS_TABLE"
-  # Живых нод нет (сторож признал все упавшими), режим «напрямую» — клиентов не ведём
-  if (( ! ${#live[@]} )) && [[ "$(rt_fail_mode exits)" != block ]]; then
-    echo "живых exit-нод нет — клиенты идут напрямую" >&2
-    return 0
-  fi
-  # Клиенты WG + обфускатора — своим списком, при любом режиме клиентов AWG
-  if [[ -f "$EXITS_PEERS.wgobf" ]]; then
-    while IFS= read -r line; do exits_peer_rule "$line" "${live[*]}"; done < "$EXITS_PEERS.wgobf"
-  fi
-  if [[ "$mode" == all ]]; then
-    ip rule add from "$net" lookup "$EXITS_TABLE" priority "$EXITS_TABLE"
-    return 0
-  fi
-  [[ -f "$EXITS_PEERS" ]] || return 0
-  while IFS= read -r line; do exits_peer_rule "$line" "${live[*]}"; done < "$EXITS_PEERS"
+  exits_routing_refresh
 }
 
 exits_routing_stop() {
-  local n t rules
+  local n
   # «Блокировать» и exit-ноды включены — остановка (перезапуск, сбой), а не
   # выключение: клиенты остаются в своих таблицах, там только «недоступно»
   if [[ "$(rt_fail_mode exits)" == block ]] && rt_tunnel_on "$EXITS_TABLE"; then
-    rules=$(ip rule show 2>/dev/null)
-    for t in "$EXITS_TABLE" $(seq "$EXITS_TABLE_BASE" "$EXITS_TABLE_MAX"); do
-      [[ "$t" == "$EXITS_TABLE" ]] || grep -qE "lookup $t\$" <<< "$rules" || continue
-      ip route flush table "$t" 2>/dev/null || true
-      ip route replace unreachable default metric 4096 table "$t" 2>/dev/null || true
-    done
+    _exits_hold
     mkdir -p "$(dirname "$TUNFAIL_LOG")" 2>/dev/null
     echo "[$(date '+%F %T')] exit-ноды остановлены — клиенты удержаны до их возврата (режим «блокировать»)" >> "$TUNFAIL_LOG" 2>/dev/null
   else
@@ -400,12 +443,12 @@ exits_routing_run() {
 }
 
 _exits_write_unit() {
-  emit_script "$EXITS_SCRIPT" 'exits_routing_run "$@"' EXITS_DIR EXITS_STATE EXITS_PEERS EXITS_TABLE \
+  emit_script "$EXITS_SCRIPT" 'exits_routing_run "$@"' EXITS_UNIT EXITS_DIR EXITS_STATE EXITS_PEERS EXITS_TABLE \
     EXITS_TABLE_BASE EXITS_TABLE_MAX EXITS_HEALTH_DIR EXITS_LOCK EXITS_HEALTH_LOG EXITS_HC_FAILS EXITS_HC_OKS \
     EXITS_HC_TARGETS EXITS_HC_URL exits_nodes exits_up_nodes exits_state_get exits_table_for \
-    exits_rules_clear exits_peer_rule exits_order _exits_hstate _exits_hset exits_node_dead exits_live_nodes \
+    exits_rules_clear _exits_peer_want _exits_rules_apply _exits_hold _exits_intact exits_order _exits_hstate _exits_hset exits_node_dead exits_live_nodes \
     exits_shared_now _exits_shared_route _exits_probe _exits_server_online _exits_hlog exits_why_text \
-    _exits_has_rules exits_routing_refresh exits_health_run \
+    exits_routing_refresh exits_health_run \
     exits_routing_start exits_routing_stop exits_routing_run "${RT_FUNCS[@]}" || return 1
   write_unit "$EXITS_UNIT" <<EOF
 [Unit]
@@ -458,7 +501,14 @@ _exits_seed_peers() {  # [all]
   return 0
 }
 
-exits_reapply() { exits_is_up && systemctl restart "$EXITS_UNIT" &>/dev/null; return 0; }
+# Список, режим или ноды поменялись — маршруты на ходу: перезапуск службы снимал бы
+# правила всех клиентов и ждал бы лежащую ноду по 10 секунд на каждую правку
+exits_reapply() {
+  exits_is_up || return 0
+  [[ -x "$EXITS_SCRIPT" ]] || _exits_write_unit || return 0
+  "$EXITS_SCRIPT" refresh || warn "Маршруты exit-нод не обновились — проверю ещё раз через полминуты"
+  return 0
+}
 
 # ── Включение / выключение ────────────────────────────────
 exits_up() {  # all|peers
@@ -479,6 +529,8 @@ exits_up() {  # all|peers
     exits_down quiet
     return 1
   fi
+  tunnel_fallen_off exits
+  _tunfail_units || true
   systemctl enable --now "$EXITS_HEALTH_TIMER" &>/dev/null || warn "Сторож exit-нод не запустился — автопереключения не будет"
   if [[ "$mode" == all ]]; then ok "Exit-ноды включены: все клиенты идут через них"
   else ok "Exit-ноды включены: клиентов в списке — $(grep -c . "$EXITS_PEERS" || true)"; fi
@@ -520,6 +572,8 @@ exits_add() {
 exits_node_add() {
   local name="$1" tmp f i why
   [[ "$name" =~ ^[A-Za-z0-9_]{1,6}$ ]] || { err "Имя ноды: латиница, цифры, _, до 6 символов"; return 1; }
+  # «Выход клиента» — нода или off|shared: ноду с таким именем клиенту не назначить
+  [[ "$name" != off && "$name" != shared ]] || { err "Имя $name занято: так в выборе выхода зовутся «напрямую» и «общий выход»"; return 1; }
   f="$EXITS_DIR/awg-exit-$name.conf"
   [[ -f "$f" ]] && { err "Нода $name уже есть"; return 1; }
   [[ -s "$2" ]] || { err "Пустой конфиг"; return 1; }
@@ -595,16 +649,23 @@ exits_delete() {
 exits_node_del() {  # имя
   local n="$1" f
   [[ -f "$EXITS_DIR/awg-exit-$n.conf" ]] || { err "Ноды $n нет"; return 1; }
-  exits_is_up && exits_routing_stop
+  # Сперва клиенты уходят на остальные ноды (эта — «упавшая»), потом она гаснет
+  _exits_hset "$n" down 0 0 "$(date +%s)" link
+  if exits_is_up; then
+    if [[ -n "$(exits_live_nodes)" ]]; then exits_reapply
+    elif [[ "$(exits_nodes | grep -c .)" == 1 ]]; then warn "Нод не осталось"; exits_down
+    fi
+  fi
+  rt_fw_down "awg-exit-$n"
   systemctl disable --now "awg-quick@awg-exit-$n" &>/dev/null || true
-  rm -f "$EXITS_DIR/awg-exit-$n.conf" "$EXITS_HEALTH_DIR/$n"
+  # Под замком сторожа: его проход вернул бы состояние удалённой ноды
+  ( exec 9>"$EXITS_LOCK" && flock -w 30 9
+    rm -f "$EXITS_DIR/awg-exit-$n.conf" "$EXITS_HEALTH_DIR/$n" )
   # Клиенты этой ноды переходят на общий выход
   for f in "$EXITS_PEERS" "$EXITS_PEERS.wgobf"; do [[ -f "$f" ]] && sed -i "s/|$n\$//" "$f"; done
   [[ "$(exits_state_get single_exit)" == "$n" ]] && exits_state_set single_exit ""
   ok "Нода $n удалена"
-  if exits_is_up; then
-    if [[ -n "$(exits_up_nodes)" ]]; then exits_reapply; else warn "Нод не осталось"; exits_down; fi
-  fi
+  exits_reapply
 }
 
 exits_balancer_menu() {
