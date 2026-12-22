@@ -68,6 +68,13 @@ BACKUP_STATE = store.STATE_DIR / "autobackup.json"
 
 CHECK_INTERVAL = int(os.environ.get("AWG_ALERTS_INTERVAL", 120))
 IFACE_STRIKES = 2
+# Проба через выход Xray — запрос по чужой сети: одна-две неудачи подряд обычны и при
+# рабочем выходе. Тревога — после трёх, «снова работает» — после двух удачных; сразу
+# после восстановления новая тревога — только о долгом сбое (выход то есть, то нет)
+XRAY_STRIKES = 3
+XRAY_OK = 2
+XRAY_CALM = 3600
+XRAY_AGAIN = 8
 DISK_WARN, DISK_OK = 90, 85
 BOOT_ID = Path(os.environ.get("AWG_BOOT_ID", "/proc/sys/kernel/random/boot_id"))
 CERT_FULL = Path(os.environ.get("AWG_CERT_FULL", "/etc/awg2/cert/fullchain.pem"))
@@ -492,7 +499,7 @@ async def tick(bot: Bot, st: dict[str, Any]) -> bool:
     # notraffic — служба маршрутов не дождалась трафика через выход: клиенты Xray не в
     # туннеле (напрямую или ждут — «блокировать»); down — Xray не запущен. Работает, но
     # выход отвалился на ходу — проверяет бот сам (через SOCKS Xray): клиенты Xray без
-    # интернета. Две проверки подряд — перезапуск из меню или бота не тревога.
+    # интернета. Несколько проверок подряд — перезапуск из меню или бота не тревога.
     xfail, xdead, xunsure = str(t.get("xray_fail") or ""), False, False
     if not xfail and t.get("xray") == "up" and enabled("xray"):
         p = await api.data("xray", "probe", timeout=40)
@@ -503,10 +510,14 @@ async def tick(bot: Bot, st: dict[str, Any]) -> bool:
         pass                                        # состояние прежнее — до следующей проверки
     elif xfail or xdead:
         st.pop("xray_back", None)
+        st.pop("xray_ok", None)
         st["xray_down"] = _as_int(st.get("xray_down")) + 1
         if st["xray_down"] == 1:
             st["xray_since"] = now
-        if st["xray_down"] >= IFACE_STRIKES and not st.get("xray_sent") and enabled("xray"):
+        need = IFACE_STRIKES             # служба сама сказала: не запущен или трафик не пошёл
+        if not xfail:
+            need = XRAY_AGAIN if now - _as_int(st.get("xray_last")) < XRAY_CALM else XRAY_STRIKES
+        if st["xray_down"] >= need and not st.get("xray_sent") and enabled("xray"):
             who = ("клиенты Xray ждут его без интернета (режим «блокировать»)" if t.get("xray_block")
                    else "клиенты Xray идут напрямую, с IP сервера")
             check = ("Проверь ссылку выхода: она могла устареть или сервер выхода недоступен — "
@@ -522,8 +533,14 @@ async def tick(bot: Bot, st: dict[str, Any]) -> bool:
     elif _open(st, "xray") and t.get("xray") == "up" and enabled("xray"):
         # «Снова работает» — только если Xray и правда работает: выключили руками — молча
         st.pop("xray_down", None)
-        await _recovered(bot, st, "xray", f"{host}: Xray", now)
+        st["xray_ok"] = _as_int(st.get("xray_ok")) + 1
+        if st["xray_ok"] >= XRAY_OK:
+            await _recovered(bot, st, "xray", f"{host}: Xray", now)
+            if not _open(st, "xray"):
+                st.pop("xray_ok", None)
+                st["xray_last"] = now
     else:
+        st.pop("xray_ok", None)
         _forget(st, "xray")
 
     # Новая версия: один раз на версию

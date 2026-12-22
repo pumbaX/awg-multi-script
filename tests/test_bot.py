@@ -1270,16 +1270,27 @@ async def run():
     xs.update(fail="")
     mark = len(SESSION.sent)
     await al.tick(BOT, st8)
+    chk("Xray: один удачный ответ — ещё не «снова работает»", not xr_msgs(mark) and st8.get("xray_sent"),
+        [[m.text for m in xr_msgs(mark)], st8])
+    await al.tick(BOT, st8)
     chk("новая ссылка и перезапуск — 🟢 «Xray снова работает» с простоем, по ответу через выход",
         any("Xray снова работает" in m.text and "Простой" in m.text for m in xr_msgs(mark)) and xprobes
         and "xray_sent" not in st8, [[m.text for m in xr_msgs(mark)], xprobes])
     # Работал и отвалился на ходу: маршруты на месте, а выход не отвечает — клиенты без интернета
-    xs["probe"] = {"up": True, "ok": False, "why": "000"}
+    st8.pop("xray_last")                            # прошлое восстановление — давно
+    good, bad = {"up": True, "ok": True, "why": ""}, {"up": True, "ok": False, "why": "000"}
     mark = len(SESSION.sent)
-    await al.tick(BOT, st8)
-    await al.tick(BOT, st8)
+    for probe in (bad, bad, good, bad, good, bad, bad, good):
+        xs["probe"] = probe
+        await al.tick(BOT, st8)
+    chk("Xray: выход то отвечает, то нет (реже трёх неудач подряд) — тишина", not xr_msgs(mark),
+        [m.text for m in xr_msgs(mark)])
+    xs["probe"] = bad
+    mark = len(SESSION.sent)
+    for _ in range(3):
+        await al.tick(BOT, st8)
     rep = xr_msgs(mark)
-    chk("выход отвалился на ходу — бот проверил сам, две проверки: 🟠 «Xray не отвечает», клиенты без интернета",
+    chk("выход отвалился на ходу — бот проверил сам, три проверки: 🟠 «Xray не отвечает», клиенты без интернета",
         len(rep) == 1 and "Xray не отвечает" in rep[0].text and "без интернета" in rep[0].text, [m.text for m in rep])
     # Выключили руками, пока не работал: это не «снова работает»
     xs.update(xray="off", probe={"up": False, "ok": False, "why": ""})
@@ -1287,6 +1298,20 @@ async def run():
     await al.tick(BOT, st8)
     chk("Xray выключили руками, пока не работал, — без ложного «снова работает»",
         not xr_msgs(mark) and "xray_sent" not in st8, [[m.text for m in xr_msgs(mark)], st8])
+    # Сразу после «снова работает» — опять не отвечает: три неудачи уже не повод
+    st12: dict = {"boot": "boot-B"}
+    xs.update(xray="up", fail="")
+    for probe in (bad, bad, bad, good, good):
+        xs["probe"] = probe
+        await al.tick(BOT, st12)
+    mark = len(SESSION.sent)
+    xs["probe"] = bad
+    for _ in range(al.XRAY_AGAIN - 1):
+        await al.tick(BOT, st12)
+    chk("Xray: сразу после восстановления короткий сбой — без новой тревоги", not xr_msgs(mark),
+        [m.text for m in xr_msgs(mark)])
+    await al.tick(BOT, st12)
+    chk("а долгий (8 проверок) — тревога одна", len(xr_msgs(mark)) == 1, [m.text for m in xr_msgs(mark)])
     # «Блокировать»: клиенты ждут Xray; не запущен — своя строка
     st9 = {"boot": "boot-B"}
     xs.update(xray="up", fail="notraffic", block=True)
@@ -4043,6 +4068,7 @@ async def run():
                 world[probe] = {"up": True, "ok": True}
                 mark = len(SESSION.sent)
                 await al.tick(BOT, st)
+                await al.tick(BOT, st)          # Xray: «снова работает» — после двух удачных
                 chk(f"{kind}: проба без ответа — молчит, «снова работает» только по ответу", quiet
                     and any("снова работает" in t for t in said_(mark)) and f"{kind}_sent" not in st, [quiet, said_(mark), st])
 
