@@ -73,7 +73,7 @@
   html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   html, body { margin: 0; }
   body { background: var(--bg); color: var(--text); font: 400 13.5px/1.45 var(--sans); -webkit-font-smoothing: antialiased;
-         min-height: 100vh; }
+         min-height: calc(100vh / var(--z, 1)); }
   /* Клетка на фоне — по желанию (панель «Тема») */
   body.grid-bg { background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px);
                  background-size: 32px 32px; }
@@ -129,6 +129,24 @@
   .top { position: sticky; top: 0; z-index: 8; display: flex; align-items: center; gap: 12px; height: 60px; padding: 0 24px;
          background: color-mix(in srgb, var(--bg) 84%, transparent); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
          border-bottom: 1px solid var(--line); }
+  /* Флаг страны полотном под шапкой и заголовком «Обзора» (app.js: cloth). Под текстом тише; на ПК
+     справа линейно уходит в фон. Прокрутили — у шапки снова свой фон */
+  #cloth { position: absolute; top: 0; right: 0; left: 0; z-index: -1; overflow: hidden; pointer-events: none; opacity: 0; transition: opacity .4s; }
+  body.rail-on #cloth { left: var(--rail); }
+  .cloth #cloth { opacity: 1; }
+  .cloth #cloth.bad { opacity: .5; filter: saturate(.4); }
+  #cloth canvas, .clothp canvas { position: absolute; left: 0; top: 0; opacity: .3; opacity: var(--fo, .3); --l1: .5; --l2: .62;
+    -webkit-mask-image: linear-gradient(90deg, rgba(0, 0, 0, var(--l1)), rgba(0, 0, 0, var(--l2)) calc(var(--tx) * .8), #000 calc(var(--tx) + 60px), #000 var(--e1, 200%), rgba(0, 0, 0, .05) calc(var(--e1, 200%) * .1 + var(--e2, 210%) * .9), transparent var(--e2, 210%));
+    mask-image: linear-gradient(90deg, rgba(0, 0, 0, var(--l1)), rgba(0, 0, 0, var(--l2)) calc(var(--tx) * .8), #000 calc(var(--tx) + 60px), #000 var(--e1, 200%), rgba(0, 0, 0, .05) calc(var(--e1, 200%) * .1 + var(--e2, 210%) * .9), transparent var(--e2, 210%)); }
+  [data-theme="light"] #cloth canvas, [data-theme="light"] .clothp canvas { --l1: .34; --l2: .46; }
+  .top { transition: background-color .2s, border-color .2s; }
+  .cloth-top .top, .cloth-top[data-skin="cards"] .top.ktop { background: none; border-bottom-color: transparent; backdrop-filter: none; -webkit-backdrop-filter: none; }
+  .cloth .head .eyebrow { color: var(--muted); }
+  /* «Карточки», светлая тема: значки шапки без рамок терялись на тёмной полосе флага */
+  .cloth-top[data-theme="light"] .ktop .tbtn, .cloth-top[data-theme="light"] .ktop .vpill {
+    background-image: linear-gradient(rgba(255, 255, 255, .55), rgba(255, 255, 255, .55)); }
+  .clothp { position: relative; overflow: hidden; height: 84px; border-radius: var(--rc); border: 1px solid var(--line); background: var(--bg); padding: 24px 14px 0; }
+  .clothp .eyebrow, .clothp b { position: relative; display: block; margin: 0; } .clothp b { font: 800 17px/1.4 var(--sans); letter-spacing: -.02em; }
   .lock { display: flex; align-items: center; gap: 10px; color: var(--text); text-decoration: none; cursor: pointer; min-width: 0; }
   .lock img { width: 36px; height: 36px; flex: none; }
   body.rail-on .lock img { display: none; }
@@ -151,7 +169,7 @@
                      70% { box-shadow: 0 0 0 7px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
   /* О сервере: на ПК — окно под кнопкой, на телефоне — лист снизу */
   .sheet-bg.pop-bg { background: transparent; display: block; }
-  .sheet.pop { position: fixed; width: 340px; max-width: calc(100vw - 24px); max-height: calc(100vh - 84px); overflow-y: auto;
+  .sheet.pop { position: fixed; width: 340px; max-width: calc(100vw / var(--z, 1) - 24px); max-height: calc(100vh / var(--z, 1) - 84px); overflow-y: auto;
     border-radius: var(--rb); border: 1px solid var(--line2); padding-bottom: 14px; box-shadow: 0 14px 44px rgba(0, 0, 0, .28); }
   .sinfo .sih { display: flex; align-items: center; gap: 14px; margin: 2px 6px 12px; }
   .sinfo button.sih { width: auto; background: none; border: 0; padding: 4px 6px; margin: 0 0 8px; color: inherit; font: inherit;
@@ -160,7 +178,7 @@
   .sinfo .sih-go { margin-left: auto; color: var(--muted); display: flex; }
   .sinfo .sih h3 small { font-weight: 500; font-size: 12px; }
   /* Выбор страны: поиск и список с флагами */
-  .cpicker .cpick { max-height: 52vh; overflow-y: auto; margin: 8px 0 10px; }
+  .cpicker .cpick { max-height: calc(52vh / var(--z, 1)); overflow-y: auto; margin: 8px 0 10px; }
   .sheet .cpick button.cpi { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; min-height: 44px; }
   .cpick .cpi > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cpick .cpi.on { border-color: var(--acc); }
@@ -234,7 +252,7 @@
   .sir b.hid { font-style: italic; color: var(--muted); }
   .sinfo .even2 { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }      /* «Показать адрес» длиннее «Сервер» */
   .sinfo .even2 button { width: auto; margin: 0; justify-content: center; }
-  .kbar { display: flex; align-items: center; gap: 10px; width: 30vw; max-width: 340px; width: min(340px, 30vw); padding: 8px 12px; border-radius: var(--rc);
+  .kbar { display: flex; align-items: center; gap: 10px; width: calc(30vw / var(--z, 1)); max-width: 340px; padding: 8px 12px; border-radius: var(--rc);
           border: 1px solid var(--line2); background: var(--panel); color: var(--muted); cursor: pointer; }
   .kbar:hover { color: var(--text); }
   .kbar span { flex: 1; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -695,10 +713,12 @@
   /* ── Боковая панель (карточка клиента на ПК, тема), затемнение ── */
   .scrim { position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; background: rgba(5, 7, 10, .45); opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 20; }
   .scrim.on { opacity: 1; pointer-events: auto; }
-  .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: 100vw; max-width: 460px; width: min(460px, 100vw); background: var(--bg2); border-left: 1px solid var(--line2);
+  /* --z — масштаб из «Темы»: движок ужимает vw и vh вместе с панелью, делим обратно. Не min(): со var() внутри
+     старый Edge теряет запасное значение */
+  .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: calc(100vw / var(--z, 1)); max-width: 460px; background: var(--bg2); border-left: 1px solid var(--line2);
             box-shadow: var(--shadow); transform: translateX(105%); transition: transform .25s cubic-bezier(.2, .8, .2, 1); z-index: 21;
             display: flex; flex-direction: column; }
-  .drawer.wide { width: 100vw; max-width: 620px; width: min(620px, 100vw); }
+  .drawer.wide { width: calc(100vw / var(--z, 1)); max-width: 620px; }
   .drawer.on { transform: none; }
   /* Закрытая панель — за краем экрана и вне фокуса клавиатуры */
   .drawer:not(.on) { visibility: hidden; transition: transform .25s cubic-bezier(.2, .8, .2, 1), visibility 0s .25s; }
@@ -731,15 +751,15 @@
   .prow { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
 
   /* ── Командная палитра ── */
-  .pal { position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; z-index: 30; display: none; align-items: start; justify-items: center; place-items: start center; padding-top: 12vh;
+  .pal { position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; z-index: 30; display: none; align-items: start; justify-items: center; place-items: start center; padding-top: calc(12vh / var(--z, 1));
          background: rgba(5, 7, 10, .5); backdrop-filter: blur(3px); }
   .pal.on { display: grid; }
-  .pal .w { width: calc(100vw - 24px); max-width: 620px; width: min(620px, calc(100vw - 24px)); background: var(--panel); border: 1px solid var(--line2); border-radius: 16px;
+  .pal .w { width: calc(100vw / var(--z, 1) - 24px); max-width: 620px; background: var(--panel); border: 1px solid var(--line2); border-radius: 16px;
             box-shadow: var(--shadow); overflow: hidden; }
   .pal input { border: 0; border-radius: 0; outline: 0; box-shadow: none; background: none; font: 500 16px var(--sans); padding: 16px 18px;
                border-bottom: 1px solid var(--line); min-height: 0; }
   .pal input:focus { box-shadow: none; }
-  .pal ul { list-style: none; margin: 0; padding: 6px; max-height: 52vh; overflow: auto; }
+  .pal ul { list-style: none; margin: 0; padding: 6px; max-height: calc(52vh / var(--z, 1)); overflow: auto; }
   .pal li { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; cursor: pointer; }
   .pal li.on { background: var(--hover); }
   .pal li .g2 { margin-left: auto; color: var(--dim); font: 500 11px var(--mono); }
@@ -748,7 +768,7 @@
   /* ── Обновление, QR, журналы, выбор снизу, подсказки ── */
   .chlog-h { display: flex; align-items: center; gap: 8px; font-weight: 700; margin-bottom: 8px; }
   .chlog-h svg.i { color: var(--acc); }
-  .chlog { max-height: 46vh; overflow-y: auto; overscroll-behavior: contain; font-size: 13px; line-height: 1.5; margin: 0 -6px; padding: 0 6px; }
+  .chlog { max-height: calc(46vh / var(--z, 1)); overflow-y: auto; overscroll-behavior: contain; font-size: 13px; line-height: 1.5; margin: 0 -6px; padding: 0 6px; }
   .chlog-v { font: 700 12.5px var(--mono); color: var(--acc); margin: 14px 0 3px; padding-left: 12px; border-left: 2px solid var(--acc); }
   .chlog-v:first-child { margin-top: 0; }
   .chlog-v span { color: var(--muted); font-weight: 400; }
@@ -759,25 +779,25 @@
   .qr { display: block; width: 100%; max-width: 300px; margin: 4px auto; border-radius: 14px; background: #fff; padding: 8px;
         image-rendering: pixelated; border: 1px solid var(--line); }
   pre { background: var(--panel); border: 1px solid var(--line); border-radius: var(--rc); padding: 10px 12px; font: 11.5px/1.55 var(--mono);
-        white-space: pre-wrap; overflow-wrap: anywhere; max-height: 55vh; overflow: auto; margin: 0 0 var(--gap); }
+        white-space: pre-wrap; overflow-wrap: anywhere; max-height: calc(55vh / var(--z, 1)); overflow: auto; margin: 0 0 var(--gap); }
   #app > pre, .drawer > .body > pre { margin-top: var(--gap); }
   details.card summary { cursor: pointer; color: var(--muted); font-weight: 700; }
   details.card pre { margin: 10px 0 0; }
   .toast { position: fixed; left: 50%; bottom: calc(92px + 0px); bottom: calc(92px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 40;
            background: var(--text); color: var(--bg); padding: 11px 15px; border-radius: 11px; font-weight: 600; width: max-content;
-           max-width: calc(100vw - 28px); text-align: center; white-space: pre-line; box-shadow: var(--shadow); }
+           max-width: calc(100vw / var(--z, 1) - 28px); text-align: center; white-space: pre-line; box-shadow: var(--shadow); }
   body.rail-on .toast { left: auto; right: 24px; bottom: 24px; transform: none; text-align: left; }
   .sheet-bg { position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; background: rgba(5, 7, 10, .5); z-index: 25; display: flex; align-items: flex-end; }
   .sheet { background: var(--bg2); width: 100%; border-radius: 20px 20px 0 0; padding: 16px 14px calc(14px + 0px); padding: 16px 14px calc(14px + env(safe-area-inset-bottom));
-           max-height: 84vh; overflow: auto; border-top: 1px solid var(--line2); box-shadow: var(--shadow); }
+           max-height: calc(84vh / var(--z, 1)); overflow: auto; border-top: 1px solid var(--line2); box-shadow: var(--shadow); }
   .sheet h3 { margin: 2px 6px 12px; font: 800 17px var(--sans); letter-spacing: -.02em; }
   .sheet button { width: 100%; justify-content: flex-start; text-align: left; margin-bottom: 8px; }
   .sheet .seg button, .sheet .pair button, .sheet .chips button { width: auto; margin: 0; justify-content: center; }
   body.rail-on .sheet-bg { align-items: center; justify-content: center; }
-  body.rail-on .sheet { width: 480px; max-width: calc(100vw - 48px); border-radius: var(--rb); border: 1px solid var(--line2); max-height: 80vh; }
+  body.rail-on .sheet { width: 480px; max-width: calc(100vw / var(--z, 1) - 48px); border-radius: var(--rb); border: 1px solid var(--line2); max-height: calc(80vh / var(--z, 1)); }
 
   /* Вход в веб-панель, «открой в Telegram» */
-  .login, .open-tg { max-width: 380px; margin: 12vh auto 0; text-align: center; padding: 26px 22px 20px; }
+  .login, .open-tg { max-width: 380px; margin: calc(12vh / var(--z, 1)) auto 0; text-align: center; padding: 26px 22px 20px; }
   .login .logo, .open-tg .logo { width: 84px; height: 84px; margin: -6px auto 6px; display: block; filter: drop-shadow(0 0 18px rgba(47, 232, 160, .25));
     filter: drop-shadow(0 0 18px color-mix(in srgb, var(--acc) 25%, transparent)); }
   .login h3, .open-tg h3 { margin: 0 0 2px; font: 800 20px var(--sans); letter-spacing: -.02em; }
@@ -803,7 +823,8 @@
     .top { padding: 0 14px; gap: 8px; height: 56px; }
     .me { display: none; }
     /* Флаг без рамки — уже: название с версией и BETA не перекрывается */
-    .cflag { min-width: 32px; height: 32px; padding: 0 3px; border-color: transparent; background: none; }
+    /* --zm — масштаб меньше 100 %: под пальцем кнопка остаётся 32px */
+    .cflag { min-width: 32px; min-width: calc(32px / var(--zm, 1)); height: 32px; height: calc(32px / var(--zm, 1)); padding: 0 3px; border-color: transparent; background: none; }
     .cflag .pulse { right: -1px; bottom: 4px; box-shadow: 0 0 0 2px var(--bg); }
     .lock { flex-shrink: 0; }
     #app { padding: 18px 14px calc(104px + 0px); padding: 18px 14px calc(104px + env(safe-area-inset-bottom)); }
@@ -822,9 +843,9 @@
     .rhead { flex-wrap: wrap; }
     .rhead .rsegs { flex: 1 1 100%; justify-content: flex-start; order: -1; }
     .clist { grid-template-columns: 1fr; }
-    .drawer { top: auto; width: 100vw; max-width: none; height: 90vh; border-radius: 20px 20px 0 0; border-left: 0; border-top: 1px solid var(--line2);
+    .drawer { top: auto; width: calc(100vw / var(--z, 1)); max-width: none; height: calc(90vh / var(--z, 1)); border-radius: 20px 20px 0 0; border-left: 0; border-top: 1px solid var(--line2);
               transform: translateY(105%); }
-    .drawer.wide { width: 100vw; max-width: none; }
+    .drawer.wide { width: calc(100vw / var(--z, 1)); max-width: none; }
     .bar { bottom: calc(80px + 0px); bottom: calc(80px + env(safe-area-inset-bottom)); left: 10px; right: 10px; border-radius: 16px; border: 1px solid var(--line2);
            padding: 8px; }
   }
@@ -950,8 +971,8 @@
   @media (min-width: 480px) { .kbrand b { display: inline; } }
   /* Меню разделов — из шапки, списком */
   [data-skin="cards"] body:not(.rail-on) .more { top: calc(62px + 0px); top: calc(62px + env(safe-area-inset-top)); bottom: auto; left: auto; right: 10px;
-    width: 290px; max-width: calc(100vw - 20px); padding: 6px; border-radius: 16px; transform: translateY(-8px);
-    max-height: calc(100vh - 80px); overflow-y: auto; overscroll-behavior: contain; }
+    width: 290px; max-width: calc(100vw / var(--z, 1) - 20px); padding: 6px; border-radius: 16px; transform: translateY(-8px);
+    max-height: calc(100vh / var(--z, 1) - 80px); overflow-y: auto; overscroll-behavior: contain; }
   [data-skin="cards"] body:not(.rail-on) .more.on { transform: none; }
   .kmenu a { position: relative; display: flex; align-items: center; gap: 12px; padding: 0 12px; min-height: 46px; border-radius: 10px;
              color: var(--text); text-decoration: none; font: 500 14.5px/1.2 var(--sans); cursor: pointer; }
@@ -1148,8 +1169,8 @@
   #ny-snow { position: fixed; top: 0; left: 0; right: 0; bottom: 0; pointer-events: none; z-index: 9; overflow: hidden; }
   #ny-snow i { position: absolute; top: -10px; border-radius: 50%; background: #fff; animation: ny-fall linear infinite; }
   [data-theme="light"] #ny-snow i { background: #9fb8dc; }
-  @keyframes ny-fall { 25% { transform: translate(9px, 27vh); } 50% { transform: translate(-7px, 54vh); }
-    75% { transform: translate(8px, 80vh); } 100% { transform: translate(0, 106vh); } }
+  @keyframes ny-fall { 25% { transform: translate(9px, calc(27vh / var(--z, 1))); } 50% { transform: translate(-7px, calc(54vh / var(--z, 1))); }
+    75% { transform: translate(8px, calc(80vh / var(--z, 1))); } 100% { transform: translate(0, calc(106vh / var(--z, 1))); } }
   @media (prefers-reduced-motion: reduce) { #ny-snow { display: none; } .ny-garland i { animation: none; } }
 </style>
 </head>

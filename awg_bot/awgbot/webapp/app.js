@@ -421,7 +421,9 @@ const setPref = (k, v) => { try { localStorage.setItem("awg-" + k, v); } catch (
 // (cards: шрифт Plex, меню в шапке, клиенты карточками). Экран туннелей — общий для обоих
 // ny — тумблер «Новогоднее настроение»: null — само (29.12–8.01), { on, until } — выбор до конца ближайшего сезона
 // upd — анимация экрана «Обновить»: ring (кольцо) | line (конвейер) | wave (волна); confetti — конфетти в конце
-const LOOK_DEF = { mode: "auto", hue: null, sat: 80, bgHue: null, tint: 22, rb: 16, zoom: 100, grid: false, tab: "logo", skin: "toolza",
+// zv — масштаб сохранён уже при нынешнем значении по умолчанию (75)
+// fd, fl — яркость флага страны на фоне «Обзора» в тёмной и светлой теме, %; 0 — без флага
+const LOOK_DEF = { mode: "auto", hue: null, sat: 80, bgHue: null, tint: 22, rb: 16, zoom: 75, zv: 1, fd: 30, fl: 60, grid: false, tab: "logo", skin: "toolza",
   ny: null, upd: "ring", confetti: true };
 const UPD_ANIMS = [["ring", "Кольцо"], ["line", "Конвейер"], ["wave", "Волна"]];
 const SKIN_RB = { cards: 20, toolza: 16 };
@@ -431,8 +433,12 @@ function loadLook() {
   try { v = JSON.parse(pref("look", "") || "null"); } catch (_) { v = null; }
   // Прежний «Вид панели»: тема и размер переезжают сюда
   if (!v || typeof v !== "object") v = { mode: pref("theme", "") || "auto", zoom: Number(pref("scale", "100")) || 100 };
+  // Прежние 100 % — значение по умолчанию, сохранённое вместе с темой: один раз сменить на новое
+  if (!v.zv && Number(v.zoom) === 100) v.zoom = LOOK_DEF.zoom;
   const L = Object.assign({}, LOOK_DEF, v);
-  L.zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Number(L.zoom) || 100));
+  L.zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Number(L.zoom) || LOOK_DEF.zoom));
+  L.zv = 1;
+  ["fd", "fl"].forEach((k) => { L[k] = Number.isFinite(Number(L[k])) ? Math.min(100, Math.max(0, Number(L[k]))) : LOOK_DEF[k]; });
   if (!["auto", "dark", "light"].includes(L.mode)) L.mode = "auto";
   if (!["logo", "flag"].includes(L.tab)) L.tab = "logo";
   if (!SKIN_RB[L.skin]) L.skin = LOOK_DEF.skin;
@@ -444,10 +450,27 @@ function loadLook() {
   return L;
 }
 let LOOK = loadLook();
+// На телефоне — до 100 %: крупнее панель не помещается. Своё значение ПК (до 130 %) при этом не теряется
+const zoomMax = () => (window.matchMedia && matchMedia("(max-width: 720px)").matches ? 100 : ZOOM_MAX);
+const zoomNow = () => Math.min(LOOK.zoom, zoomMax());
+// Масштаб — css zoom на <html>: отступы и offset* в своих точках, палец — в экранных, а vw/vh и рамку
+// элемента движки отдают по-разному. zoomRect — сколько точек рамки в одной своей
+const zoomK = () => zoomNow() / 100;
+const zoomRect = () => { const e = document.documentElement; return e.getBoundingClientRect().width / e.offsetWidth || 1; };
+// На сколько движок ужал vw/vh вместе с масштабом: 1 — не ужал. Стили делят на это (--z)
+function zoomView() {
+  if (zoomK() === 1) return 1;
+  const p = h("div", { style: "position:fixed;left:0;top:0;width:100vw;height:0;visibility:hidden" });
+  document.body.append(p);
+  const k = p.offsetWidth / document.documentElement.offsetWidth;
+  p.remove();
+  return Math.abs(k - zoomK()) < Math.abs(k - 1) ? zoomK() : 1;
+}
 const autoTheme = () => (WEB ? (window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
   : tg && tg.colorScheme === "light" ? "light" : "dark");
 const themeNow = () => (LOOK.mode === "dark" || LOOK.mode === "light" ? LOOK.mode : autoTheme());
 const cardsSkin = () => LOOK.skin === "cards";
+const clothPct = () => (themeNow() === "dark" ? LOOK.fd : LOOK.fl);
 const BG_VARS = ["--bg", "--bg2", "--panel", "--panel2", "--hover", "--line", "--line2"];
 const rgbHex = (rgb) => "#" + (rgb.match(/\d+/g) || [0, 0, 0]).slice(0, 3).map((x) => (+x).toString(16).padStart(2, "0")).join("");
 
@@ -526,7 +549,10 @@ function applyLook(save = false) {
   st.setProperty("--rb", LOOK.rb + "px");
   st.setProperty("--rc", Math.round(LOOK.rb * 0.62) + "px");
   // Масштаб — всей панели: кнопки и карточки сохраняют пропорции, подписи не переносятся
-  st.zoom = LOOK.zoom === 100 ? "" : String(LOOK.zoom / 100);
+  st.zoom = zoomK() === 1 ? "" : String(zoomK());
+  st.setProperty("--z", String(zoomView()));
+  st.setProperty("--zm", String(Math.min(1, zoomK())));
+  st.setProperty("--fo", String(clothPct() / 100));
   document.body.classList.toggle("grid-bg", !!LOOK.grid);
   try { tzRefresh(); } catch (_) { /* знак остаётся прежнего цвета */ }
   if (save) setPref("look", JSON.stringify(LOOK));
@@ -535,8 +561,11 @@ function applyLook(save = false) {
     if (tg && tg.setHeaderColor) tg.setHeaderColor(bg);
     if (tg && tg.setBackgroundColor) tg.setBackgroundColor(bg);
   } catch (_) { /* старый Telegram: цвета шапки не меняются */ }
+  window.dispatchEvent(new Event("awg-look"));
 }
 applyLook();
+// Окно перешло границу «телефон — ПК»: у масштаба другой потолок
+window.addEventListener("resize", () => { if ((document.documentElement.style.zoom || "1") !== String(zoomK())) applyLook(); });
 // Шрифт стиля «Карточки» грузится после первой отрисовки: знак-название в ленте
 // меряет буквы — перемерить, когда шрифт пришёл (в старом движке FontFaceSet нет)
 if (document.fonts && "onloadingdone" in document.fonts) {
@@ -612,6 +641,10 @@ function lookPanel() {
         h("div", { class: "eyebrow tsep" }, "фон"),
         slider("bgHue", "Оттенок фона", 0, 360, LOOK.bgHue != null ? LOOK.bgHue : 220, "°", "hue"),
         slider("tint", "Тонировка", 0, 40, LOOK.tint, "%"),
+        h("div", { class: "eyebrow tsep" }, "флаг страны на «Обзоре»"),
+        clothPreview(),
+        slider(themeNow() === "dark" ? "fd" : "fl", "Яркость флага", 0, 100, clothPct(), "%"),
+        h("div", { class: "muted small", style: "margin-top:-4px" }, (themeNow() === "dark" ? "для тёмной темы, у светлой своя" : "для светлой темы, у тёмной своя") + "; 0 — без флага"),
         // Заголовок раздела — прямо в сетке, как у «фон» и «форма»: его отрицательный
         // нижний отступ рассчитан на зазор сетки, внутри обёртки кнопки наезжали на него
         WEB ? [h("div", { class: "eyebrow tsep" }, "значок вкладки браузера"), h("div", {}, h("div", { class: "even2", "data-name": "tab-icon" },
@@ -620,7 +653,7 @@ function lookPanel() {
         h("div", { class: "muted small", style: "margin-top:6px" }, "много вкладок с разными серверами — флаг страны и точка состояния awg0"))] : null,
         h("div", { class: "eyebrow tsep" }, "форма и размер"),
         slider("rb", "Скругление углов", 0, 24, LOOK.rb, " px"),
-        slider("zoom", "Масштаб", ZOOM_MIN, ZOOM_MAX, LOOK.zoom, "%"),
+        slider("zoom", "Масштаб", ZOOM_MIN, zoomMax(), zoomNow(), "%"),
         h("div", { class: "tg", role: "switch", "aria-checked": String(!!LOOK.grid), "aria-label": "Клетка на фоне",
           onclick: () => { LOOK.grid = !LOOK.grid; applyLook(true); draw(); } },
         h("div", {}, h("b", {}, "Клетка на фоне"), h("span", {}, "тонкая сетка, как на миллиметровке")), h("i", { class: "switch" + (LOOK.grid ? " on" : "") })),
@@ -962,6 +995,230 @@ function flagEl(cc, w) {
   el.innerHTML = flagBody(FLAGS[cc]);
   return el;
 }
+// Подробные рисунки для полотна на «Обзоре»: на значке в шапке такое не разглядеть, крупно — видно.
+// Остальные страны полотно берёт из FLAGS
+const FLAGS_BIG = (() => {
+  const f = (x) => +x.toFixed(3), R = (x, y, w, h, c) => `<rect x="${f(x)}" y="${f(y)}" width="${f(w)}" height="${f(h)}" fill="${c}"/>`, O = (x, y, r, c, o = "") => `<circle cx="${f(x)}" cy="${f(y)}" r="${f(r)}" fill="${c}" ${o}/>`;
+  const at = (x, y, r, a) => [f(x + r * Math.sin(a)), f(y - r * Math.cos(a))], P = (pts, c, o = "") => `<path d="M${pts.map((q) => q.join()).join("L")}Z" fill="${c}" ${o}/>`;
+  const star = (x, y, r, c, a = 0, n = 5, k = 0.382) => P(Array.from({ length: n * 2 }, (_, i) => at(x, y, i % 2 ? r * k : r, a + Math.PI * i / n)), c);
+  const rays = (x, y, r1, r2, n, w, c, a0 = 0) => Array.from({ length: n }, (_, i) => { const a = a0 + 2 * Math.PI * i / n; return P([at(x, y, r1, a - w), at(x, y, r2, a), at(x, y, r1, a + w)], c); }).join("");
+  const flip = (half) => half.concat(half.slice().reverse().map(([x, y]) => [-x, y])), G = (t, s) => `<g transform="${t}">${s}</g>`, moon = (x, y, r, dx, r2, c, bg) => O(x, y, r, c) + O(x + dx, y, r2, bg);
+  const Y = "#FFD500";
+  return {
+    US: () => { let s = R(0, 0, 30, 20, "#fff"); for (let i = 0; i < 13; i += 2) s += R(0, 20 * i / 13, 30, 20 / 13, "#B31942"); const w = 13.2, h = 20 * 7 / 13; s += R(0, 0, w, h, "#0A3161"); for (let r = 0; r < 9; r++) for (let c = r % 2; c < 11; c += 2) s += star(w * (c + 1) / 12, h * (r + 1) / 10, 0.62, "#fff"); return s; },
+    CA: () => R(0, 0, 30, 20, "#fff") + R(0, 0, 7.5, 20, "#D80621") + R(22.5, 0, 7.5, 20, "#D80621") + G("translate(15 10.2) scale(.72)", P(flip([[0, -10], [1.75, -6.75], [3.65, -7.75], [2.65, -2.5], [5.2, -5.1], [5.75, -3.75], [8.7, -4.3], [7.7, -1.25], [9.1, -0.55], [4.35, 3.35], [4.9, 5.3], [0.45, 4.55], [0.62, 9.4]]), "#D80621", 'stroke="#D80621" stroke-width=".5" stroke-linejoin="round"')),
+    GE: () => { const q = (x, y) => G(`translate(${x} ${y}) scale(1.05)`, [0, 90, 180, 270].map((a) => `<path d="M-.32,-.32C-.5,-1.1 -.62,-1.5 -.85,-2L.85,-2C.62,-1.5 .5,-1.1 .32,-.32Z" transform="rotate(${a})" fill="#F00"/>`).join("") + R(-0.4, -0.4, 0.8, 0.8, "#F00")); return R(0, 0, 30, 20, "#fff") + R(13, 0, 4, 20, "#F00") + R(0, 8, 30, 4, "#F00") + q(6.5, 4) + q(23.5, 4) + q(6.5, 16) + q(23.5, 16); },
+    SG: () => R(0, 0, 30, 20, "#fff") + R(0, 0, 30, 10, "#EE2536") + moon(6.3, 5, 3.65, 1.35, 3.65, "#fff", "#EE2536") + [0, 1, 2, 3, 4].map((i) => { const [x, y] = at(8.6, 5.1, 1.95, 2 * Math.PI * i / 5); return star(x, y, 0.82, "#fff"); }).join(""),
+    KZ: () => { const G1 = "#FFEC2D"; let s = R(0, 0, 30, 20, "#00ABC2") + O(16, 8, 3, G1) + Array.from({ length: 32 }, (_, i) => `<path d="M0,-3.25C.34,-3.7 .3,-4.2 0,-4.75C-.3,-4.2 -.34,-3.7 0,-3.25Z" transform="translate(16 8) rotate(${i * 11.25})" fill="${G1}"/>`).join("");
+      const w = "M0,1.9C-.5,1.9 -.8,2.2 -1.3,2.05C-2.6,1.7 -4.1,1.2 -5.2,-.2C-5.9,-1.1 -6.3,-2.3 -6.3,-3.6C-5.5,-2.1 -4.6,-1.2 -3.6,-.7C-2.6,-.2 -1.6,0 -.9,.1C-.7,-.4 -.3,-.6 0,-.6Z";
+      s += G("translate(16 12.4)", `<path d="${w}" fill="${G1}"/><path d="${w}" transform="scale(-1 1)" fill="${G1}"/><path d="M-1.1,1.7L-1.5,3.5L-.6,3.1L0,3.8L.6,3.1L1.5,3.5L1.1,1.7Z" fill="${G1}"/>`);
+      for (let i = 0; i < 5; i++) s += G(`translate(1.55 ${2 + i * 4})`, `<path d="M0,-1.75L.62,-.95L0,-.15L-.62,-.95ZM-.85,.15C-.85,1 -.3,1.2 0,1.75C.3,1.2 .85,1 .85,.15C.55,.6 .3,.55 0,.2C-.3,.55 -.55,.6 -.85,.15Z" fill="${G1}"/>`); return s; },
+    HK: () => R(0, 0, 30, 20, "#DE2910") + [0, 1, 2, 3, 4].map((i) => G(`translate(15 10.2) rotate(${i * 72})`, `<path d="M.15,-.7C-1.9,-1.7 -2.75,-3.7 -1.7,-5.3C-1,-6.35 .6,-6.7 1.75,-5.75C.95,-5.1 2.2,-4.4 1.5,-3.2C1,-2.3 .2,-1.9 .15,-.7Z" fill="#fff"/><path d="M.05,-1.2C-.9,-2.1 -.95,-3 -.55,-3.75" fill="none" stroke="#DE2910" stroke-width=".17"/>${star(-0.42, -4.25, 0.5, "#DE2910", 0.2)}`)).join(""),
+    KR: () => { const bar = (y, cut) => (cut ? R(-2.5, y, 2.29, 0.833, "#000") + R(0.21, y, 2.29, 0.833, "#000") : R(-2.5, y, 5, 0.833, "#000")), tri = (x, y, a, c) => G(`translate(${x} ${y}) rotate(${a})`, c.map((q, i) => bar(-1.667 + i * 1.25, q)).join(""));
+      return R(0, 0, 30, 20, "#fff") + G("translate(15 10) rotate(33.69)", O(0, 0, 5, "#0047A0") + `<path d="M-5,0A5,5 0 0 1 5,0A2.5,2.5 0 0 0 0,0A2.5,2.5 0 0 1 -5,0Z" fill="#CD2E3A"/>`) + tri(5, 3.33, -56.31, [0, 0, 0]) + tri(25, 3.33, 56.31, [1, 0, 1]) + tri(5, 16.67, 56.31, [0, 1, 0]) + tri(25, 16.67, -56.31, [1, 1, 1]); },
+    IN: () => R(0, 0, 30, 6.7, "#FF9933") + R(0, 6.67, 30, 6.7, "#fff") + R(0, 13.33, 30, 6.67, "#138808") + O(15, 10, 2.75, "none", 'stroke="#000080" stroke-width=".42"') + O(15, 10, 0.55, "#000080") + rays(15, 10, 0.4, 2.75, 24, 0.3, "#000080") + rays(15, 10, 2.6, 2.05, 24, 0.045, "#000080", Math.PI / 24),
+    UZ: () => { let s = R(0, 0, 30, 6.3, "#0099B5") + R(0, 6.3, 30, 0.5, "#CE1126") + R(0, 6.8, 30, 6.4, "#fff") + R(0, 13.2, 30, 0.5, "#CE1126") + R(0, 13.7, 30, 6.3, "#1EB53A") + moon(4.2, 3.15, 2.35, 0.75, 2.35, "#fff", "#0099B5"); [3, 4, 5].forEach((n, r) => { for (let i = 0; i < n; i++) s += star(14.2 - (n - 1 - i) * 1.55, 1.35 + r * 1.8, 0.62, "#fff"); }); return s; },
+    TW: () => R(0, 0, 30, 20, "#FE0000") + R(0, 0, 15, 10, "#000095") + rays(7.5, 5, 2.1, 3.75, 12, 0.2618, "#fff") + O(7.5, 5, 2.13, "#000095") + O(7.5, 5, 1.875, "#fff"),
+    MY: () => { let s = R(0, 0, 30, 20, "#fff"); for (let i = 0; i < 14; i += 2) s += R(0, 20 * i / 14, 30, 20 / 14, "#CC0001"); return s + R(0, 0, 15, 20 * 8 / 14, "#010066") + moon(5.6, 5.7, 3.9, 1.1, 3.45, Y, "#010066") + star(9.9, 5.7, 2.85, Y, 0, 14, 0.52); },
+    AR: () => { let s = R(0, 0, 30, 20, "#fff") + R(0, 0, 30, 6.67, "#6CACE4") + R(0, 13.33, 30, 6.67, "#6CACE4") + rays(15, 10, 1.3, 2.95, 16, 0.13, "#F6B40E") + rays(15, 10, 1.3, 2.55, 16, 0.11, "#D59A12", Math.PI / 16); return s + O(15, 10, 1.4, "#F6B40E", 'stroke="#85340A" stroke-width=".12"') + O(14.5, 9.75, 0.17, "#85340A") + O(15.5, 9.75, 0.17, "#85340A") + '<path d="M14.6,10.6H15.4" fill="none" stroke="#85340A" stroke-width=".15"/>'; },
+    PH: () => R(0, 0, 30, 10, "#0038A8") + R(0, 10, 30, 10, "#CE1126") + P([[0, 0], [17.3, 10], [0, 20]], "#fff") + [0, 1, 2, 3, 4, 5, 6, 7].map((i) => G(`translate(5.8 10) rotate(${i * 45})`, P([[-0.28, -1.5], [-0.28, -3.7], [0, -3.95], [0.28, -3.7], [0.28, -1.5]], "#FCD116") + P([[-0.75, -1.4], [-0.62, -3.1], [-0.42, -1.4]], "#FCD116") + P([[0.75, -1.4], [0.62, -3.1], [0.42, -1.4]], "#FCD116"))).join("") + O(5.8, 10, 1.75, "#FCD116") + star(1.6, 2.9, 0.95, "#FCD116", 0.5) + star(1.6, 17.1, 0.95, "#FCD116", 2.6) + star(15, 10, 0.95, "#FCD116", 1.57),
+    BR: () => R(0, 0, 30, 20, "#009739") + P([[2.6, 10], [15, 1.7], [27.4, 10], [15, 18.3]], "#FEDD00") + O(15, 10, 5, "#012169") + '<clipPath id="brc"><circle cx="15" cy="10" r="5"/></clipPath><path d="M9.6,8.9Q15.6,7.9 20.4,12.1" fill="none" stroke="#fff" stroke-width=".95" clip-path="url(#brc)"/>' + [[16.4, 7.3, 0.28], [11.3, 11, 0.42], [12.1, 12.1, 0.3], [11.7, 13, 0.24], [13.3, 11.6, 0.24], [13.9, 12.9, 0.3], [15, 11.4, 0.36], [15, 13.4, 0.36], [14.2, 12.2, 0.26], [15.75, 12.35, 0.3], [15.3, 12.8, 0.18], [15, 14.3, 0.18], [16.8, 13.1, 0.3], [17.4, 12.5, 0.26], [18, 12.1, 0.3], [18.5, 12.7, 0.36], [18.1, 13.2, 0.28], [17.5, 13.8, 0.28], [18.6, 11.8, 0.22]].map(([x, y, r]) => star(x, y, r, "#fff")).join(""),
+    PT: () => { const y = "#FFE900"; let s = R(0, 0, 12, 20, "#046A38") + R(12, 0, 18, 20, "#DA291C") + O(12, 10, 4.7, "none", `stroke="${y}" stroke-width=".55"`) + `<g fill="none" stroke="${y}" stroke-width=".48"><ellipse cx="12" cy="10" rx="4.7" ry="1.7"/><ellipse cx="12" cy="10" rx="4.7" ry="1.6" transform="rotate(38 12 10)"/><ellipse cx="12" cy="10" rx="2.2" ry="4.7"/><path d="M8,7.4Q12,8.9 16,7.4M8,12.6Q12,11.1 16,12.6"/></g>`; const sh = (w, h) => `M${12 - w},${10 - h}H${12 + w}V${10 + h * 0.2}A${w},${w} 0 0 1 ${12 - w},${10 + h * 0.2}Z`; s += `<path d="${sh(2.7, 3.1)}" fill="#DA291C" stroke="#fff" stroke-width=".2"/><path d="${sh(1.75, 2.05)}" fill="#fff"/>`; [[0, 0], [0, -1.3], [0, 1.25], [-1.05, 0], [1.05, 0]].forEach(([x, z]) => { s += `<path d="M${12 + x - 0.38},${9.9 + z - 0.45}h.76v.5a.38,.38 0 0 1 -.76,0Z" fill="#003DA5"/>`; }); [[-2.2, -2.5], [0, -2.6], [2.2, -2.5], [-2.2, -0.2], [2.2, -0.2], [-1.6, 1.9], [1.6, 1.9]].forEach(([x, z]) => { s += R(12 + x - 0.28, 10 + z - 0.32, 0.56, 0.64, y); }); return s; },
+    HR: () => { let s = R(0, 0, 30, 6.7, "#FF0000") + R(0, 6.67, 30, 6.7, "#fff") + R(0, 13.33, 30, 6.67, "#171796") + '<clipPath id="hrc"><path d="M11.75,5.6H18.25V11.2A3.25,3.5 0 0 1 11.75,11.2Z"/></clipPath><g clip-path="url(#hrc)">'; for (let r = 0; r < 6; r++) for (let c = 0; c < 5; c++) s += R(11.75 + c * 1.3, 5.6 + r * 1.55, 1.32, 1.57, (r + c) % 2 ? "#fff" : "#FF0000"); s += '</g><path d="M11.75,5.6H18.25V11.2A3.25,3.5 0 0 1 11.75,11.2Z" fill="none" stroke="#FF0000" stroke-width=".22"/>'; ["#6CB9E6", "#171796", "#6CB9E6", "#171796", "#6CB9E6"].forEach((c, i) => { const x = 11.75 + i * 1.3, d = Math.abs(i - 2) * 0.12; s += `<path d="M${f(x)},5.6L${f(x - (2 - i) * 0.07)},${f(3.75 + d)}L${f(x + 0.65)},${f(3.45 + d)}L${f(x + 1.3 + (i - 2) * 0.07)},${f(3.75 + d)}L${f(x + 1.3)},5.6Z" fill="${c}" stroke="#fff" stroke-width=".12"/>`; }); return s + star(12.4, 4.7, 0.42, "#FFD500", 0, 6, 0.5) + R(13.1, 4.2, 1.2, 0.28, "#FF0000") + R(13.1, 4.85, 1.2, 0.28, "#FF0000") + O(15, 4.6, 0.32, "#FFD500") + O(16.3, 4.6, 0.32, "#FFD500") + R(16.98, 4.55, 1.2, 0.35, "#FF0000"); },
+    MD: () => { const b = "#8C4A1E", w = "M-.9,-1.6C-1.6,-3.2 -3.1,-3.9 -4.4,-3.5C-4.1,-3 -4.6,-2.6 -4.9,-2.3C-4.3,-2 -4.7,-1.3 -4.9,-.9C-4.2,-.8 -4.4,0 -4.5,.5C-3.8,.4 -3.8,1.1 -3.7,1.6C-3.1,1.3 -2.8,1.9 -2.6,2.3C-2.2,1.8 -1.4,1.7 -.9,1.2Z"; return R(0, 0, 10.1, 20, "#0046AE") + R(10, 0, 10.1, 20, "#FFD200") + R(20, 0, 10, 20, "#CC092F") + G("translate(15 10.3) scale(.98)", `<path d="${w}" fill="${b}"/><path d="${w}" transform="scale(-1 1)" fill="${b}"/><path d="M-1,-2C-1,-3.6 -.9,-4.3 -.2,-4.7C.3,-5 .9,-4.8 1,-4.3L1.7,-4L.9,-3.7C.9,-3 1,-2.6 1,-2L1,2.4L1.5,4.6L.5,4.1L0,4.9L-.5,4.1L-1.5,4.6L-1,2.4Z" fill="${b}"/><path d="M2.1,-5V-3.3M1.6,-4.5H2.6" stroke="${b}" stroke-width=".28"/><path d="M-1.75,-1.7H1.75V.1H-1.75Z" fill="#CC092F"/><path d="M-1.75,.1H1.75V1.4Q1.5,2.6 0,3.2Q-1.5,2.6 -1.75,1.4Z" fill="#0046AE"/><path d="M-.6,-.1L-1.05,-1.2L-.35,-.75H.35L1.05,-1.2L.6,-.1L.35,1.5L0,1.8L-.35,1.5Z" fill="#FFD200"/>${star(0, -1.2, 0.32, "#FFD200")}`); },
+  };
+})();
+
+// ── Флаг страны полотном: фон шапки и заголовка «Обзора» ──
+// Рисунок — в родных пропорциях, в стороны продолжаются цвета его краёв: ничего не растянуто и не
+// обрезано. Ткань рисует видеокарта, холст один на все виды; без неё — та же картинка без движения.
+// Яркость — в «Теме», у тёмной и светлой темы своя
+const cloth = (() => {
+  // Рельеф из трёх волн, свет — по наклону складки. L — где кончается текст (под ним яркое приглушается),
+  // F — откуда и докуда полосы размываются вбок, G — место рисунка в полосе
+  const FS = `#ifdef GL_FRAGMENT_PRECISION_HIGH
+    precision highp float;
+    #else
+    precision mediump float;
+    #endif
+    varying vec2 p; uniform sampler2D t; uniform float T, N; uniform vec2 L, F; uniform vec3 G;
+    vec3 tx(vec2 w, float m) { return texture2D(t, clamp(w, .004, .996), m).rgb; }
+    float wave(vec2 q) { return (.55 * sin(q.x * 6.2 - T * 2.1 + q.y * 1.7) + .3 * sin(q.x * 10.7 - T * 3.1 - q.y * 2.3 + 1.3)
+      + .15 * sin(q.x * 17. + q.y * 4.6 - T * 4.4)) * mix(1., smoothstep(-.02, .5, q.x), .2); }
+    void main() {
+      float e = .01, h = wave(p), dx = (wave(p + vec2(e, 0.)) - h) / e, dy = (wave(p + vec2(0., e)) - h) / e, A = .056 + .014 * sin(T * .41);
+      vec2 uv = p + vec2(dx * A * .035 * min(1., 3.2 / G.y), h * A), w = vec2((uv.x - G.x) * G.y, uv.y * G.z);
+      vec3 c = tx(w, -.4);
+      float g = F.y > 0. ? .46 * smoothstep(F.x, F.y, p.x) : 0.;
+      if (g > .003) {
+        vec3 a = vec3(0.); float n = 0.;
+        for (int i = -8; i <= 8; i++) { float z = float(i) / 8., k = exp(-3. * z * z); a += tx(w + vec2(0., z * g), 3.5 * min(1., g * 6.)) * k; n += k; }
+        c = a / n;
+      }
+      float l = (dx * .075 + dy * .05) * 1.4;
+      c = clamp(c * (1. - .5 * (1. - exp(min(l, 0.) * 2.3))) + max(l, 0.) * (.16 + .3 * c), 0., 1.);
+      float k = smoothstep(L.x, L.y, p.x), y = dot(c * c, vec3(.2126, .7152, .0722));
+      if (N > .5) { float m = mix(.1, 1., k); if (y > m) c *= sqrt(m / y); }
+      else { float a = sqrt(y), z = sqrt(mix(.8, 0., k)); if (a < z) c = mix(c, vec3(1.), (z - a) / (1. - a)); }
+      float al = 1. - smoothstep(.87, 1., w.y);
+      gl_FragColor = vec4(c * al, al);
+    }`;
+  const VS = "attribute vec2 a; varying vec2 p; void main() { p = vec2(a.x * .5 + .5, .5 - a.y * .5); gl_Position = vec4(a, 0., 1.); }";
+  const night = () => themeNow() === "dark", still = () => !!window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let gl = null, glc = null, U = {}, tried = false, tex = {}, views = [], raf = 0, last = 0, T = 3, lag = 33, weak = false;
+  function init() {
+    if (tried) return;
+    tried = true;
+    try {
+      glc = document.createElement("canvas");
+      gl = glc.getContext("webgl", { premultipliedAlpha: true, alpha: true, antialias: false });
+      if (!gl) return;
+      const sh = (kind, src) => { const o = gl.createShader(kind); gl.shaderSource(o, src); gl.compileShader(o);
+        if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o) || "shader"); return o; };
+      const pr = gl.createProgram();
+      gl.attachShader(pr, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(pr);
+      if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error("link");
+      gl.useProgram(pr);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+      const at = gl.getAttribLocation(pr, "a");
+      gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at, 2, gl.FLOAT, false, 0, 0);
+      "TNLFG".split("").forEach((k) => { U[k] = gl.getUniformLocation(pr, k); });
+      // Система забрала видеокарту (сон, много вкладок): картинки пересоздаются с новым холстом
+      glc.addEventListener("webglcontextlost", () => { gl = null; tex = {}; tried = false; kick(true); });
+    } catch (_) { gl = null; }
+  }
+  function texture(cc) {
+    if (tex[cc]) return tex[cc];
+    const o = (tex[cc] = { ok: false, cv: document.createElement("canvas"), t: null }), im = new Image();
+    im.onload = () => {
+      o.cv.width = 1024; o.cv.height = 512;
+      o.cv.getContext("2d").drawImage(im, 0, 0, 1024, 512);
+      if (gl) {
+        o.t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, o.t);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, o.cv);
+        // Стороны — степени двойки: иначе уменьшенных копий не сделать, и края рисунка на ПК рябят
+        gl.generateMipmap(gl.TEXTURE_2D);
+        [[gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]
+          .forEach(([k, v]) => gl.texParameteri(gl.TEXTURE_2D, k, v));
+      }
+      o.ok = true; kick(true);
+    };
+    im.src = "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 20" width="768" height="512">`
+      + `${FLAGS_BIG[cc] ? FLAGS_BIG[cc]() : flagBody(FLAGS[cc])}</svg>`);
+    return o;
+  }
+  // Вид — обычный холст: кадр ему приносит общий рисовальщик; не виден — не рисуется
+  const io = window.IntersectionObserver ? new IntersectionObserver((xs) => {
+    xs.forEach((x) => { const v = views.find((q) => q.cv === x.target); if (v) v.see = x.isIntersecting; });
+    kick();
+  }) : null;
+  // w, z — размер холста; b — высота полосы флага; nx — левый край рисунка; tx — правый край текста; far — где полотно кончается (ПК)
+  function view(cv, cc, w, z, b, nx, tx, far) {
+    const d = Math.min(2, (window.devicePixelRatio || 1) * zoomK()), nw = b * 1.5;
+    cv.width = Math.round(w * d); cv.height = Math.round(z * d);
+    cv.style.width = w + "px"; cv.style.height = z + "px";
+    cv.style.setProperty("--tx", Math.round(tx) + "px");
+    if (far) { cv.style.setProperty("--e1", Math.round(nx + nw * 0.7) + "px"); cv.style.setProperty("--e2", Math.round(far) + "px"); }
+    const v = { cv, cc, g: cv.getContext("2d"), see: true, dirty: true, nx: nx / w, nw: nw / w, G: [nx / w, w / nw, z / b],
+      L: [(tx - 30) / w, (tx + 70) / w], F: far ? [(nx + nw * 0.8) / w, far / w] : [0, 0] };
+    views = views.filter((q) => q.cv !== cv).concat([v]);
+    if (io) io.observe(cv);
+    kick(true);
+  }
+  function paint(v) {
+    const t = texture(v.cc), W = v.cv.width, Y = v.cv.height, g = v.g;
+    if (!t.ok) return;
+    g.clearRect(0, 0, W, Y);
+    if (gl && t.t) {
+      if (glc.width !== W || glc.height !== Y) { glc.width = W; glc.height = Y; }
+      gl.viewport(0, 0, W, Y); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); gl.bindTexture(gl.TEXTURE_2D, t.t);
+      gl.uniform1f(U.T, T); gl.uniform1f(U.N, night() ? 1 : 0);
+      gl.uniform2f(U.L, v.L[0], v.L[1]); gl.uniform2f(U.F, v.F[0], v.F[1]); gl.uniform3f(U.G, v.G[0], v.G[1], v.G[2]);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      g.drawImage(glc, 0, 0);
+      return;
+    }
+    // Без видеокарты: рисунок на месте, края продолжены, под текстом — тон фона
+    const b = Y / v.G[2], x = v.nx * W, w = v.nw * W;
+    if (x > 0) g.drawImage(t.cv, 0, 0, 2, 512, 0, 0, x + 1, b);
+    if (x + w < W) g.drawImage(t.cv, 1022, 0, 2, 512, x + w - 1, 0, W - x - w + 1, b);
+    g.drawImage(t.cv, x, 0, w, b);
+    const s = g.createLinearGradient(v.L[0] * W, 0, v.L[1] * W, 0), c = night() ? "0, 0, 0" : "255, 255, 255";
+    s.addColorStop(0, `rgba(${c}, .6)`); s.addColorStop(1, `rgba(${c}, 0)`);
+    g.fillStyle = s; g.fillRect(0, 0, W, b);
+  }
+  function kick(all) {
+    if (all) views.forEach((v) => { v.dirty = true; });
+    if (!raf) raf = requestAnimationFrame(loop);
+  }
+  function loop(now) {
+    raf = 0;
+    views = views.filter((v) => document.documentElement.contains(v.cv) || (io && io.unobserve(v.cv), false));
+    const act = clothPct() > 0 ? views.filter((v) => v.see) : [];
+    if (!act.length) { last = 0; return; }
+    init();
+    const go = !!gl && !weak && !still(), dt = last ? now - last : 33;
+    // Около 30 кадров в секунду: волне хватает, батарее легче
+    if (dt > 30 || act.some((v) => v.dirty)) {
+      if (go) T += Math.min(dt, 60) / 1000;
+      // Машина без видеокарты (виртуалка, удалённый стол) не тянет — флаг замирает и панель не тормозит
+      if (go && last && dt < 400) { lag += (dt - lag) * 0.06; if (lag > 64) weak = true; }
+      last = now;
+      act.forEach((v) => { if (go || v.dirty) paint(v); if (texture(v.cc).ok) v.dirty = false; });
+    }
+    if (go) raf = requestAnimationFrame(loop);
+  }
+
+  // ── Место на «Обзоре»: от верха страницы до низа заголовка ──
+  const bg = h("div", { id: "cloth", "aria-hidden": "true" }), H = document.documentElement;
+  let key = "", soon = false;
+  const country = () => { const cc = (S.status && S.status.country) || ""; return FLAGS[cc] ? cc : ""; };
+  function top() { H.classList.toggle("cloth-top", !!key && window.scrollY < 6); }
+  function sync() {
+    soon = false;
+    const cc = country(), hd = inApp() && root.dataset.path === "/" ? root.querySelector(".head") : null, h1 = hd && hd.querySelector("h1"), eb = hd && hd.querySelector(".eyebrow");
+    let need = "";
+    if (cc && h1 && clothPct() > 0) {
+      if (!document.body.contains(bg)) document.body.insertBefore(bg, document.body.firstChild);
+      const k = zoomRect(), o = bg.getBoundingClientRect(), W = bg.clientWidth, // Приписка «· обновляю…» у даты — на секунду: рисунок из-за неё не сдвигается
+        box = (el) => { const q = document.createRange(), n = el.textContent.indexOf(" · обновляю"); q.selectNodeContents(el);
+          if (n > 0 && el.firstChild.nodeType === 3 && el.firstChild.length >= n) q.setEnd(el.firstChild, n);
+          return q.getBoundingClientRect(); };
+      const t = box(h1), tx = Math.round((Math.max(t.right, eb ? box(eb).right : 0) - o.left) / k), pc = H.clientWidth > 720;
+      // Нижний край колышется над подписью и её не задевает
+      const b = Math.round((t.bottom - o.top) / k - 9), z = b + 12, nw = b * 1.5;
+      need = [cc, themeNow(), zoomK(), W, tx, b].join("|");
+      if (need !== key) {
+        // Справа — кнопки шапки: рисунок стоит между ними и текстом
+        const nx = pc ? tx + 70 : Math.min(W - nw, Math.max(W - nw - 66, tx + 6)), far = pc ? Math.min(W, nx + nw + 640) : 0, cv = h("canvas", {});
+        bg.style.height = z + "px";
+        bg.replaceChildren(cv);
+        view(cv, cc, far || W, z, b, nx, tx, far);
+      }
+    }
+    key = need;
+    H.classList.toggle("cloth", !!need);
+    bg.classList.toggle("bad", srvPulse(S.status || {}) === "bad");
+    top();
+    if (need) kick();
+  }
+  const plan = () => { if (!soon) { soon = true; Promise.resolve().then(sync); } };
+  window.addEventListener("scroll", top, { passive: true });
+  window.addEventListener("resize", plan);
+  window.addEventListener("awg-look", () => { plan(); kick(true); });
+  // Шрифт панели подгрузился — заголовок стал другой ширины
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(plan);
+  return { plan, view, country };
+})();
+// Образец в «Теме»: на телефоне окно закрывает «Обзор», яркость видно здесь
+function clothPreview() {
+  const cc = cloth.country();
+  if (!cc) return h("div", { class: "muted small" }, "Страна сервера не определена — флага нет.");
+  const cv = h("canvas", {}), el = h("div", { class: "clothp", "data-name": "cloth-prev", "aria-hidden": "true" }, cv, h("div", { class: "eyebrow" }, countryName(cc)), h("b", {}, "Всё работает"));
+  Promise.resolve().then(() => { const w = el.clientWidth; if (w) cloth.view(cv, cc, w, 84, 78, w - 78 * 1.5 - 14, 126, 0); });
+  return el;
+}
 // Страна сервера вручную: геобазы бывают дружно неправы (сервер в Вене, а адрес
 // «нидерландский»). «Автоматически» — снова по геосервисам; выбор хранит awg2,
 // поэтому он один для бота, Mini App и веб-панели
@@ -1046,9 +1303,9 @@ function serverInfo(anchor) {
   fill();
   close = sheetOpen(box);
   // На широком экране — выпадает из кнопки, а не окном посреди экрана или снизу
-  const vw = document.documentElement.clientWidth;
-  if (anchor && box.parentNode && (railOn() || vw > 720)) {
-    const r = anchor.getBoundingClientRect();
+  const vw = document.documentElement.offsetWidth;
+  if (anchor && box.parentNode && (railOn() || document.documentElement.clientWidth > 720)) {
+    const q = anchor.getBoundingClientRect(), k = zoomRect(), r = { left: q.left / k, right: q.right / k, bottom: q.bottom / k, width: q.width / k };
     box.parentNode.classList.add("pop-bg");
     box.classList.add("pop");
     box.style.top = Math.round(r.bottom + 8) + "px";
@@ -1137,6 +1394,7 @@ function drawTop() {
     app ? null : supportButton()].filter(Boolean));
   nyApply();
   drawNav();
+  cloth.plan();
   // Флаг в шапке — новый: окно, открытое по флагу, вернёт фокус ему, а не в пустоту
   const nf = topEl.querySelector(".cflag");
   traps.forEach((t) => { if (nf && t.back && t.back.classList && t.back.classList.contains("cflag") && !document.body.contains(t.back)) t.back = nf; });
@@ -1524,6 +1782,7 @@ async function show(path, target, my) {
     target.classList.remove("reloading");
     target.replaceChildren(...egrid(nodes.flat(Infinity).filter((n) => n != null && n !== false)));
     if (rec && !spin && !rec.first) rec.first = Math.round(performance.now() - t0);
+    if (!inDrawer) cloth.plan();
   }, live, drawer: inDrawer };
   // Тот же экран обновляется после действия — прежнее остаётся на месте (без
   // «Загрузка…» и прыжка наверх), пока не придёт новое; нажать в нём нельзя
@@ -1540,7 +1799,7 @@ async function show(path, target, my) {
     else {
       if (inDrawer) target.scrollTop = 0;
       else { window.scrollTo(0, 0); S.listShown = false; S.listRedraw = null; }
-      if (snap) { target.replaceChildren(...snap); target.classList.add("reloading"); }
+      if (snap) { target.replaceChildren(...snap); target.classList.add("reloading"); if (!inDrawer) cloth.plan(); }
       else { spin = true; ctx.put(h("div", { class: "spin" }, "Загрузка…")); spin = false; }
     }
     try {
@@ -2353,7 +2612,7 @@ function swiper(slides, tabs, i0, onGo) {
     }
     if (!horiz) return;
     if (ev.cancelable) ev.preventDefault();
-    dx = x - x0;
+    dx = (x - x0) / zoomK();
     // За крайним окном лента тянется туго
     const edge = (cur === 0 && dx > 0) || (cur === slides.length - 1 && dx < 0);
     track.style.transform = `translateX(${-cur * track.clientWidth + (edge ? dx / 3 : dx)}px)`;
@@ -6769,7 +7028,7 @@ const LOGS = { manager: "awg2 — действия", install: "Компонен�
 
 route(/^\/log\/([a-z0-9-]+)$/, async (ctx, name) => {
   const r = await callR(["log", name, "150"]);
-  const pre = h("pre", { style: "max-height:70vh" }, (r.log || "").trim() || "пусто");
+  const pre = h("pre", { style: "max-height:calc(70vh / var(--z, 1))" }, (r.log || "").trim() || "пусто");
   ctx.put(title("📜 " + (LOGS[name] || name)), pre, btn("🔄 Обновить", () => render(), "btn-block"));
   pre.scrollTop = pre.scrollHeight;
 });
