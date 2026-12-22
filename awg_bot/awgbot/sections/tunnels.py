@@ -413,14 +413,17 @@ async def _xr_del_ask(cb: CallbackQuery, state: FSMContext, idx: str) -> None:
     if not tag:
         await _xr_del(cb, state, "")
         return
-    await ui.confirm(cb, f"Удалить выход Xray <b>{esc(tag)}</b>?", ("🗑 Удалить", xr.data("delok", idx)), xr.data("del"))
+    await ui.confirm(cb, f"Удалить выход Xray <b>{esc(tag)}</b>?",
+                     ("🗑 Удалить", xr.data("delok", await ui.stash(state, "xrdel", tag))), xr.data("del"))
 
 
 @xr("delok")
-async def _xr_del_ok(cb: CallbackQuery, state: FSMContext, idx: str) -> None:
-    tag = await ui.recall(state, "xtags", idx)
+async def _xr_del_ok(cb: CallbackQuery, state: FSMContext, n: str) -> None:
+    tag = await ui.unstash(cb, state, "xrdel", n)
     if tag:
         await quick(cb, f"Удаление выхода {tag}", "xr", "xray", "del", tag)
+    else:
+        await _xr_del(cb, state, "")
 
 
 @xr("bal")

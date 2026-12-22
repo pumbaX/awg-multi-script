@@ -192,16 +192,16 @@ async def _all(cb: CallbackQuery, state: FSMContext, idx: str) -> None:
     await ui.confirm(cb, f"<b>👥 Все клиенты → {esc(label(got[1]))}</b>\n\nEndpoint перепишется во всех "
                          f"конфигах на <code>{esc(got[1].get('addr', ''))}</code>. Каждому клиенту нужен новый "
                          "конфиг или QR — в старом прежний адрес.",
-                     ("✅ Перевести", act.data("allok", idx)), act.data("e", idx))
+                     ("✅ Перевести", act.data("allok", await ui.stash(state, "entall", got[0]))), act.data("e", idx))
 
 
 @act("allok")
-async def _all_ok(cb: CallbackQuery, state: FSMContext, idx: str) -> None:
-    got = await _entry(state, idx)
-    if got is None:
-        await _gone(cb, state)
+async def _all_ok(cb: CallbackQuery, state: FSMContext, n: str) -> None:
+    name = await ui.unstash(cb, state, "entall", n)
+    if name is None:
+        await screen(cb, state)
         return
-    await ui.result(cb, await api.call("entry", "all", arg(got[0]), timeout=300), TITLE, act.data())
+    await ui.result(cb, await api.call("entry", "all", arg(name), timeout=300), TITLE, act.data())
 
 
 # ── Выбрать клиентов ──────────────────────────────────────
@@ -287,15 +287,23 @@ async def _pick_go(cb: CallbackQuery, state: FSMContext, idx: str) -> None:
     await ui.confirm(cb, f"<b>Вход «{esc(label(got[1]))}» — клиентам: {len(sel)}</b>\n{esc(shown)}\n\n"
                          f"Endpoint в их конфигах станет <code>{esc(got[1].get('addr', ''))}</code>. "
                          "В старых конфигах прежний адрес — клиентам нужны новые.",
-                     ("✅ Выдать", act.data("gook", idx)), act.data("pp", f"{idx}|0"))
+                     ("✅ Выдать", act.data("gook", await ui.stash(state, "entgo", [got[0], sel]))),
+                     act.data("pp", f"{idx}|0"))
 
 
 @act("gook")
-async def _pick_ok(cb: CallbackQuery, state: FSMContext, idx: str) -> None:
-    got = await _entry(state, idx)
-    sel = (await state.get_data()).get("ent_sel") or []
-    if got is None or not sel:
+async def _pick_ok(cb: CallbackQuery, state: FSMContext, n: str) -> None:
+    snap = await ui.unstash(cb, state, "entgo", n)
+    if snap is None:
         await screen(cb, state)
+        return
+    name, sel = snap
+    # Номер входа в списке нужен кнопкам «Назад» — по имени: список мог измениться
+    names = (await state.get_data()).get("list:entry") or []
+    idx = str(names.index(name)) if name in names else ""
+    got = await _entry(state, idx)
+    if got is None:
+        await _gone(cb, state)
         return
     await ui.render(cb, f"⏳ Выдаю вход клиентам: {len(sel)}…")
     r = await api.call("entry", "clients", arg(got[0]), ",".join(sel), timeout=300)
@@ -335,16 +343,16 @@ async def _del(cb: CallbackQuery, state: FSMContext, idx: str) -> None:
     n = got[1].get("clients", 0)
     await ui.confirm(cb, f"Удалить точку входа <b>{esc(got[0])}</b>?"
                          + (f"\n\nЕё клиенты ({n}) перейдут на «напрямую» — им нужен новый конфиг." if n else ""),
-                     ("🗑 Удалить", act.data("delok", idx)), act.data("e", idx))
+                     ("🗑 Удалить", act.data("delok", await ui.stash(state, "entdel", got[0]))), act.data("e", idx))
 
 
 @act("delok")
-async def _del_ok(cb: CallbackQuery, state: FSMContext, idx: str) -> None:
-    got = await _entry(state, idx)
-    if got is None or not got[0]:
-        await _gone(cb, state)
+async def _del_ok(cb: CallbackQuery, state: FSMContext, n: str) -> None:
+    name = await ui.unstash(cb, state, "entdel", n)
+    if not name:
+        await screen(cb, state)
         return
-    await ui.result(cb, await api.call("entry", "del", got[0], timeout=300), TITLE, act.data())
+    await ui.result(cb, await api.call("entry", "del", name, timeout=300), TITLE, act.data())
 
 
 ADDR_HINT = ("Адрес сервера-входа и порт, который проброшен на этот сервер: "

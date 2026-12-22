@@ -158,7 +158,7 @@ async def _penter(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
                   act.data("proxy"))
 
 
-@ask.on("bot_proxy")
+@ask.on("bot_proxy", secret=True)
 async def _proxy_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     url = ask.text_of(msg).replace(" ", "")
     if "@" in url:
@@ -172,21 +172,21 @@ async def _apply_proxy(target: ui.Target, state: FSMContext, url: str, force: bo
     await ui.render(target, "⏳ Проверяю Telegram через прокси…")
     r = await api.call("bot", "proxy", "set", url, *(["force"] if force else []))
     if r.ok:
-        await state.update_data(proxy_pending="")
+        await ui.drop_stash(state, "proxy")
         await restart_screen(target, r, "Прокси до Telegram сохранён")
         return
     # Адрес для «сохранить всё равно» — только в памяти бота: в callback_data
     # ему не место (там может быть пароль)
-    await state.update_data(proxy_pending=url)
+    n = await ui.stash(state, "proxy", url)
     await ui.render(target, ui.fail(r, "Прокси")
                     + ("" if force else "\n\n<i>⚠️ Сохранить — записать адрес, хоть проверка и не прошла</i>"),
-                    ui.kb(("⚠️ Сохранить", act.data("pforce")) if not force else None,
+                    ui.kb(("⚠️ Сохранить", act.data("pforce", n)) if not force else None,
                           ui.back(act.data("proxy"))))
 
 
 @act("pforce")
-async def _pforce(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    url = (await state.get_data()).get("proxy_pending")
+async def _pforce(cb: CallbackQuery, state: FSMContext, n: str) -> None:
+    url = await ui.unstash(cb, state, "proxy", n)
     if url:
         await _apply_proxy(cb, state, url, force=True)
     else:

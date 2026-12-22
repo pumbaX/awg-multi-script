@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import re
+import secrets
 import time
 from pathlib import Path
 
@@ -18,6 +20,8 @@ from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
 from .. import access, alerts, api, ask, jobs, store, ui
 from ..ui import esc
+
+log = logging.getLogger("awgbot.backup")
 
 router = Router()
 act = ui.Actions(router, "bk")
@@ -120,7 +124,7 @@ async def _key_set(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     await ask.ask(cb, state, "bk_key", KEY_PROMPT, bkp.data())
 
 
-@ask.on("bk_key")
+@ask.on("bk_key", secret=True)
 async def _key_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     pw = msg.text or ""
     if not await _drop_secret(msg, state):
@@ -133,7 +137,7 @@ async def _key_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     await ask.ask(msg, state, "bk_key2", KEY_AGAIN, bkp.data(), first=pw)
 
 
-@ask.on("bk_key2")
+@ask.on("bk_key2", secret=True)
 async def _key_again(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     pw, first = msg.text or "", str(ctx.get("first") or "")
     if not await _drop_secret(msg, state):
@@ -164,7 +168,7 @@ async def _key_clear_ok(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 
 # ── Автобэкап ─────────────────────────────────────────────
 @abk()
-async def _auto(cb: CallbackQuery, state: FSMContext, arg: str = "", note: str = "") -> None:
+async def _auto(cb: CallbackQuery, state: FSMContext, arg: str = "") -> None:
     b = alerts.backup_info()
     mark = lambda ok: "🔘" if ok else "⚪️"                                  # noqa: E731
     # Ряд чисел без подписи непонятен — подпись текстом, как в Mini App
@@ -173,7 +177,7 @@ async def _auto(cb: CallbackQuery, state: FSMContext, arg: str = "", note: str =
                         f"Сейчас: {esc(auto_line(b))}\n\n"
                         "• Первый ряд — расписание\n"
                         f"• Второй — хранить на сервере: последние {b['keep']} автобэкапов "
-                        "(сделанные вручную не трогаются)" + (f"\n\n{note}" if note else ""),
+                        "(сделанные вручную не трогаются)",
                     ui.kb(ui.Row(*[(f"{mark(b['mode'] == m)} {label}", abk.data("m", m))
                                    for m, label in (("off", "Выкл"), ("day", "День"), ("week", "Неделя"))]),
                           ui.Row(*[(f"{mark(b['keep'] == n)} {n}", abk.data("k", str(n))) for n in alerts.BACKUP_KEEP]),
@@ -195,16 +199,25 @@ async def _auto_keep(cb: CallbackQuery, state: FSMContext, n: str) -> None:
     await _auto(cb, state)
 
 
-BACKUP_NOW = {"done": "✅ Автобэкап сделан — файл в чате",
-              "busy": "⏳ Сейчас идёт другая операция — нажми ещё раз, когда она закончится",
-              "fail": "❌ Не удался — причина выше, повтор через час"}
-
-
 @abk("now")
 async def _auto_now(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    await cb.answer("Делаю автобэкап…")
-    res = await alerts.backup_due(cb.bot, force=True)               # type: ignore[arg-type]
-    await _auto(cb, state, note=BACKUP_NOW.get(res, ""))
+    await cb.answer("Делаю автобэкап — пришлю файлом сюда")
+    # В фоне: архив и отправка идут минутами, а пока обработчик занят, остальные
+    # нажатия этого человека ждут
+    jobs.spawn(_make_now(cb.bot, ui.chat_of(cb).chat.id))           # type: ignore[arg-type]
+
+
+async def _make_now(bot: Bot, chat_id: int) -> None:
+    """Файл или причину неудачи присылает сам backup_due; здесь — остальное."""
+    try:
+        if await alerts.backup_due(bot, force=True) == "busy":
+            await ui.show_new(bot, chat_id, "⏳ Автобэкап не сделан: сейчас идёт другая операция — нажми ещё раз, "
+                                            "когда она закончится.", ui.kb(ui.back("abk")))
+    except Exception:                                               # noqa: BLE001
+        log.exception("автобэкап по кнопке")
+        with contextlib.suppress(Exception):
+            await ui.show_new(bot, chat_id, "❌ Автобэкап не сделан — подробности в журнале бота.",
+                              ui.kb(ui.back("abk")))
 
 
 def caption(p: api.Packed) -> str:
@@ -335,7 +348,7 @@ async def _inspect(target: ui.Target, state: FSMContext, path: str, pw: str = ""
     await _options(target, state)
 
 
-@ask.on("bk_pass")
+@ask.on("bk_pass", secret=True)
 async def _pass_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     pw = (msg.text or "").strip()
     with contextlib.suppress(TelegramAPIError):
@@ -351,6 +364,9 @@ async def _options(target: ui.Target, state: FSMContext) -> None:
     if not rs:
         await ui.render(target, "Бэкап не выбран.", ui.kb(ui.back("bk")))
         return
+    # Номер показанного выбора — в кнопках: старый экран не восстановит другой бэкап
+    n = secrets.token_hex(3)
+    await state.update_data(restore={**rs, "n": n})
     lines = [f"<b>♻️ Восстановление</b>\n<code>{esc(os.path.basename(rs['path']))}</code>"
              + (" 🔐" if rs.get("pw") else "") + "\n",
              "Сервер и клиенты восстанавливаются всегда — <b>текущий сервер будет заменён</b>; "
@@ -359,24 +375,30 @@ async def _options(target: ui.Target, state: FSMContext) -> None:
     if rs["has_tunnels"]:
         lines.append("Туннели — настройки Xray, exit-нод, каскада и DNS.")
     await ui.render(target, "\n".join(lines), ui.kb(
-        (f"{'✅' if rs['wgobf'] else '⬜️'} Обфускатор", act.data("opt", "wgobf")) if rs["has_wgobf"] else None,
-        (f"{'✅' if rs['tunnels'] else '⬜️'} Туннели", act.data("opt", "tunnels")) if rs["has_tunnels"] else None,
-        ui.Row(("♻️ Восстановить", act.data("go")), ui.back("bk", "✖️ Отмена"))))
+        (f"{'✅' if rs['wgobf'] else '⬜️'} Обфускатор", act.data("opt", f"wgobf:{n}")) if rs["has_wgobf"] else None,
+        (f"{'✅' if rs['tunnels'] else '⬜️'} Туннели", act.data("opt", f"tunnels:{n}")) if rs["has_tunnels"] else None,
+        ui.Row(("♻️ Восстановить", act.data("go", n)), ui.back("bk", "✖️ Отмена"))))
 
 
 @act("opt")
-async def _opt(cb: CallbackQuery, state: FSMContext, key: str) -> None:
+async def _opt(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    key, _, n = arg.partition(":")
     rs = dict((await state.get_data()).get("restore") or {})
-    if key in ("wgobf", "tunnels") and rs:
+    if not n or rs.get("n") != n:
+        await cb.answer(ui.STALE, show_alert=True)
+        await show(cb, state)
+        return
+    if key in ("wgobf", "tunnels"):
         rs[key] = not rs.get(key)
         await state.update_data(restore=rs)
     await _options(cb, state)
 
 
 @act("go")
-async def _go(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+async def _go(cb: CallbackQuery, state: FSMContext, n: str) -> None:
     rs = (await state.get_data()).get("restore") or {}
-    if not rs:
+    if not n or rs.get("n") != n:
+        await cb.answer(ui.STALE, show_alert=True)
         await show(cb, state)
         return
     await state.update_data(restore={})

@@ -52,19 +52,19 @@ def route_idle(r: str, d: dict) -> str:
 
 
 def route_options(d: dict) -> list[tuple[str, str, str]]:
-    """(код кнопки, маршрут, подпись) из настроенных туннелей. Код — номер
-    выхода или ноды в списке: тег в 64 байта колбэка не всегда влезет."""
+    """(код кнопки, маршрут, подпись) из настроенных туннелей. Код
+    выхода или ноды — ui.tag_id."""
     opts = [("d", "direct", "Напрямую")]
     if (d.get("warp") or "none") != "none":
         opts.append(("w", "warp", "Через WARP"))
     if (d.get("xray") or "none") != "none":
         opts.append(("x", "xray", "Xray: по умолчанию"))
-        opts += [(f"x{i}", f"xray:{t}", f"Xray: {t}") for i, t in enumerate(d.get("xray_tags") or [])]
+        opts += [(f"x{ui.tag_id(t)}", f"xray:{t}", f"Xray: {t}") for t in d.get("xray_tags") or []]
     nodes = d.get("exit_nodes") or []
     if (d.get("exits") or "none") != "none":
         opts.append(("e", "exits", "Exit-ноды: общий"))
         if len(nodes) > 1:
-            opts += [(f"e{i}", f"exits:{n}", f"Нода {n}") for i, n in enumerate(nodes)]
+            opts += [(f"e{ui.tag_id(n)}", f"exits:{n}", f"Нода {n}") for n in nodes]
     return opts
 
 

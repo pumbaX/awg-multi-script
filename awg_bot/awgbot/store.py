@@ -7,7 +7,9 @@
                       после перезапуска бота он доводит их до итога;
   restart_notice.json экран, который бот поправит, когда перезапустится
                       (смена прокси, перезапуск из меню);
-  admins.json         приглашённые админы (ведёт admins.py).
+  admins.json         приглашённые админы (ведёт admins.py);
+  ask_secret.json     у кого бот сейчас просит пароль или ключ: после
+                      перезапуска такое сообщение надо удалить, а не оставить.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
@@ -31,6 +34,7 @@ JOBS = STATE_DIR / "jobs.json"
 NOTICE = STATE_DIR / "restart_notice.json"
 SETTINGS = STATE_DIR / "settings.json"
 ICONS = STATE_DIR / "icons.json"
+SECRET = STATE_DIR / "ask_secret.json"
 
 MONITOR_TAG = "#ping"
 # Заметка и #ping клиента WG + обфускатора — под ключом «wgobf:имя»: имена у
@@ -173,6 +177,27 @@ def notice_pop() -> dict:
     data = load(NOTICE)
     NOTICE.unlink(missing_ok=True)
     return data
+
+
+# ── Ждём пароль или ключ ──────────────────────────────────
+# Ожидание ввода живёт в памяти бота и после перезапуска пропадает, а человек
+# всё ещё видит «Пришли пароль». Отметка на диске — чтобы узнать такое сообщение.
+SECRET_TTL = 86400
+
+
+def secret_wait(uid: int, on: bool) -> bool:
+    """Поставить или снять отметку; итог — была ли она (не старше суток)."""
+    data = load(SECRET)
+    at = data.get(str(uid))
+    was = isinstance(at, (int, float)) and 0 <= time.time() - at < SECRET_TTL
+    if on:
+        data[str(uid)] = int(time.time())
+    elif at is None:
+        return False
+    else:
+        data.pop(str(uid))
+    save(SECRET, data)
+    return was
 
 
 # ── Незавершённые задачи ──────────────────────────────────

@@ -41,15 +41,26 @@ async def _clients_ok(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     await ui.result(cb, r, "Клиенты удалены", "del")
 
 
-async def _all_screen(target: ui.Target, state: FSMContext) -> None:
-    opts = (await state.get_data()).get("uninstall") or {}
-    mark = lambda k: "🗑" if opts.get(k) else "⬜️"                        # noqa: E731
+# Отмеченное — в самих кнопках («bot,self», ничего — «-»): в общей памяти чата его
+# сменил бы другой такой же экран, а старая кнопка «Да» удалила бы не то
+EXTRA = ("bot", "wgobf", "self")
+
+
+def _extra(arg: str) -> list[str] | None:
+    """Отмеченное из кнопки; None — кнопка прежней версии бота, без отметок."""
+    keys = arg.split(",")
+    return None if not arg else [k for k in EXTRA if k in keys]
+
+
+async def _all_screen(target: ui.Target, opts: list[str]) -> None:
+    mark = lambda k: "🗑" if k in opts else "⬜️"                          # noqa: E731
+    sel = lambda k="": ",".join(x for x in EXTRA if (x in opts) != (x == k)) or "-"     # noqa: E731
     await ui.render(target, "<b>💣 Удалить всё</b>\n\nСервер AWG, клиенты, туннели, модуль ядра и утилиты. "
                             "Отметь, что удалить вместе с ними:",
-                    ui.kb((f"{mark('bot')} Telegram-бот", rm.data("opt", "bot")),
-                          (f"{mark('wgobf')} Обфускатор", rm.data("opt", "wgobf")),
-                          (f"{mark('self')} Скрипт awg2", rm.data("opt", "self")),
-                          ui.Row(("💣 Удалить", rm.data("allgo")), ui.back("del", "✖️ Отмена"))))
+                    ui.kb((f"{mark('bot')} Telegram-бот", rm.data("opt", sel("bot"))),
+                          (f"{mark('wgobf')} Обфускатор", rm.data("opt", sel("wgobf"))),
+                          (f"{mark('self')} Скрипт awg2", rm.data("opt", sel("self"))),
+                          ui.Row(("💣 Удалить", rm.data("allgo", sel())), ui.back("del", "✖️ Отмена"))))
 
 
 @rm("all")
@@ -57,32 +68,34 @@ async def _all(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     if not access.is_owner(cb.from_user.id):
         await cb.answer("Только владелец", show_alert=True)
         return
-    await state.update_data(uninstall={})
-    await _all_screen(cb, state)
+    await _all_screen(cb, [])
 
 
 @rm("opt")
-async def _opt(cb: CallbackQuery, state: FSMContext, key: str) -> None:
-    opts = dict((await state.get_data()).get("uninstall") or {})
-    opts[key] = not opts.get(key)
-    await state.update_data(uninstall=opts)
-    await _all_screen(cb, state)
+async def _opt(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    await _all_screen(cb, _extra(arg) or [])
 
 
 @rm("allgo")
 async def _all_go(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    if _extra(arg) is None:
+        await cb.answer(ui.STALE, show_alert=True)
+        await _all_screen(cb, [])
+        return
     await ui.confirm(cb, "⚠️ Это необратимо: VPN-сервер перестанет существовать. Точно удалить?",
-                     ("💣 Да, удалить", rm.data("allok")), rm.data("all"))
+                     ("💣 Да, удалить", rm.data("allok", arg)), rm.data("all"))
 
 
 @rm("allok")
 async def _all_ok(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     if not access.is_owner(cb.from_user.id):
         return
-    opts = (await state.get_data()).get("uninstall") or {}
-    await state.update_data(uninstall={})
-    await jobs.start(cb, "Удаление AWG Toolza", "uninstall", *[k for k in ("bot", "wgobf", "self") if opts.get(k)],
-                     back_to="main")
+    opts = _extra(arg)
+    if opts is None:
+        await cb.answer(ui.STALE, show_alert=True)
+        await _all_screen(cb, [])
+        return
+    await jobs.start(cb, "Удаление AWG Toolza", "uninstall", *opts, back_to="main")
 
 
 # ── Обновление ────────────────────────────────────────────

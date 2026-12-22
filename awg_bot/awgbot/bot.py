@@ -15,6 +15,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.base import BaseSession
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 from aiogram.types import BotCommand, CallbackQuery, ChatMemberUpdated, ErrorEvent, Message
 
@@ -34,6 +35,13 @@ async def _anything(msg: Message) -> None:
     """Сообщение вне ввода — показать меню: кнопки удобнее команд.
     Второй заслон после AccessMiddleware: сюда не должен попасть чужой."""
     if msg.from_user is None or not access.authorized(msg.from_user.id):
+        return
+    if store.secret_wait(msg.chat.id, False):
+        # Бот перезапустился, пока ждал пароль: вопрос забыт, но пароль в чате оставлять нельзя
+        with contextlib.suppress(TelegramAPIError):
+            await msg.delete()
+        await ui.render(msg, "⚠️ Бот перезапускался, пока ждал пароль или ключ, — ввод не принят. "
+                             "Сообщение я удалил; начни ввод заново.", ui.kb(ui.HOME))
         return
     await main_menu.show_menu(msg)
 

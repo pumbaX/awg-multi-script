@@ -545,12 +545,13 @@ async def _params_go(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
         lines.append("\nСтарые конфиги продолжат работать — эти параметры клиентам совпадать не обязаны.")
     lines.append("Перед записью — авто-бэкап; не поднимется awg0 — вернутся прежние.")
     yes = "⚠️ Применить всё равно" if d.get("warnings") else "✅ Применить"
-    await ui.confirm(cb, "\n".join(lines), (yes, act.data("pok")), act.data("pview"))
+    await ui.confirm(cb, "\n".join(lines), (yes, act.data("pok", await ui.stash(state, "params", edits))),
+                     act.data("pview"))
 
 
 @act("pok")
-async def _params_ok(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    edits = (await state.get_data()).get("params") or {}
+async def _params_ok(cb: CallbackQuery, state: FSMContext, n: str) -> None:
+    edits = await ui.unstash(cb, state, "params", n)
     if not edits:
         await params_screen(cb, state)
         return
@@ -606,20 +607,20 @@ async def _ep_set(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 
 async def _ep_rewrite(target: ui.Target, state: FSMContext, value: str) -> None:
     # Домен до 253 символов — в callback_data (64 байта) не влезет, держим в FSM
-    await state.update_data(endpoint=value)
+    n = await ui.stash(state, "endpoint", value)
     await ui.render(target, f"Endpoint → <code>{esc(value if value != 'ip' else 'публичный IP')}</code>\n"
                             "Переписать его и в уже выданных конфигах — или только для новых клиентов?",
-                    ui.kb(("✅ Во всех", act.data("epgo", "all")),
-                          ("🆕 Только новые", act.data("epgo", "keep")), ui.back(act.data("ep"))))
+                    ui.kb(("✅ Во всех", act.data("epgo", f"all:{n}")),
+                          ("🆕 Только новые", act.data("epgo", f"keep:{n}")), ui.back(act.data("ep"))))
 
 
 @act("epgo")
-async def _ep_go(cb: CallbackQuery, state: FSMContext, mode: str) -> None:
-    value = (await state.get_data()).get("endpoint")
+async def _ep_go(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    mode, _, n = arg.partition(":")
+    value = await ui.unstash(cb, state, "endpoint", n)
     if not value:
         await _ep(cb, state, "")
         return
-    await state.update_data(endpoint="")
     args = ["server", "endpoint", value] + (["keep"] if mode == "keep" else [])
     await ui.result(cb, await api.call(*args), "Endpoint", "srv")
 
@@ -692,14 +693,16 @@ async def _mod_tag(cb: CallbackQuery, state: FSMContext, idx: str) -> None:
         await mod_screen(cb, state)
         return
     await ui.confirm(cb, f"Собрать и поставить модуль <code>{esc(tag)}</code>?",
-                     ("✅ Поставить", mod.data("tagok", idx)), mod.data("tags"))
+                     ("✅ Поставить", mod.data("tagok", await ui.stash(state, "modtag", tag))), mod.data("tags"))
 
 
 @mod("tagok")
-async def _mod_tag_ok(cb: CallbackQuery, state: FSMContext, idx: str) -> None:
-    tag = await ui.recall(state, "tags", idx)
+async def _mod_tag_ok(cb: CallbackQuery, state: FSMContext, n: str) -> None:
+    tag = await ui.unstash(cb, state, "modtag", n)
     if tag:
         await jobs.start(cb, f"Модуль {tag}", "module", "update", tag, "force", back_to="mod")
+    else:
+        await mod_screen(cb, state)
 
 
 @mod("tools")
@@ -745,14 +748,16 @@ async def _mod_rb(cb: CallbackQuery, state: FSMContext, idx: str) -> None:
     path = await ui.recall(state, "modbk", idx)
     if path:
         await ui.confirm(cb, f"Вернуть модуль из <code>{esc(path.rsplit('/', 1)[-1])}</code>?",
-                         ("⏪ Вернуть", mod.data("rbok", idx)), mod.data("backups"))
+                         ("⏪ Вернуть", mod.data("rbok", await ui.stash(state, "modrb", path))), mod.data("backups"))
 
 
 @mod("rbok")
-async def _mod_rb_ok(cb: CallbackQuery, state: FSMContext, idx: str) -> None:
-    path = await ui.recall(state, "modbk", idx)
+async def _mod_rb_ok(cb: CallbackQuery, state: FSMContext, n: str) -> None:
+    path = await ui.unstash(cb, state, "modrb", n)
     if path:
         await jobs.start(cb, "Откат модуля", "module", "rollback", path, back_to="mod")
+    else:
+        await mod_screen(cb, state)
 
 
 @mod("check")

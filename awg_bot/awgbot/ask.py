@@ -17,7 +17,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import Message
 
-from . import ui
+from . import store, ui
 
 router = Router()
 
@@ -45,11 +45,16 @@ class Ctx:
 
 Answer = Callable[[Message, FSMContext, Ctx], Awaitable[None]]
 _answers: dict[str, Answer] = {}
+_secrets: set[str] = set()
 
 
-def on(key: str) -> Callable[[Answer], Answer]:
+def on(key: str, secret: bool = False) -> Callable[[Answer], Answer]:
+    """secret — ждём пароль или ключ: сообщение не должно остаться в чате,
+    даже если бот перезапустился, пока ждал (store.secret_wait)."""
     def deco(fn: Answer) -> Answer:
         _answers[key] = fn
+        if secret:
+            _secrets.add(key)
         return fn
     return deco
 
@@ -61,6 +66,7 @@ async def ask(target: ui.Target, state: FSMContext, key: str, prompt: str, back_
     await state.set_state(Ask.waiting)
     await state.update_data(ask=key, back=back_to, prompt=_base or prompt, ctx=data,
                             buttons=[list(b) for b in buttons or []])
+    store.secret_wait(ui.chat_of(target).chat.id, key in _secrets)
     await ui.render(target, prompt, ui.kb(buttons, ui.back(back_to, "✖️ Отмена")))
 
 
@@ -88,6 +94,7 @@ async def file_of(msg: Message) -> bytes | None:
 async def _answer(msg: Message, state: FSMContext) -> None:
     data = await state.get_data()
     await state.set_state(None)
+    store.secret_wait(msg.chat.id, False)
     fn = _answers.get(str(data.get("ask")))
     if fn is not None:
         await fn(msg, state, Ctx(str(data.get("ask")), str(data.get("back") or "main"),

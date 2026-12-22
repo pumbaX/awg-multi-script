@@ -8,9 +8,11 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import html
 import logging
 import re
+import secrets
 import time
 from typing import Awaitable, Callable, Iterable, Union
 
@@ -21,7 +23,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
                            Message, WebAppInfo)
 
-from . import access, api, icons
+from . import access, api, icons, sentlog, store
 
 log = logging.getLogger("awgbot.ui")
 
@@ -354,10 +356,18 @@ busy: set[tuple[int, int]] = set()      # (чат, сообщение) с иду
 
 
 class TrackSent(BaseRequestMiddleware):
-    """Запоминает последнее отправленное ботом сообщение в каждом чате."""
+    """Запоминает последнее отправленное ботом сообщение в каждом чате. Ответ на
+    нажатие, который Telegram уже не принимает (команда awg2 шла дольше срока),
+    — не ошибка: обработчик должен дойти до конца, отправить файл и экран."""
 
     async def __call__(self, make_request, bot, method):  # type: ignore[no-untyped-def]
-        result = await make_request(bot, method)
+        try:
+            result = await make_request(bot, method)
+        except TelegramBadRequest as e:
+            if type(method).__name__ != "AnswerCallbackQuery" or "query" not in str(e).lower():
+                raise
+            log.debug("ответ на нажатие опоздал: %s", e)
+            return False
         if isinstance(result, Message) and type(method).__name__.startswith("Send"):
             _last[result.chat.id] = result.message_id
         return result
@@ -402,6 +412,8 @@ async def render(target: Target, text: str, markup: InlineKeyboardMarkup | None 
                 return await show_new(bot, msg.chat.id, text, markup)
             out = msg
         _screen[msg.chat.id] = msg.message_id
+        # Уведомление стало рабочим экраном — чистка чата его больше не удаляет
+        sentlog.forget({(bot.id, msg.chat.id, msg.message_id)})
         return out if isinstance(out, Message) else msg
     chat_id = target.chat.id
     mid = _screen.get(chat_id, 0)
@@ -480,6 +492,7 @@ class Actions:
             return
         if await state.get_state() is not None:
             await state.set_state(None)
+        store.secret_wait(cb.from_user.id, False)
         await fn(cb, state, arg)
 
 
@@ -496,3 +509,38 @@ async def recall(state: FSMContext, key: str, idx: str):
         return items[int(idx)]
     except (ValueError, IndexError):
         return None
+
+
+def tag_id(tag: str) -> str:
+    """Выход Xray или нода в кнопке: тег в 64 байта не всегда влезет, а номер
+    в списке после обновления подписки указал бы на другой сервер."""
+    return "h" + hashlib.sha1(tag.encode()).hexdigest()[:12]
+
+
+# ── Подтверждения ─────────────────────────────────────────
+# Выбор, показанный в вопросе «Удалить: alice?», — снимком под одноразовым
+# номером, а номер — в кнопке «Да». Данные FSM у чата одни на все сообщения:
+# без номера «Да» на старом вопросе сработало бы на то, что выбрано позже.
+STALE = "Экран устарел — выбери заново"
+
+
+async def stash(state: FSMContext, key: str, value: object) -> str:
+    """Запомнить снимок выбора → номер для кнопки подтверждения."""
+    n = secrets.token_hex(3)
+    await state.update_data({f"snap:{key}": {"n": n, "v": value}})
+    return n
+
+
+async def unstash(cb: CallbackQuery, state: FSMContext, key: str, n: str):  # type: ignore[no-untyped-def]
+    """Снимок под номером n, один раз. Номер не тот (выбрали другое, бот
+    перезапускался) — «экран устарел» и None."""
+    snap = (await state.get_data()).get(f"snap:{key}") or {}
+    if not n or snap.get("n") != n:
+        await cb.answer(STALE, show_alert=True)
+        return None
+    await drop_stash(state, key)
+    return snap.get("v")
+
+
+async def drop_stash(state: FSMContext, key: str) -> None:
+    await state.update_data({f"snap:{key}": {}})
