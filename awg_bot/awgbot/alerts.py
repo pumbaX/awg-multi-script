@@ -528,6 +528,11 @@ async def tick(bot: Bot, st: dict[str, Any]) -> bool:
                 text = f"🟠 <b>{host}: Xray — через выход трафик не идёт</b>, {who}.\n{check}"
             else:
                 text = f"🟠 <b>{host}: Xray не отвечает</b> — через выход трафик не идёт, клиенты Xray без интернета.\n{check}"
+            why = str(t.get("xray_why") or "")     # новый awg2: причина, и он сам пробует вернуть
+            if why:
+                text += f"\nПричина: {ui.esc(why)}.\nТулза сама пробует вернуть его раз в 5 минут."
+                if t.get("xray_block"):
+                    text += " Не нужен — Туннели → Xray → ⏹ Выключить."
             _reported(st, "xray", await notify(bot, text, ui.kb(("🩺 Диагностика", "xr:diag"),
                                                                 ("🔄 Перезапустить", "xr:restart"))))
     elif _open(st, "xray") and t.get("xray") == "up" and enabled("xray"):

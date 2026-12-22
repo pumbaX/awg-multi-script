@@ -4504,12 +4504,14 @@ async function tunnelsCards(ctx) {
 
   // Карточка туннеля: состояние, переключатель, что внутри, трафик интерфейса
   function engine(k) {
-    const on = d[k] === "up", conf = has(k), lock = on ? "Сначала выключи туннель" : null;
+    // Включён, но лежит (сторож пробует вернуть) — переключатель включён: его можно выключить
+    const down = d[k] !== "up" && !!d[k + "_failed"];
+    const on = d[k] === "up" || down, conf = has(k), lock = on ? "Сначала выключи туннель" : null;
     let iface, chips = [], kv = [], rx = 0, tx = 0, install, clients = null, canOn = conf, why = null;
     if (k === "warp") {
       iface = W.iface || "warp0";
       chips = [kchip("Cloudflare", "", "cloud"), conf ? kchip(W.backend || "wg") : null, W.health ? kchip("health-check", "ok") : null,
-        W.failed ? kchip("сбой", "bad") : null];
+        W.failed || down ? kchip("сбой", "bad") : null];
       kv = [["Сервер", masked(W.endpoint || "")], W.backend === "usque" ? ["Протокол", "MASQUE (HTTP/3)"] : ["Рукопожатие", on ? agoText(W.hs) : "—"]];
       rx = W.rx || 0; tx = W.tx || 0;
       install = () => runJob(ctx, "Установка WARP", ["warp", "install"]);
@@ -4545,7 +4547,7 @@ async function tunnelsCards(ctx) {
       canOn = nodes.length > 0; why = !nodes.length ? "Сначала добавь ноду" : null;
     }
     const open = () => go("/tunnels/" + k);
-    const state = (k === "xray" && X.fail) || (W.failed && k === "warp") ? "bad" : on ? "on" : !conf ? "none" : "";
+    const state = down || (k === "xray" && X.fail) || (W.failed && k === "warp") ? "bad" : on ? "on" : !conf ? "none" : "";
     const del = TUN_DEL[k];
     return kcard({ view, state, name: TUN_NAME[k], iface, chips, attrs: { "data-name": TUN_NAME[k], "data-tunnel": k }, onopen: open,
       right: [on && del ? klock("Работает — удалить можно после выключения") : null,
@@ -4737,7 +4739,7 @@ route(/^\/tunnels\/warp$/, async (ctx) => {
       async (on, here) => { await call("warp", "autopilot", on ? "on" : "off"); if (on && !d.health && here()) render(); })) : null,
     h("div", { class: "actions" },
       conf && !d.up ? btn("▶️ Включить", () => runJob(ctx, "Включение WARP", ["warp", "up"]), "btn-primary") : null,
-      d.up ? btn("⏹ Выключить", (b) => quickAsk(b, tunnelDown("WARP"), "WARP выключен", ["warp", "down"])) : null,
+      d.up || d.enabled ? btn("⏹ Выключить", (b) => quickAsk(b, tunnelDown("WARP"), "WARP выключен", ["warp", "down"])) : null,
       conf ? btn("👥 Клиенты", () => go("/tunnels/warp/clients")) : null,
       btn(conf ? "📦 Переустановить" : "📦 Установить", () => runJob(ctx, conf ? "Переустановка WARP" : "Установка WARP", ["warp", "install"]),
         conf ? null : "btn-primary"),
@@ -4900,6 +4902,7 @@ route(/^\/tunnels\/xray$/, async (ctx) => {
   const d = r.data || {}, inst = d.installed, tags = d.tags || [];
   const obs = d.obs && typeof d.obs === "object" ? d.obs : {};
   const obsOn = obs.on && (d.balancer === "leastPing" || d.balancer === "leastLoad");
+  const on = d.up || d.enabled;          // включён, но лежит — выключить и перезапустить всё равно можно
   async function outbound(t) {
     const v = await sheet("Выход " + t, [
       ...(d.main !== t ? [{ label: "⭐ Сделать выходом по умолчанию", value: "main" }] : []),
@@ -4913,6 +4916,8 @@ route(/^\/tunnels\/xray$/, async (ctx) => {
     if (v) await quick(b, "Балансировщик: " + v, ["xray", "balancer", v]);
   }
   ctx.put(title("🛰 Xray"), logCard(r.log),
+    d.fail && d.why ? h("div", { class: "card warn", "data-name": "xray-why" }, h("b", {}, "▲ Включён, но не работает"),
+      `: ${d.why}. Тулза сама пробует вернуть его раз в 5 минут. Не нужен — «⏹ Выключить».`) : null,
     d.fail === "notraffic" ? h("div", { class: "card warn", "data-name": "xray-fail" },
       h("b", {}, "▲ Через выход трафик не идёт"), " — клиенты Xray не в туннеле. Проверь ссылку выхода: она могла устареть "
       + "или сервер выхода недоступен. «🩺 Диагностика» ниже покажет, какой выход не отвечает; устарела — добавь новую "
@@ -4947,9 +4952,9 @@ route(/^\/tunnels\/xray$/, async (ctx) => {
     btn("📦 Установить Xray", () => runJob(ctx, "Установка Xray", ["xray", "install"]), "btn-primary btn-block")],
     inst ? h("div", { class: "actions" },
       btn("📦 Обновить", () => runJob(ctx, "Обновление Xray", ["xray", "install"])),
-      tags.length && !d.up ? btn("▶️ Включить", () => runJob(ctx, "Включение Xray", ["xray", "up"]), "btn-primary") : null,
-      d.up ? btn("⏹ Выключить", (b) => quickAsk(b, tunnelDown("Xray"), "Xray выключен", ["xray", "down"])) : null,
-      d.up ? btn("🔄 Перезапустить", () => jobAsk(ctx, "Перезапустить Xray? Клиенты, идущие через него, на несколько секунд "
+      tags.length && !on ? btn("▶️ Включить", () => runJob(ctx, "Включение Xray", ["xray", "up"]), "btn-primary") : null,
+      on ? btn("⏹ Выключить", (b) => quickAsk(b, tunnelDown("Xray"), "Xray выключен", ["xray", "down"])) : null,
+      on ? btn("🔄 Перезапустить", () => jobAsk(ctx, "Перезапустить Xray? Клиенты, идущие через него, на несколько секунд "
         + "потеряют связь.", "Перезапуск Xray", ["xray", "restart"])) : null,
       btn("👥 Клиенты", () => go("/tunnels/xray/clients")),
       btn("🩺 Диагностика", () => runJob(ctx, "Диагностика Xray", ["xray", "diag"])),

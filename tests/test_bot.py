@@ -1243,7 +1243,8 @@ async def run():
     async def xray_status(*args, **kw):
         if args[:1] == ("status",):
             return {"host": "vm1", "server": {"exists": False, "up": False},
-                    "tunnels": {"xray": xs["xray"], "xray_fail": xs["fail"], "xray_block": xs["block"]}}
+                    "tunnels": {"xray": xs["xray"], "xray_fail": xs["fail"], "xray_block": xs["block"],
+                                "xray_why": xs.get("why", "")}}
         if args[:2] == ("xray", "probe"):
             xprobes.append(args)
             return dict(xs["probe"])
@@ -1292,6 +1293,18 @@ async def run():
     rep = xr_msgs(mark)
     chk("выход отвалился на ходу — бот проверил сам, три проверки: 🟠 «Xray не отвечает», клиенты без интернета",
         len(rep) == 1 and "Xray не отвечает" in rep[0].text and "без интернета" in rep[0].text, [m.text for m in rep])
+    # Новый awg2 отдаёт причину и сам пробует вернуть — это в тексте тревоги
+    st13: dict = {"boot": "boot-B"}
+    xs.update(xray="off", fail="notraffic", block=True, why="через выход <трафик> не идёт (22.12 17:42)")
+    mark = len(SESSION.sent)
+    await al.tick(BOT, st13)
+    await al.tick(BOT, st13)
+    rep = xr_msgs(mark)
+    chk("Xray включён, но лежит: в тревоге причина, «пробует вернуть сам» и как выключить",
+        len(rep) == 1 and "через выход &lt;трафик&gt; не идёт" in rep[0].text and "раз в 5 минут" in rep[0].text
+        and "⏹ Выключить" in rep[0].text, [m.text for m in rep])
+    xs.pop("why")
+    xs.update(xray="up", fail="", block=False)
     # Выключили руками, пока не работал: это не «снова работает»
     xs.update(xray="off", probe={"up": False, "ok": False, "why": ""})
     mark = len(SESSION.sent)
@@ -1344,6 +1357,20 @@ async def run():
         botapi.call = real_call
     chk("экран Xray: «Через выход трафик не идёт» — проверь ссылку: Диагностика, добавь новую, старую удали",
         "Через выход трафик не идёт" in text and "Диагностика" in text and "добавь новую" in text, text)
+
+    async def xray_down_call(*args, **kw):
+        if args[:2] == ("xray", "status"):
+            return botapi.Result(True, 0, {"installed": True, "up": False, "enabled": True, "tags": ["vl1"],
+                                           "fail": "down", "why": "Xray отверг конфиг (22.12 17:42)"}, "", "")
+        return await real_call(*args, **kw)
+    botapi.call = xray_down_call
+    try:
+        text, buttons = screen(await press("xr"))
+    finally:
+        botapi.call = real_call
+    cbs = [d for _, d in buttons]
+    chk("экран Xray: включён, но лежит — причина и «Выключить» с «Перезапустить», без «Включить»",
+        "Xray отверг конфиг" in text and "xr:down" in cbs and "xr:restart" in cbs and "xr:up" not in cbs, [text, cbs])
     # WARP (wg, настроен): кнопка «Обновить скаут» и версия сканера в подсказке
     async def warp_call(*args, **kw):
         if args[:2] == ("warp", "status"):

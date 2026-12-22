@@ -598,6 +598,8 @@ _api_tunnels() {
       _api_ro_prefetch units
       { _kv warp "$(_api_tun warp_is_up "$WARP_CONF" "$USQUE_CONF")"
         _kv xray "$(_api_tun xray_is_up "$XRAY_CONF")"
+        # Включён, но лежит: переключатель не «выключен» — его ещё надо уметь выключить
+        _kv warp_failed:b "$(_b warp_failed)"; _kv xray_failed:b "$(_b xray_failed)"
         _kv tun2socks "$(_api_tun t2s_is_up "$T2S_CONF")"
         _kv exits "$(_api_tun exits_is_up "$EXITS_DIR"/awg-exit-*.conf)"
         _kv cascade:n "$(cascade_count)"
@@ -647,7 +649,7 @@ _api_warp() {
       _api_ro_prefetch units
       # Подпись страны — в этой оболочке: её же спросит текстовый журнал
       [[ -s "$WARP_SCOUT_COUNTRY" ]] && cc_label "$(cat "$WARP_SCOUT_COUNTRY" 2>/dev/null)" >/dev/null
-      { _kv backend "$be"; _kv up:b "$(_b warp_is_up)"
+      { _kv backend "$be"; _kv up:b "$(_b warp_is_up)"; _kv enabled:b "$(_b test -f "$WARP_STATE")"
         _kv configured:b "$(_b warp_configured)"
         _kv failed:b "$(_b test -f "$WARP_STATE.failed")"
         _kv health:b "$(_b unit_active awg-warp-healthcheck.timer)"
@@ -716,7 +718,7 @@ _api_xray() {
       # Конфиг — один Python на весь статус (и на текстовый журнал после него)
       _api_ro_prefetch clients; _xray_facts
       if xray_installed; then inst=1 bal=$_XF_BAL main=$_XF_MAIN obs=$_XF_OBS outs=("${_XF_OUTS[@]}"); fi
-      { _kv installed:b "$inst"; _kv up:b "$(_b xray_is_up)"
+      { _kv installed:b "$inst"; _kv up:b "$(_b xray_is_up)"; _kv enabled:b "$(_b test -f "$XRAY_STATE")"
         _kv version "$(xray_version)"
         _kv mode "$(xray_state_get tun_mode)"
         printf '%s\n' "${_XF_TAGS[@]}" | _kvl tags

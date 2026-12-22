@@ -202,10 +202,10 @@ xray_add_link() {  # ссылка
   local link="$1" ob msgs tag probe why rc=0
   xray_installed || { err "Сначала установи Xray"; return 1; }
   mktmp msgs || return 1
-  ob=$(py xray-link "$link" 2>"$msgs") || { err "Ссылка не разобрана: $(tail -1 "$msgs")"; return 1; }
+  ob=$(py xray-link - <<< "$link" 2>"$msgs") || { err "Ссылка не разобрана: $(tail -1 "$msgs")"; return 1; }
   grep -q '^NOTE:' "$msgs" && sed -n 's/^NOTE:/  /p' "$msgs"
   grep -q '^UNSUPPORTED:' "$msgs" && { err "Транспорт $(sed -n 's/^UNSUPPORTED://p' "$msgs") не поддерживается"; return 1; }
-  tag=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tag"])' "$ob")
+  tag=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["tag"])' <<< "$ob")
   # Проверяем outbound на самом бинаре до записи: неподдерживаемый протокол
   # (hysteria2 в апстримном Xray) иначе ломает весь конфиг.
   mktmp probe .json || return 1

@@ -100,8 +100,9 @@ warp_license_set() {  # ключ
   [[ -f "$WARP_ACCOUNT" ]] && grep -q '^license_key\|^access_token\|^device_id' "$WARP_ACCOUNT" \
     || { err "Сначала зарегистрируй аккаунт WARP"; return 1; }
   [[ "$key" =~ ^[A-Za-z0-9]+-[A-Za-z0-9]+-[A-Za-z0-9]+$ ]] || { err "Неверный формат ключа"; return 1; }
-  if grep -q '^license_key' "$WARP_ACCOUNT"; then sed -i "s|^license_key = .*|license_key = \"$key\"|" "$WARP_ACCOUNT"
-  else echo "license_key = \"$key\"" >> "$WARP_ACCOUNT"; fi
+  # printf — встроенный: ключ не попадает в аргументы процессов
+  { grep -v '^license_key' "$WARP_ACCOUNT"; printf 'license_key = "%s"\n' "$key"; } | write_file "$WARP_ACCOUNT" 600 \
+    || { err "Не записался $WARP_ACCOUNT"; return 1; }
   (cd "$WARP_DIR" && wgcf update) &>/dev/null || { err "Cloudflare не принял ключ"; return 1; }
   type=$(cd "$WARP_DIR" && wgcf status 2>/dev/null | grep -oP 'Account type\s*:\s*\K\S+' || true)
   case "$type" in

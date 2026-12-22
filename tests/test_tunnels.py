@@ -245,6 +245,7 @@ for mode, name in ((BLOCK, "«блокировать»"), ('rm -f "$TUNFAIL_CONF
     out = run(mode + SUB + """
 { link s3; link s1; } > "$RT_DIR/body"; echo example.com > "$RT_DIR/bad"; due; xray_sub_update auto; st LOST
 xray_status | grep Причина; api_main status | grep -o '"xray_why": *"[^"]*"'; grep "xray:" "$LOG_FILE" | sed 's/^/LOG /'
+( _XF_DONE=; api_main tunnels status | grep -oE '"xray_failed": *[a-z]+' ); ( api_main xray status | grep -oE '"(up|enabled)": *[a-z]+' | paste -sd' ' | sed 's/^/XS /' )
 echo "# $(g)"; : > "$RT_DIR/bad"; echo 1 > "$TUNFAIL_RUN-xray"; tunfail_guard_run; st BACK
 due; xray_sub_update auto >/dev/null; echo "HOUR $(grep -c 'stop.* awg-xray.service' "$CALLS")"
 due; _xsub_set REJECTED=1; xray_sub_update auto >/dev/null; st NEW; xray_tags | paste -sd' ' | sed 's/^/TAGS /'
@@ -254,6 +255,8 @@ due; _xsub_set REJECTED=1; xray_sub_update auto >/dev/null; st NEW; xray_tags | 
         "включённым и в автозапуске" + (", клиенты удержаны" if mode == BLOCK else ""),
         "dev xray0" in line("START") and "state=on boot=on fail=notraffic reject=" in lost and "reject= " not in lost
         and bool(HELD.search(lost)) == (mode == BLOCK), out)
+    chk("…включён, но лежит — это видно боту и панели (иначе переключатель «выключен» и выключить нечем)",
+        '"xray_failed": true' in out.replace('":true', '": true') and re.search(r'^XS .*"up": ?false.*"enabled": ?true', out, re.M), out)
     chk("…причина — в журнале, статусе и api status", "Причина: через выход трафик не идёт" in out and '"xray_why"' in out
         and "остаётся включённым" in " ".join(re.findall("LOG .*", out)) and "оставлены прежние" not in out and "серверы поменялись" in out, out)
     chk("…сеть вернулась — сторож поднимает сам, без человека; тот же список через час его не рвёт, позже — применяется",

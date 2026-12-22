@@ -1967,6 +1967,8 @@ def link_outbound(link):
 
 
 def cmd_xray_link(link):
+    if link == "-":                  # со stdin: в аргументах ссылка видна в списке процессов
+        link = sys.stdin.read().strip()
     print(json.dumps(link_outbound(link)))
 
 
