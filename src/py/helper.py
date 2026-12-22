@@ -384,6 +384,10 @@ def cmd_peer_rename(conf, pubkey, new):
     if i < 0:
         die("пир не найден", 2)
     lines = peers[i].split("\n")
+    # «[Peer] # alice» — имя в заголовке главнее строк ниже (peer_name)
+    m = re.match(r"^([ \t]*\[[ \t]*peer[ \t]*\][ \t]*)#[ \t]*(.+?)[ \t\r]*$", lines[0], re.I)
+    if m and "=" not in m.group(2):
+        lines[0] = m.group(1).rstrip()
     for j, line in enumerate(lines[1:], 1):
         m = re.match(r"^#\s+(.+?)\s*$", line)
         if m and "=" not in m.group(1):
@@ -393,6 +397,37 @@ def cmd_peer_rename(conf, pubkey, new):
         lines.insert(1, "# " + new)
     peers[i] = "\n".join(lines)
     write_atomic(conf, head + "".join(peers))
+
+
+def cmd_free_ip(conf, want=""):
+    """Свободный адрес клиента в подсети сервера («10.8.1.130/32»); с want —
+    он же, если годится: в подсети, не адрес сервера и не занят (у
+    заблокированного занят и настоящий адрес — orig_ips). Адреса на .0 и .255
+    внутри широких сетей не выдаются: часть устройств считает их служебными."""
+    head, peers = split_peers(read(conf))
+    srv = ipaddress.ip_interface(peer_field(head, "Address").split(",")[0].strip())
+    net = srv.network
+    if net.prefixlen > 30:
+        # «Address = 10.8.1.1/32» (конфиг правили руками): клиенты — по /24, как раньше
+        net = ipaddress.ip_network("%s/24" % srv.ip, strict=False)
+    used = {str(srv.ip)}
+    for b in peers:
+        for a in (peer_field(b, "AllowedIPs") + "," + peer_meta(b, "orig_ips")).split(","):
+            used.add(a.split("/")[0].strip())
+    first, last = int(net.network_address), int(net.broadcast_address)
+
+    def fits(n):
+        return first < n < last and n & 255 not in (0, 255) and str(ipaddress.ip_address(n)) not in used
+
+    if want:
+        n = int(ipaddress.IPv4Address(want.split("/")[0]))
+        n = n if fits(n) else None
+    else:
+        # Первый адрес сети — обычно серверный: он — в последнюю очередь
+        n = next((x for x in range(first + 2, last) if fits(x)), first + 1 if fits(first + 1) else None)
+    if n is None:
+        die("свободного адреса нет" if not want else "адрес занят или не из подсети", 2)
+    print("%s/32" % ipaddress.ip_address(n))
 
 
 def cmd_peers_clear(conf):
@@ -654,6 +689,18 @@ def cmd_i_replace(path):
 
 
 # ── Срок действия клиентов ──
+def _write_need_sync(conf, text, flag):
+    """Записать awg0.conf, оставив отметку «в ядро ещё не применено»: ставится
+    до записи, снимает её awg2 после удачного syncconf (_expire_sync)."""
+    if flag:
+        try:
+            os.makedirs(os.path.dirname(flag), exist_ok=True)
+            open(flag, "w").close()
+        except OSError:
+            pass
+    write_atomic(conf, text)
+
+
 def cmd_expire_set(conf, name, ts):
     head, peers = split_peers(read(conf))
     i = find_peer(peers, name=name)
@@ -756,7 +803,7 @@ def cmd_expire_check(conf, suspend, state_dir):
                 except OSError:
                     pass
     if changed:
-        write_atomic(conf, head + "".join(peers))
+        _write_need_sync(conf, head + "".join(peers), os.path.join(state_dir, "need_sync"))
         print("CHANGED")
     for e in events:
         print(e)
@@ -1008,7 +1055,7 @@ def cmd_meta_check(conf):
             print("%s\t%s" % (peer_name(b) or peer_field(b, "PublicKey")[:8], ", ".join(bad)))
 
 
-def cmd_traffic_tick(conf, suspend, db, transfer, ifindex="", force_save="0"):
+def cmd_traffic_tick(conf, suspend, db, transfer, ifindex="", force_save="0", flag=""):
     """Проход таймера: прирост трафика в базу и проверка лимитов. События:
     CHANGED; LIMIT<TAB>имя<TAB>адрес<TAB>текст; WARN90<TAB>имя<TAB>текст;
     UNLIMIT<TAB>имя<TAB>текст; SLOW<TAB>имя<TAB>Мбит/с<TAB>текст;
@@ -1096,14 +1143,79 @@ def cmd_traffic_tick(conf, suspend, db, transfer, ifindex="", force_save="0"):
                 t.d["warned"][pub] = mark
                 events.append("WARN90\t%s\t%s" % (name, word))
     if changed:
-        write_atomic(conf, head + "".join(peers))
+        _write_need_sync(conf, head + "".join(peers), flag)
         print("CHANGED")
     day_changed = time.strftime("%Y-%m-%d", time.localtime(t.saved)) != time.strftime("%Y-%m-%d")
     if events or changed or dirty or day_changed or force_save == "1" or now - t.saved >= TRAFFIC_SAVE_EVERY:
-        t.save(alive)
+        try:
+            t.save(alive)
+        except OSError as e:
+            # База не записана (нет места), а конфиг — уже да: о блокировках
+            # сказать надо. Предупреждения помнит сама база — без неё они
+            # повторялись бы каждый проход
+            sys.stderr.write("база трафика не записана: %s\n" % e)
+            events = [x for x in events if not x.startswith(("WARN90\t", "BADMETA\t"))]
     del lock
     for e in events:
         print(e)
+
+
+def cmd_traffic_save(db, transfer, ifindex=""):
+    """Прирост счётчиков — в базу сейчас (перед остановкой awg0): без проверки
+    лимитов и правки конфига."""
+    counters = _read_transfer(transfer)
+    if not counters:
+        return
+    lock = _traffic_lock(db)
+    t = Traffic(db)
+    t.apply(counters, ifindex)
+    t.save()
+    del lock
+
+
+def cmd_traffic_merge(db, src):
+    """Трафик клиентов из бэкапа — в базу. На сервере, где клиент уже считается,
+    своё больше (счётчик только растёт) и остаётся; из бэкапа берётся то,
+    чего здесь нет или меньше. Файл мог прийти чужим: только ключи WireGuard,
+    дни ГГГГ-ММ-ДД и числа. Показания ядра (last) не переносятся."""
+    if os.path.getsize(src) > 64 * 1024 * 1024:
+        die("база трафика больше 64 МБ")
+    data = json.loads(read(src))
+    if not isinstance(data, dict):
+        die("это не база трафика")
+
+    def num(v):
+        return isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 1 << 60
+
+    def part(d, k):
+        v = d.get(k)
+        return v if isinstance(v, dict) else {}
+
+    lock = _traffic_lock(db)
+    t = Traffic(db)
+    for pub, n in part(data, "total").items():
+        if not (_b64key(pub) and num(n)) or n <= int(t.d["total"].get(pub) or 0):
+            continue
+        t.d["total"][pub] = n
+        t.d["reset"].pop(pub, None)
+        r = part(data, "reset").get(pub)
+        if isinstance(r, dict) and num(r.get("b")) and re.fullmatch(r"total|\d{4}-\d\d", str(r.get("p")), re.A):
+            t.d["reset"][pub] = {"p": r["p"], "b": r["b"]}
+        w = part(data, "warned").get(pub)
+        if isinstance(w, str) and re.fullmatch(r"(?:total|\d{4}-\d\d):\d{1,16}", w, re.A):
+            t.d["warned"][pub] = w
+    for day, vals in part(data, "days").items():
+        if not re.fullmatch(r"\d{4}-\d\d-\d\d", day, re.A) or not isinstance(vals, dict):
+            continue
+        cur = t.d["days"].setdefault(day, {})
+        for pub, v in vals.items():
+            if _b64key(pub) and isinstance(v, list) and len(v) == 2 and num(v[0]) and num(v[1]) \
+                    and sum(v) > sum(cur.get(pub) or [0, 0]):
+                cur[pub] = v
+    # awg0 поднимется заново — его счётчики пойдут с нуля и считаются целиком
+    t.fresh = False
+    t.save()
+    del lock
 
 
 def cmd_speed_plan(conf, suspend):
@@ -4306,6 +4418,19 @@ AMN_TRANSLIT = dict(zip("абвгдеёжзийклмнопрстуфхцчшщ�
     "a b v g d e e zh z i y k l m n o p r s t u f kh ts ch sh sch - y - e yu ya e i yi g").split()))
 
 
+def cmd_gh_digest(asset):
+    """Ответ API GitHub о релизе (stdin) → «тег sha256» файла asset; нет суммы — пусто."""
+    try:
+        rel = json.loads(sys.stdin.read())
+        tag = rel["tag_name"]
+        dig = next(a.get("digest") for a in rel["assets"] if a.get("name") == asset)
+    except (ValueError, KeyError, TypeError, AttributeError, StopIteration):
+        return
+    m = re.fullmatch(r"sha256:([0-9a-f]{64})", dig or "")
+    if m and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", str(tag)):
+        print(tag, m.group(1))
+
+
 def _b64key(v):
     if not re.fullmatch(r"[A-Za-z0-9+/]{43}=", v or ""):
         return False
@@ -4588,7 +4713,8 @@ COMMANDS = {
     "i-replace": cmd_i_replace,
     "amnezia-scan": cmd_amnezia_scan, "amnezia-conf": cmd_amnezia_conf, "amnezia-show": cmd_amnezia_show,
     "expire-set": cmd_expire_set, "expire-clear": cmd_expire_clear, "meta-check": cmd_meta_check,
-    "expire-check": cmd_expire_check,
+    "gh-digest": cmd_gh_digest, "expire-check": cmd_expire_check, "free-ip": cmd_free_ip,
+    "traffic-save": cmd_traffic_save, "traffic-merge": cmd_traffic_merge,
     "traffic-tick": cmd_traffic_tick, "traffic-daily": cmd_traffic_daily, "traffic-now": cmd_traffic_now,
     "traffic-rows": cmd_traffic_rows, "traffic-report": cmd_traffic_report,
     "limit-set": cmd_limit_set, "limit-reset": cmd_limit_reset, "size-parse": cmd_size_parse,

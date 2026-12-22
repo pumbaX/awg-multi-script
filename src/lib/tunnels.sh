@@ -11,9 +11,20 @@
 # ── Загрузка релизов ──────────────────────────────────────
 # GitHub в части сетей режут — пробуем зеркала. Файл потом запускается от
 # root, поэтому проверяем, что пришёл именно архив/бинарь, а не HTML-заглушка.
+# Зеркало — чужой сервер и может отдать что угодно: его файл сверяется с
+# суммой из GH_PINS или из API GitHub (спрашивается напрямую — он часто
+# доступен и там, где сами файлы релизов режут). Итог — в GH_CHECK: direct —
+# прямо с GitHub, sum — с зеркала, сумма совпала, none — сверить было не с чем.
+GH_CHECK=""
 gh_fetch() {  # url файл мин_размер zip|elf|any
-  local url="$1" dest="$2" min="${3:-100000}" kind="${4:-any}" mp sz
+  local url="$1" dest="$2" min="${3:-100000}" kind="${4:-any}" mp sz want="" asked=""
+  GH_CHECK=""
   for mp in "${GH_MIRRORS[@]}"; do
+    if [[ -n "$mp" && -z "$asked" ]]; then
+      asked=1
+      want="${GH_PINS[${url##*/}]:-}"
+      [[ -n "$want" ]] || read -r want url < <(_gh_digest "$url")
+    fi
     rm -f "$dest"
     curl -4 -fsSL --connect-timeout 8 --max-time 180 --retry 2 "${mp}${url}" -o "$dest" 2>/dev/null || continue
     sz=$(stat -c%s "$dest" 2>/dev/null || echo 0)
@@ -22,10 +33,36 @@ gh_fetch() {  # url файл мин_размер zip|elf|any
       zip) [[ "$(head -c2 "$dest")" == PK ]] || continue ;;
       elf) head -c4 "$dest" | grep -q $'\x7fELF' || continue ;;
     esac
+    if [[ -z "$mp" ]]; then GH_CHECK=direct
+    elif [[ "$want" == - ]]; then GH_CHECK=none
+    elif sha256_check "$dest" "$want"; then GH_CHECK=sum
+    else warn "Зеркало ${mp#https://} отдало не тот файл (сумма не совпала) — пропускаю"; continue; fi
     return 0
   done
   rm -f "$dest"
   return 1
+}
+
+# Сумма файла релиза из API GitHub (без зеркал) → «sha256 ссылка». Ссылка — на
+# тот самый тег: latest у зеркала бывает вчерашним. Не узнать — «- ссылка».
+_gh_digest() {  # url
+  local tag="" sum="" ref
+  if [[ "$1" =~ ^https://github\.com/([^/]+/[^/]+)/releases/(latest)?/?download/(([^/]+)/)?([^/]+)$ ]]; then
+    ref="${BASH_REMATCH[2]:-tags/${BASH_REMATCH[4]}}"
+    set -- "$1" "${BASH_REMATCH[1]}" "${BASH_REMATCH[5]}"
+    read -r tag sum < <(curl -4 -fsSL --connect-timeout 8 --max-time 20 \
+      "https://api.github.com/repos/$2/releases/$ref" 2>/dev/null | py gh-digest "$3" 2>/dev/null)
+    [[ -n "$sum" ]] && { echo "$sum https://github.com/$2/releases/download/$tag/$3"; return 0; }
+  fi
+  echo "- $1"
+}
+
+# Файл с зеркала, сверить который не вышло, — сказать об этом
+gh_check_note() {  # что скачано
+  if [[ "$GH_CHECK" == none ]]; then
+    warn "$1 — с зеркала: GitHub с сервера недоступен, контрольную сумму сверить не с чем"
+  fi
+  return 0
 }
 
 # 0 — совпало, 1 — не совпало, 2 — сверять не с чем.
@@ -103,8 +140,17 @@ peers_seed() {
   clients_name_ip | cut -d'|' -f2 > "$1"
 }
 
-# Клиент удалён — убрать его из всех туннелей и снять его правила.
-tunnel_peers_forget() {
+# Клиент удалён — убрать его из всех туннелей и снять его правила. Свой выход
+# Xray живёт ещё и в конфиге Xray: без пересборки он достался бы следующему
+# клиенту с тем же адресом. При удалении пачкой (XRAY_OUTS_DEFER) Xray
+# пересобирает вызывающий — один раз на всех.
+tunnel_peers_forget() {  # ip
+  local outs
+  outs=$(_xray_outs)
+  _tunnel_peer_drop "$1"
+  [[ -n "${XRAY_OUTS_DEFER:-}" ]] || _xray_outs_apply "$outs" || true
+}
+_tunnel_peer_drop() {  # ip
   local ip="$1" f
   for f in "$WARP_PEERS" "$XRAY_PEERS" "$EXITS_PEERS"; do peers_del "$f" "$ip"; done
   while ip rule del from "$ip" 2>/dev/null; do :; done
@@ -385,7 +431,7 @@ tunnel_client() {
   case "$2${3:+|}" in
     all) peers_all "$file" ;;
     none) : > "$file" ;;
-    *) ip=$(clients_name_ip | awk -F'|' -v n="$2" '$1 == n {print $2; exit}')
+    *) ip=$(clients_name_ip | awk -F'|' -v n="$2" '$1 == (n "") {print $2; exit}')
        [[ -n "$ip" ]] || { err "Клиента $2 нет"; return 1; }
        peers_seed "$file"
        if [[ "${3:-on}" == on ]]; then peers_has "$file" "$ip" || peers_add "$file" "$ip"

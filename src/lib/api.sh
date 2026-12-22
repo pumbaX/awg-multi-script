@@ -328,7 +328,7 @@ _api_clients() {
 # clients del a,b,c — как «Удалить → Несколько по именам» в меню: копия
 # awg0.conf рядом, затем по одному. data — список удалённых.
 _api_clients_del() {
-  local n pub names=() gone=() parts=()
+  local n pub names=() gone=() parts=() outs XRAY_OUTS_DEFER=1
   [[ -n "${1:-}" ]] || { _api_usage "clients del ИМЯ,ИМЯ..."; return; }
   server_exists || { err "Сервер не создан"; return 1; }
   IFS=',' read -r -a parts <<< "$1"
@@ -336,12 +336,14 @@ _api_clients_del() {
     n="${n// /}"
     [[ -n "$n" ]] && names+=("$n")
   done
-  cp -a "$SERVER_CONF" "${SERVER_CONF}.pre_delete.$(date +%s)"
+  conf_keep_copy pre_delete
+  outs=$(_xray_outs)
   for n in "${names[@]}"; do
     pub=$(client_pub "$n")
     if [[ -z "$pub" ]]; then warn "Нет клиента: $n"; continue; fi
     client_delete "$pub" && gone+=("$n")
   done
+  _xray_outs_apply "$outs" || true
   printf '%s\n' "${gone[@]}" | api_list
   (( ${#gone[@]} )) || { err "Никого не удалил"; return 1; }
 }
@@ -402,7 +404,7 @@ _api_clients_bulk() {
   for n in "${names[@]}"; do
     addr=$(free_client_ip) || { warn "Подсеть заполнена — стоп"; break; }
     client_add "$n" "$addr" "$_O_DNS" "$_O_MTU" "$_O_EXPIRE" || { warn "$n: не создан"; continue; }
-    ok "$n → $addr"
+    ok "$n → $CLIENT_ADDR"
     created+=("$n")
   done
   printf '%s\n' "${created[@]}" | api_list
@@ -516,7 +518,7 @@ _api_diag() {
       # err пишет в stdout: при отказе он в rows — вернуть его в журнал
       if ! rows=$(diag_route "$2" "$3"); then printf '%s\n' "$rows"; return 1; fi
       { _kv client "$2"; _kv input "$3"
-        _kv ip "$(clients_name_ip | awk -F'|' -v n="$2" '$1 == n {print $2; exit}')"
+        _kv ip "$(clients_name_ip | awk -F'|' -v n="$2" '$1 == (n "") {print $2; exit}')"
         printf '%s\n' "$rows" | _kvr rows ip kind dev note; } | api_obj ;;
     *) _api_usage "diag status|domains world|ru|sniff-list|sniff ИМЯ|dpi-hint|route КЛИЕНТ АДРЕС" ;;
   esac
@@ -1453,7 +1455,7 @@ _api_job_start() {
     _kv cancel:b "$(_b _api_job_cancellable "$@")"; } | py json-kv > "$dir/meta.json"
   [[ -n "${AWG2_UPDATE_CHANNEL:-}" ]] && envs+=("--setenv=AWG2_UPDATE_CHANNEL=$AWG2_UPDATE_CHANNEL")
   if command -v systemd-run &>/dev/null \
-     && systemd-run --unit="$unit" --collect --quiet --description="awg2: $*" ${envs[@]+"${envs[@]}"} \
+     && systemd-run --unit="$unit" --collect --quiet --description="awg2: $(_api_shown "$@")" ${envs[@]+"${envs[@]}"} \
           "$API_SELF" api job run "$id" &>/dev/null; then
     :
   else
@@ -1514,8 +1516,19 @@ _api_job_active() {  # id → 0, если задача ещё выполняет
   fi
 }
 
+# Задача не запустилась (или убита до старта) — её stdin с паролем бэкапа не
+# должен ждать общей чистки. Минута — на запуск юнита.
+_api_jobs_forget_stdin() {
+  local f id
+  while IFS= read -r f; do
+    id="${f%/stdin}"; id="${id##*/}"
+    _api_job_active "$id" || rm -f "$f"
+  done < <(find "$API_JOBS" -mindepth 2 -maxdepth 2 -name stdin -mmin +1 2>/dev/null)
+}
+
 _api_job() {
   local a="${1:-}" id="${2:-}" active=() d
+  [[ "$a" == start || "$a" == status || "$a" == list ]] && _api_jobs_forget_stdin
   case "$a" in
     start) shift; _api_job_start "$@" ;;
     status)
@@ -1667,6 +1680,7 @@ _api_readonly() {
 _api_lock() {
   local wait="${API_LOCK_WAIT:-20}" holder
   mkdir -p "$STATE_DIR" || { err "Не удалось создать каталог блокировки API"; return 73; }
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
   exec 8>>"$API_LOCK" || { err "Не удалось открыть файл блокировки API"; return 73; }
   # Занято — сказать, чего ждём: задача иначе молча стоит на «запускаю…»,
   # пока не закончится прошлая (поиск WARP идёт минуты)
@@ -1680,7 +1694,10 @@ _api_lock() {
     err "Идёт другая операция${holder:+ ($holder)} — повтори, когда она закончится"
     return 75
   fi
-  printf '%s\n' "$*" > "$API_LOCK.info" 2>/dev/null || true
+  OP_LOCKED=1
+  # Последняя команда видна только root: umask 022 сделал бы файл общим
+  rm -f "$API_LOCK.info"
+  ( umask 077; printf '%s\n' "$*" > "$API_LOCK.info" ) 2>/dev/null || true
 }
 
 api_dispatch() {
@@ -1744,8 +1761,19 @@ _api_job_prepare() {
   API_LOCK_WAIT=3600
 }
 
+# Команда для журнала, очереди и описания юнита: у разделов, где аргументом
+# бывает секрет (ссылка выхода, пароль прокси, ключ WARP+), — только два слова.
+_api_shown() {  # команда [аргументы]
+  case "$1 ${2:-}" in
+    "server params"*) echo "server params ${3:-}" ;;
+    clients*|client*|server*|module*|backup*|tunnels*|traffic*|entry*|cascade*|update*|antiscan*|vkblock*|\
+      rublock*|smtpblock*|rudirect*|uninstall*|amnezia*|dns*|country*|"xray sub"|"xray check") echo "$*" ;;
+    *) echo "$1${2:+ $2}" ;;
+  esac
+}
+
 api_main() {
-  local rc=0 envelope
+  local rc=0 envelope shown
   AUTO_MODE=1 API_MODE=1
   API_SELF=$(readlink -f "$0")
   API_JOBS="$STATE_DIR/jobs" API_LOCK="$STATE_DIR/api.lock"
@@ -1786,9 +1814,10 @@ api_main() {
       API_RO=1
       api_dispatch "${API_ARGS[@]}" || rc=$?
     else
-      _api_lock "${API_ARGS[*]}" || rc=$?
+      shown=$(_api_shown "${API_ARGS[@]}")
+      _api_lock "$shown" || rc=$?
       (( rc )) || { api_dispatch "${API_ARGS[@]}" || rc=$?; }
-      log_info "api: ${API_ARGS[*]} → $rc"
+      log_info "api: $shown → $rc"
     fi
   fi
   exec 1>&3 3>&- 4<&-

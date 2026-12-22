@@ -42,6 +42,8 @@ _wgcf_install() {
   for v in "${vers[@]}"; do
     info "Скачиваю wgcf v$v..."
     if gh_fetch "https://github.com/ViRb3/wgcf/releases/download/v$v/wgcf_${v}_linux_${arch}" "$tmp" 1000000 elf; then
+      # Последняя версия с зеркала без суммы — берём запасную: её сумма известна
+      [[ "$GH_CHECK" == none ]] && { warn "wgcf v$v с зеркала сверить не с чем — пробую запасную версию"; continue; }
       install -m 755 "$tmp" /usr/local/bin/wgcf
       wgcf --help &>/dev/null && { ok "wgcf v$v установлен"; return 0; }
     fi
@@ -218,7 +220,7 @@ _usque_arch() {
 }
 
 _usque_install_bin() {
-  local arch ver tmp asset want
+  local arch ver tmp asset want chk
   "$USQUE_BIN" version &>/dev/null && return 0
   arch=$(_usque_arch)
   need_cmds unzip:unzip || return 1
@@ -229,7 +231,16 @@ _usque_install_bin() {
   info "Скачиваю usque v$ver..."
   gh_fetch "https://github.com/Diniboy1123/usque/releases/download/v$ver/$asset" "$tmp/u.zip" 100000 zip \
     || { err "usque не скачался"; return 1; }
-  if gh_fetch "https://github.com/Diniboy1123/usque/releases/download/v$ver/checksums.txt" "$tmp/sums" 64 any; then
+  chk="$GH_CHECK"
+  if [[ "$chk" == none && "$ver" != "$USQUE_FALLBACK_VER" ]]; then
+    # Последняя версия с зеркала без суммы — берём запасную: её сумма известна
+    warn "usque v$ver с зеркала сверить не с чем — беру запасную v$USQUE_FALLBACK_VER"
+    ver="$USQUE_FALLBACK_VER"; asset="usque_${ver}_${arch}.zip"
+    gh_fetch "https://github.com/Diniboy1123/usque/releases/download/v$ver/$asset" "$tmp/u.zip" 100000 zip \
+      || { err "usque не скачался"; return 1; }
+    chk="$GH_CHECK"
+  fi
+  if [[ "$chk" != sum ]] && gh_fetch "https://github.com/Diniboy1123/usque/releases/download/v$ver/checksums.txt" "$tmp/sums" 64 any; then
     want=$(awk -v a="$asset" '$2 == a {print $1; exit}' "$tmp/sums")
     sha256_check "$tmp/u.zip" "$want" || { [[ $? == 1 ]] && { err "Контрольная сумма usque не совпала"; return 1; }; }
   fi

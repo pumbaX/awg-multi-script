@@ -82,17 +82,19 @@ do_sniff_test() {
 
 # Захват первых пакетов переподключившегося клиента (20 с) и разбор.
 sniff_client() {  # имя
-  local port dev ep verdict pcap tag msg extra
+  local port dev ep host verdict pcap tag msg extra
   server_exists || { err "Сервер не создан"; return 1; }
   need_cmds tcpdump:tcpdump || return 1
-  ep=$(_sniff_candidates | awk -F'\t' -v n="$1" '$1 == n {print $2; exit}')
+  ep=$(_sniff_candidates | awk -F'\t' -v n="$1" '$1 == (n "") {print $2; exit}')
   [[ -n "$ep" ]] || { err "Клиент $1 ещё не подключался — адреса нет"; return 1; }
   mimicry_module_warnings
   port=$(server_port)
   dev=$(uplink_iface) || { err "Не определился внешний интерфейс"; return 1; }
   mktmp pcap || return 1
+  # Адрес IPv6 awg пишет в скобках, а фильтр tcpdump их не понимает
+  host="${ep%:*}"; host="${host#[}"; host="${host%]}"
   info "Слушаю 20 секунд..."
-  timeout 20 tcpdump -i "$dev" -nn -c 30 "udp port $port and src host ${ep%:*}" -w "$pcap" &>/dev/null || true
+  timeout 20 tcpdump -i "$dev" -nn -c 30 "udp port $port and src host $host" -w "$pcap" &>/dev/null || true
   [[ -s "$pcap" ]] || { warn "Ничего не поймано — клиент не переподключился или сменил IP"; return 0; }
   while IFS='|' read -r tag msg extra; do
     case "$tag" in
@@ -185,7 +187,7 @@ DIAG_FWD="/proc/sys/net/ipv4/ip_forward"
 diag_route() {  # клиент адрес
   local name="${1:-}" addr="${2:-}" row cip orig host ips=() ip kind dev note out mark tun xo
   server_exists || { err "Сервер не создан"; return 1; }
-  row=$(clients_tsv | awk -F'\t' -v n="$name" '$1 == n {print; exit}')
+  row=$(clients_tsv | awk -F'\t' -v n="$name" '$1 == (n "") {print; exit}')
   [[ -n "$row" ]] || { err "Клиента $name нет"; return 1; }
   # Через «|»: подряд идущие табы read схлопнул бы, и пустой срок сдвинул бы колонки
   IFS='|' read -r _ _ cip _ orig _ <<< "${row//$'\t'/|}"

@@ -121,6 +121,22 @@ USQUE_SYSCTL="/etc/sysctl.d/99-awg-usque.conf"
 USQUE_LOG="/var/log/awg-usque.log"
 USQUE_FALLBACK_VER="4.2.1"
 WGCF_FALLBACK_VERS=(2.2.30 2.2.29 2.2.28)
+# SHA-256 запасных версий (сверены с checksums.txt релизов): через зеркало
+# файл принимается только с такой суммой. Меняешь версию выше — меняй и их.
+declare -A GH_PINS=(
+  [wgcf_2.2.30_linux_amd64]=fc443008fe29a6f0b05b45d27436b7ce89e87a6836718597ccb39e41da418304
+  [wgcf_2.2.30_linux_arm64]=761f1d35157feb7c527cd8b13fbe428b47a9786af207a73e380630609c3d1f40
+  [wgcf_2.2.30_linux_armv7]=e7b2db8265295866d4e4f49163c23771e7b4e289d5e74d04cdacea291fd9c500
+  [wgcf_2.2.29_linux_amd64]=572d102720ee39a6a0a6a22a0b4689fdf92b8974ede927111e3daf8d2ed5dec1
+  [wgcf_2.2.29_linux_arm64]=6228ae03ce2004edb24888aa119d7bd3978004964113f9f1e00841db1b01313c
+  [wgcf_2.2.29_linux_armv7]=63b2c527729dd7223990a74004130da13bdd5d86cd425d31879aa290e219e6d4
+  [wgcf_2.2.28_linux_amd64]=2cd58bfa56e6703dbea16e607705b67a558be5b32be0378f6479d71f271d0861
+  [wgcf_2.2.28_linux_arm64]=14daf9995dd447cfd037b2fe21062993446b82b94550072ea4874aecd20ed71d
+  [wgcf_2.2.28_linux_armv7]=4f2bc2f103a45ee4b4520a696ed83ac6ab3cbbf72ed048daf4e85d5d06dbb0c6
+  [usque_4.2.1_linux_amd64.zip]=4117e20695078af9c11edecd1a826c009bbc7ea0b7f64458612b4198910bc313
+  [usque_4.2.1_linux_arm64.zip]=c88b061c2a567f30813d7505637d1fb6fe7ec5898b5b61fd05122409fa5ad925
+  [usque_4.2.1_linux_armv7.zip]=5e0025f6298d3822ef13b85960fc7c5845f8510e1ddd088ea87ea0f00d39cc88
+)
 
 DNS_PROXY_ADDR="127.0.2.1"
 DNS_PROXY_PORT=53

@@ -79,6 +79,7 @@ acme_install() {
   ref=${tag:+tags/$tag}
   gh_fetch "https://github.com/acmesh-official/acme.sh/archive/refs/${ref:-heads/master}.tar.gz" "$tmp/a.tgz" 100000 any \
     || { err "acme.sh не скачался ни напрямую, ни через зеркала"; return 1; }
+  gh_check_note acme.sh
   [[ "$(head -c2 "$tmp/a.tgz" | od -An -tx1 | tr -d ' \n')" == 1f8b ]] \
     || { err "Вместо архива acme.sh пришло что-то другое"; return 1; }
   mkdir -p "$ACME_DIR" "$ACME_HOME" && chmod 700 "$ACME_HOME"

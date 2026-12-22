@@ -128,7 +128,7 @@ do_install() {
     # «новое ядро … — нужна перезагрузка» уже говорит само за себя
     if [[ "$why" == *"нужна перезагрузка"* ]]; then warn "$why"; else warn "Нужна перезагрузка: $why"; fi
     if [[ "$why" == *"перезагрузка модуля"* ]]; then
-      mod_reload || true
+      mod_reload || _mod_reload_soft || return 1
     elif (( ! AUTO_MODE )) && ask_yes "  Перезагрузить сервер сейчас? [Y/n]: " y; then
       ok "Перезагружаюсь. После — sudo awg2 → ${INSTALL_NEXT:-Сервер → Создать сервер}"
       sleep 2; reboot
@@ -528,7 +528,8 @@ server_create_ready() {
 }
 
 # Создание из S_* и выбранной мимикрии.
-server_create() {
+server_create() { op_locked _server_create; }
+_server_create() {
   expire_log_archive
   server_write || return 1
   if ! server_start_new; then
@@ -813,13 +814,13 @@ _params_snapshot() {  # ПЕРЕМЕННАЯ
   local __d f
   mktmp __d -d || return 1
   mkdir -p "$__d/clients"
-  cp -a "$SERVER_CONF" "$__d/"
-  while read -r f; do cp -a "$f" "$__d/clients/"; done < <(client_files)
+  cp -a "$SERVER_CONF" "$__d/" || return 1
+  while read -r f; do cp -a "$f" "$__d/clients/" || return 1; done < <(client_files)
   printf -v "$1" '%s' "$__d"
 }
 
-_params_restore() {  # КАТАЛОГ_СНИМКА
-  err "awg0 не поднялся с новыми параметрами — возвращаю прежние"
+_params_restore() {  # КАТАЛОГ_СНИМКА [что случилось]
+  err "${2:-awg0 не поднялся с новыми параметрами — возвращаю прежние}"
   cp -a "$1/${SERVER_CONF##*/}" "$SERVER_CONF"
   rm -f "$CLIENT_DIR"/*_awg[23].conf
   cp -a "$1/clients/." "$CLIENT_DIR/"
@@ -830,7 +831,7 @@ _params_restore() {  # КАТАЛОГ_СНИМКА
 # Ключи, адреса, имена, сроки и I1-I5 сохраняются. Все клиенты получают
 # новые конфиги — старые перестают подключаться.
 server_regen_params() {
-  local target="$1" cur profile snap f n=0 ka
+  local target="$1" cur profile
   cur=$(server_proto)
   profile=$(server_profile)
   if [[ "$target" == 3* ]]; then
@@ -845,6 +846,10 @@ server_regen_params() {
     fi
   fi
 
+  op_locked _server_regen_apply
+}
+_server_regen_apply() {  # target, cur, profile — из server_regen_params
+  local snap f n=0 ka
   auto_backup regen || warn "Авто-бэкап не удался"
   _params_snapshot snap || return 1
 
@@ -889,7 +894,8 @@ params_check() {
 
 # Новый блок — в сервер и всех клиентов (как при перегенерации: у клиентов те
 # же значения), рестарт; awg0 не поднялся — откат.
-params_edit_apply() {
+params_edit_apply() { op_locked _params_edit_apply; }
+_params_edit_apply() {
   local snap f n=0 keys
   auto_backup params || warn "Авто-бэкап не удался"
   _params_snapshot snap || return 1
@@ -1025,7 +1031,8 @@ do_proto_menu() {
 
 # ── Endpoint ──────────────────────────────────────────────
 # endpoint_set ДОМЕН|"" [переписать_выданные 1|0] — пусто = публичный IP.
-endpoint_set() {
+endpoint_set() { op_locked _endpoint_set "$@"; }
+_endpoint_set() {
   local d="${1,,}" rw="${2:-1}" ep port f n
   server_exists || { err "Сервер не создан"; return 1; }
   port=$(server_port)
@@ -1091,10 +1098,13 @@ do_reset_server() {
 # Удаляет сервер и клиентов (компоненты и бэкапы остаются).
 server_reset() {
   server_exists || { info "Сервер не создан"; return 0; }
-  auto_backup reset || warn "Авто-бэкап не удался"
+  auto_backup reset || _without_backup || return 1
+  op_locked _server_reset_run
+}
+_server_reset_run() {
   tunnels_panic_reset quiet
   awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
-  rm -f "$SERVER_CONF" "$SERVER_CONF".bak.* "$SERVER_CONF".pre_* "$CLIENT_DIR"/*_awg[23].conf
+  rm -f "$SERVER_CONF" "$SERVER_CONF".bak.* "$SERVER_CONF".pre_* "$CLIENT_DIR"/*_awg[23].conf{,.bak.*}
   rm -f "$TRAFFIC_DB" "$TRAFFIC_DB.lock"
   ufw_delete_matching AmneziaWG
   : > "$WARP_PEERS" 2>/dev/null || true

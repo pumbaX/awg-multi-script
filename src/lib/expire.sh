@@ -53,10 +53,15 @@ _expire_sent() {  # chat msg bot
 # нести в имени что угодно.
 _expire_esc() { local s="${1//&/&amp;}"; s="${s//</&lt;}"; printf '%s' "${s//>/&gt;}"; }
 
-_expire_sync() {
-  local stripped
-  stripped=$(awg-quick strip "$AWG_IF" 2>/dev/null) \
-    && awg syncconf "$AWG_IF" <(printf '%s\n' "$stripped") 2>>"$EXPIRE_LOG"
+# Конфиг — в работающий awg0. Отметку need_sync помощник ставит перед записью
+# блокировки в awg0.conf, снимает её только удача: сбой syncconf (или самого
+# прохода) повторяется каждый проход, а не забывается до следующей правки.
+_expire_sync() {  # [quiet] — quiet: повтор, без строк в журнал
+  local stripped log="$EXPIRE_LOG"
+  [[ "${1:-}" == quiet ]] && log=/dev/null
+  stripped=$(awg-quick strip "$AWG_IF" 2>/dev/null) && [[ -n "$stripped" ]] \
+    && awg syncconf "$AWG_IF" <(printf '%s\n' "$stripped") 2>>"$log" \
+    && rm -f "$EXPIRE_STATE_DIR/need_sync"
 }
 
 # Трафик клиентов: прирост счётчиков — в базу по дням, превысившие лимит
@@ -69,6 +74,17 @@ _traffic_snapshot() {  # → путь к снимку в stdout
   tr=$(mktemp "$EXPIRE_STATE_DIR/transfer.XXXXXX") || return 1
   awg show "$AWG_IF" transfer > "$tr" 2>/dev/null || : > "$tr"
   printf '%s\n' "$tr"
+}
+
+# Счётчики живут, пока поднят awg0, а база пишется раз в 5 минут: перед его
+# остановкой накопленное с прошлой записи — в базу, иначе оно мимо лимита.
+_traffic_flush() {
+  local tr
+  [[ -f "$TRAFFIC_DB" ]] && iface_up || return 0
+  tr=$(_traffic_snapshot) || return 0
+  py traffic-save "$TRAFFIC_DB" "$tr" "$(cat "/sys/class/net/$AWG_IF/ifindex" 2>/dev/null)" 2>/dev/null || true
+  rm -f "$tr"
+  return 0
 }
 
 # Повреждённые метки (события expire-check и traffic-tick): срок или лимит —
@@ -101,7 +117,8 @@ traffic_tick() {  # [1 — записать базу сейчас]
   [[ -f "$SERVER_CONF" ]] || return 0
   tr=$(_traffic_snapshot) || return 0
   ifx=$(cat "/sys/class/net/$AWG_IF/ifindex" 2>/dev/null || true)
-  out=$(py traffic-tick "$SERVER_CONF" "$EXPIRE_SUSPEND_IP" "$TRAFFIC_DB" "$tr" "$ifx" "${1:-0}" 2>>"$EXPIRE_LOG") || out=""
+  out=$(py traffic-tick "$SERVER_CONF" "$EXPIRE_SUSPEND_IP" "$TRAFFIC_DB" "$tr" "$ifx" "${1:-0}" \
+        "$EXPIRE_STATE_DIR/need_sync" 2>>"$EXPIRE_LOG") || out=""
   # Прочитанный снимок — на место $EXPIRE_STATE_DIR/transfer одним rename:
   # по его времени expire_watchdog видит, что таймер жив
   mv -f "$tr" "$EXPIRE_STATE_DIR/transfer" 2>/dev/null || rm -f "$tr"
@@ -130,6 +147,11 @@ traffic_tick() {  # [1 — записать базу сейчас]
         _expire_notify "⚠️ У клиента <b>$(_expire_esc "$name")</b> повреждена метка $arg в конфиге сервера: $(_expire_soft_word "$arg"). Задай заново." ;;
     esac
   done <<< "$out"
+  # Блокировка записана, а до ядра не дошла — ещё раз. awg0 лежит — повторять
+  # нечего: при подъёме он возьмёт конфиг целиком
+  if [[ -f "$EXPIRE_STATE_DIR/need_sync" ]]; then
+    if iface_up; then _expire_sync quiet || true; else rm -f "$EXPIRE_STATE_DIR/need_sync"; fi
+  fi
   # Замедление по лимиту и своя скорость клиентов — в tc
   speed_check
   return 0
@@ -190,8 +212,9 @@ expire_install() {
   mkdir -p "$EXPIRE_STATE_DIR"
   emit_script "$EXPIRE_BIN" 'expire_check_run' \
     SERVER_CONF AWG_IF EXPIRE_SUSPEND_IP EXPIRE_STATE_DIR EXPIRE_LOG BOT_CONF BOT_ADMINS TRAFFIC_DB _PY_HELPER STATE_DIR EXPIRE_LOCK_MAX \
+    BOT_SENT_LOG \
     SPEED_IFB SPEED_H SPEED_MAX SPEED_ERR \
-    py _expire_notify _expire_esc _expire_sync _traffic_snapshot traffic_tick expire_check_run \
+    py iface_up _expire_notify _expire_sent _expire_esc _expire_meta_event _expire_soft_word _expire_sync _traffic_snapshot traffic_tick expire_check_run \
     _speed_root _speed_burst _speed_batch _speed_undo _speed_build speed_clear speed_apply speed_check || return 1
   write_unit awg2-expire.service <<EOF
 [Unit]
@@ -271,7 +294,9 @@ expire_fmt() {  # unix-время → «31.12.2026 23:59 (через 3д 4ч)»
 _expire_apply() {
   local stripped
   iface_up || return 0
-  stripped=$(awg-quick strip "$AWG_IF" 2>/dev/null) && awg syncconf "$AWG_IF" <(printf '%s\n' "$stripped")
+  # Не применилось — доведёт таймер
+  { stripped=$(awg-quick strip "$AWG_IF" 2>/dev/null) && awg syncconf "$AWG_IF" <(printf '%s\n' "$stripped"); } \
+    || { mkdir -p "$EXPIRE_STATE_DIR" && : > "$EXPIRE_STATE_DIR/need_sync"; }
 }
 
 # Строки трафика для меню: «имя|лимит|период|по лимиту|за месяц|сегодня|причина».

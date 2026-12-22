@@ -94,7 +94,8 @@ _amnezia_back() {  # контейнер политика
 # awg0 поднят и слушает нужный порт.
 _amnezia_up_ok() { iface_up && [[ "$(awg show "$AWG_IF" listen-port 2>/dev/null)" == "$1" ]]; }
 
-amnezia_migrate() {
+amnezia_migrate() { op_locked _amnezia_migrate; }
+_amnezia_migrate() {
   local c d sum proto port net dev restart n b
   c=$(amnezia_container) || { err "Контейнер Amnezia (amnezia-awg2 / amnezia-awg) не найден"; return 1; }
   amnezia_migrated && { err "Перенос уже сделан. Вернуть Amnezia: Сервер → Перенос из Amnezia"; return 1; }
@@ -155,7 +156,7 @@ amnezia_migrate() {
 }
 
 amnezia_revert() {
-  local c restart
+  local c restart keep=0
   amnezia_migrated || { err "Переноса из Amnezia не было"; return 1; }
   c=$(cat "$AMNEZIA_STATE_DIR/container"); restart=$(cat "$AMNEZIA_STATE_DIR/restart" 2>/dev/null)
   [[ "$c" =~ ^amnezia-awg2?$ ]] || { err "Состояние переноса повреждено"; return 1; }
@@ -163,12 +164,32 @@ amnezia_revert() {
   docker inspect "$c" &>/dev/null || { err "Контейнера $c больше нет — вернуть Amnezia нельзя"; return 1; }
   if server_exists; then
     # Клиенты, созданные в Тулзе после переноса, остаются в бэкапе
-    backup_create >/dev/null 2>&1 && info "Бэкап сервера Тулзы — в $BACKUP_DIR"
+    if backup_create >/dev/null 2>&1; then info "Бэкап сервера Тулзы — в $BACKUP_DIR"
+    else _without_backup || return 1; keep=1; fi
+  fi
+  op_locked _amnezia_revert_run "$c" "$restart" "$keep"
+}
+_amnezia_revert_run() {  # контейнер политика 1|0 — оставить awg0.conf рядом (бэкапа нет)
+  local c="$1" old=""
+  if server_exists; then
+    # Конфиг убирается в сторону, а не удаляется: контейнер не запустился —
+    # возвращается сервер Тулзы, иначе не осталось бы ни того, ни другого
+    old="$SERVER_CONF.pre_revert.$(date +%s)"
+    cp -a "$SERVER_CONF" "$old" || { rm -f "$old"; err "Копия awg0.conf не записана — ничего не изменено"; return 1; }
+    _traffic_flush
     awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
     systemctl disable awg-quick@awg0 &>/dev/null || true
     rm -f "$SERVER_CONF"
   fi
-  _amnezia_back "$c" "$restart" || return 1
+  if ! _amnezia_back "$c" "$2"; then
+    [[ -n "$old" ]] || return 1
+    docker update --restart=no "$c" >/dev/null 2>&1 || true
+    docker stop -t 20 "$c" >/dev/null 2>&1 || true
+    mv -f "$old" "$SERVER_CONF"
+    awg_up_diag && setup_autostart && warn "Amnezia не вернулась — снова работает сервер Тулзы"
+    return 1
+  fi
+  [[ -n "$old" && "$3" != 1 ]] && rm -f "$old"
   _amnezia_state_clear
   log_info "перенос из Amnezia отменён: $c снова запущен"
   ok "Amnezia снова работает ($c)"

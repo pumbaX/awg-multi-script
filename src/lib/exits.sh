@@ -675,7 +675,7 @@ exits_client() {
     ok "Через exit-ноды: $(grep -c . "$EXITS_PEERS" || true) из $(clients_name_ip | grep -c . || true)"
     return 0
   fi
-  ip=$(clients_name_ip | awk -F'|' -v n="$1" '$1 == n {print $2; exit}')
+  ip=$(clients_name_ip | awk -F'|' -v n="$1" '$1 == (n "") {print $2; exit}')
   [[ -n "$ip" ]] || { err "Клиента $1 нет"; return 1; }
   # Из «все клиенты» в «выбранные»: список — все клиенты (свои ноды остаются),
   # а не то, что лежало в файле. После «никто» или сброса сервера он пуст, и

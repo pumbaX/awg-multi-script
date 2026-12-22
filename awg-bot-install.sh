@@ -93,24 +93,74 @@ fi
 
 # Бот уже стоял — это обновление: в конце «перезапущен», а не «открой /start»
 HAD_BOT=0; [[ -f "$UNIT" ]] && HAD_BOT=1
-(( WEB_ONLY )) || systemctl stop awg-bot 2>/dev/null || true
+
+# Новое готовится рядом, а бот работает дальше: останавливается он только на
+# подмену кода. Любая неудача по дороге — прежний код и venv на место, и бот
+# снова запущен: иначе «Обновить» из Telegram оставляло бы без бота до SSH.
+NEW="$DEST/.new"; OLD="$DEST/.old"
+WAS_ON=0 STOPPED=0 SWAPPED=0 VENV_NEW=0
+case "$(systemctl is-active awg-bot 2>/dev/null || true)" in active|activating|reloading) WAS_ON=1 ;; esac
+rollback() {
+  local f
+  if (( VENV_NEW )); then
+    rm -rf "$DEST/venv"
+    [[ ! -d "$DEST/venv.old" ]] || mv "$DEST/venv.old" "$DEST/venv"
+  fi
+  if (( SWAPPED )); then
+    for f in awgbot run.py requirements.txt; do
+      [[ -e "$OLD/$f" ]] || continue
+      rm -rf "${DEST:?}/$f"; mv "$OLD/$f" "$DEST/$f"
+    done
+  fi
+  # Не останавливали — бот так и работает, трогать его незачем
+  if (( WAS_ON && STOPPED )); then
+    systemctl restart awg-bot && warn "Бот снова запущен на прежнем коде"
+  fi
+}
+finish() {
+  local rc=$?
+  trap - EXIT
+  set +e
+  (( rc == 0 )) || rollback
+  rm -rf "$TMP" "$NEW" "$OLD"
+  (( rc != 0 )) || rm -rf "$DEST/venv.old"
+  exit "$rc"
+}
+trap finish EXIT
+trap 'exit 143' HUP INT TERM   # прервали — тоже неудача: с возвратом
+
 mkdir -p "$DEST"
-rm -rf "$DEST/awgbot"
-cp -r "$SRC/awgbot" "$DEST/"
-cp "$SRC/run.py" "$SRC/requirements.txt" "$DEST/"
-find "$DEST/awgbot" -name __pycache__ -prune -exec rm -rf {} +
-[[ -x "$DEST/venv/bin/python" ]] || python3 -m venv "$DEST/venv"
+rm -rf "$NEW" "$OLD"; mkdir "$NEW"
+cp -R "$SRC/awgbot" "$NEW/"
+cp "$SRC/run.py" "$SRC/requirements.txt" "$NEW/"
+find "$NEW/awgbot" -name __pycache__ -prune -exec rm -rf {} +
+# После обновления ОС venv/bin/python — уже другой Python, а библиотеки (и сам
+# pip) — в каталоге прежнего: такой venv — заново
+if ! "$DEST/venv/bin/python" -m pip --version >/dev/null 2>&1; then
+  VENV_NEW=1
+  rm -rf "$DEST/venv.old"
+  [[ ! -d "$DEST/venv" ]] || mv "$DEST/venv" "$DEST/venv.old"
+  python3 -m venv "$DEST/venv"
+fi
 # Свежий pip не нужен — без самообновления на PyPI ходим, только если
 # зависимостей не хватает. Повторы и ретраи — в журнал, на экран — только
 # итог: соединение с PyPI с серверов в РФ рвётся, и pip его переживает.
 PIP_LOG="$STATE/pip.log"
 mkdir -p "$STATE"; chmod 700 "$STATE"
-if ! "$DEST/venv/bin/pip" install -q --disable-pip-version-check --retries 10 --timeout 30 \
-     -r "$DEST/requirements.txt" >"$PIP_LOG" 2>&1; then
+if ! "$DEST/venv/bin/python" -m pip install -q --disable-pip-version-check --retries 10 --timeout 30 \
+     -r "$NEW/requirements.txt" >"$PIP_LOG" 2>&1; then
   err "pip install не удался:"
   tail -n 8 "$PIP_LOG" | sed 's/^/    /'
   exit 1
 fi
+VENV_NEW=0   # зависимости на месте — прежний venv больше не нужен
+if (( ! WEB_ONLY )); then STOPPED=1; systemctl stop awg-bot 2>/dev/null || true; fi
+mkdir "$OLD"
+SWAPPED=1
+for f in awgbot run.py requirements.txt; do
+  [[ ! -e "$DEST/$f" ]] || mv "$DEST/$f" "$OLD/$f"
+  mv "$NEW/$f" "$DEST/$f"
+done
 ok "Код и зависимости: $DEST"
 
 # Веб-панель живёт на том же коде — перезапуск на новом

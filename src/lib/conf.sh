@@ -211,29 +211,56 @@ _cni_load() {
   _CNI=$(_clients_name_ip); _CNI_ON=1
 }
 
-client_exists() { clients_tsv | awk -F'\t' -v n="$1" '$1 == n {f = 1} END {exit !f}'; }
+# Имя сравнивается строкой — n "": awk иначе видит в «7» и «007», «10» и «1e1»
+# одно число, и команда для одного клиента задела бы другого
+client_exists() { clients_tsv | awk -F'\t' -v n="$1" '$1 == (n "") {f = 1} END {exit !f}'; }
 
 peer_meta_get() {  # имя ключ
   clients_tsv | awk -F'\t' -v n="$1" -v k="$2" '
     BEGIN { col["expires"] = 4; col["orig_ips"] = 5; col["mimicry"] = 6; col["limit"] = 7; col["blocked_by"] = 8 }
-    $1 == n { print $(col[k]); exit }'
+    $1 == (n "") { print $(col[k]); exit }'
 }
 
 peer_meta_set() { py meta-set "$SERVER_CONF" "$1" "$2" "${3:-}"; }
 
-# Первый свободный адрес клиента в /24 сервера.
-free_client_ip() {
-  local net base i srv used
-  net=$(server_net) || return 1
-  base="${net%.*}"
-  srv=$(conf_iface_get Address); srv="${srv%%/*}"
-  used=" $(clients_tsv | awk -F'\t' '{print $3; print $5}' | tr ',' '\n' | sed 's#/.*##; s/ //g' | tr '\n' ' ') "
-  for i in $(seq 2 254); do
-    [[ "$base.$i" == "$srv" || "$used" == *" $base.$i "* ]] && continue
-    echo "$base.$i/32"
-    return 0
-  done
-  return 1
+# Первый свободный адрес клиента в подсети сервера — по её настоящей маске (из
+# Amnezia приходят и /25, и /29). С адресом — он сам, если годится и свободен.
+free_client_ip() {  # [адрес]
+  server_net >/dev/null || return 1
+  py free-ip "$SERVER_CONF" "${1:-}" 2>/dev/null
+}
+
+# ── Замок изменений ───────────────────────────────────────
+# awg0.conf и файлы клиентов правят меню, командная строка, бот и панель
+# (awg2 api) и таймер сроков. Все — под одним замком ($STATE_DIR/api.lock):
+# без него две правки разом теряли одну из них, а двум клиентам доставался
+# один адрес. Берётся на саму операцию, а не на вопросы перед ней; вызов
+# внутри уже взятого замка (API, вложенная операция) просто выполняется.
+OP_LOCKED=0
+op_locked() {  # команда [аргументы]
+  local rc=0 API_LOCK="$STATE_DIR/api.lock" API_LOCK_WAIT="${API_LOCK_WAIT:-60}"
+  if (( OP_LOCKED )); then "$@"; return; fi
+  _api_lock "${1#_}" || return
+  "$@" || rc=$?
+  OP_LOCKED=0
+  rm -f "$API_LOCK.info"
+  exec 8>&-
+  return "$rc"
+}
+
+# Оставить N новых из копий (время — в конце имени): в них ключи сервера и
+# клиентов, без предела они копились годами.
+_keep_last() {  # N файлы…
+  local n="$1" f
+  shift
+  for f in "$@"; do [[ -f "$f" ]] && printf '%s\n' "$f"; done | sort -r | tail -n +$((n + 1)) \
+    | while IFS= read -r f; do rm -f -- "$f"; done
+}
+
+# Копия awg0.conf рядом перед удалением или восстановлением — 10 последних
+conf_keep_copy() {  # метка (pre_delete, pre_restore)
+  cp -a "$SERVER_CONF" "$SERVER_CONF.$1.$(date +%s)" || return 1
+  _keep_last 10 "$SERVER_CONF.$1".*
 }
 
 # Применить изменения пиров без обрыва остальных; при неудаче — перезапуск.
@@ -246,6 +273,7 @@ server_apply() {
 }
 
 server_restart() {
+  _traffic_flush
   awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
   awg_up_diag
 }

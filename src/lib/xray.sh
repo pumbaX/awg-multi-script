@@ -125,7 +125,7 @@ xray_port_owners() {
 
 # ── Установка ─────────────────────────────────────────────
 xray_install() {  # [update] — без вопроса обновить уже установленный
-  local asset base tmp want rc why prev=""
+  local asset base tmp want rc why chk prev=""
   if xray_installed; then
     info "Установлен: $("$XRAY_BIN" version 2>/dev/null | head -1)"
     [[ "${1:-}" == update ]] || ask_yes "  Обновить до последней версии? [y/N]: " n || return 0
@@ -137,12 +137,16 @@ xray_install() {  # [update] — без вопроса обновить уже �
   base="https://github.com/XTLS/Xray-core/releases/latest/download"
   info "Скачиваю Xray ($asset)..."
   gh_fetch "$base/$asset.zip" "$tmp/x.zip" 1000000 zip || { err "Xray не скачался ни напрямую, ни через зеркала"; return 1; }
-  # .dgst рядом с архивом: строка «SHA2-256= <хеш>»
-  if gh_fetch "$base/$asset.zip.dgst" "$tmp/dgst" 16 any; then
+  chk="$GH_CHECK"
+  gh_check_note Xray
+  # .dgst рядом с архивом: строка «SHA2-256= <хеш>». С зеркала он ловит только
+  # битую загрузку: подменивший архив подменил бы и его
+  if [[ "$chk" == sum ]]; then ok "Контрольная сумма совпала"
+  elif gh_fetch "$base/$asset.zip.dgst" "$tmp/dgst" 16 any; then
     want=$(grep -iE 'sha2?-?256' "$tmp/dgst" | grep -oE '[0-9a-fA-F]{64}' | head -1)
     rc=0; sha256_check "$tmp/x.zip" "$want" || rc=$?
     (( rc == 1 )) && { err "Контрольная сумма Xray не совпала"; return 1; }
-    (( rc == 0 )) && ok "Контрольная сумма совпала"
+    (( rc == 0 )) && [[ "$chk" != none ]] && ok "Контрольная сумма совпала"
   else
     warn "Файла с контрольной суммой нет — ставлю без проверки"
   fi
@@ -272,7 +276,7 @@ xray_main_set() {  # тег
 xray_client_out() {  # имя тег|default
   local name="$1" tag="$2" ip old new
   xray_installed || { err "Xray не установлен"; return 1; }
-  ip=$(clients_name_ip | awk -F'|' -v n="$name" '$1 == n {print $2; exit}')
+  ip=$(clients_name_ip | awk -F'|' -v n="$name" '$1 == (n "") {print $2; exit}')
   [[ -n "$ip" ]] || { err "Клиента $name нет"; return 1; }
   if [[ "$tag" != default ]]; then
     xray_tags | grep -qxF "$tag" || { err "Выхода $tag нет"; return 1; }
@@ -327,7 +331,7 @@ xray_client_menu() {
   _pick_client || return 0
   name="${CHOSEN%%$'\t'*}"
   [[ -n "$name" ]] || { warn "У клиента нет имени"; return 0; }
-  cur=$(xray_client_outs | awk -F'|' -v n="$name" '$1 == n {print $3}')
+  cur=$(xray_client_outs | awk -F'|' -v n="$name" '$1 == (n "") {print $3}')
   echo -e "  Сейчас: ${W}${cur:-выход по умолчанию}${N}"
   echo -e "  ${C}0)${N} Выход по умолчанию ${D}($(py xray-main-get "$XRAY_CONF" | sed 's/^balancer$/балансировщик/'))${N}"
   for i in "${!tags[@]}"; do echo -e "  ${C}$((i + 1)))${N} ${tags[$i]}"; done
@@ -435,6 +439,8 @@ xray_ru_update() {
   for f in geoip geosite; do
     gh_fetch "$XRAY_RUGEO_URL/$f.dat" "$tmp/$f.dat" 100000 any || { err "Не скачался $f.dat"; return 1; }
     want=""
+    gh_check_note "$f.dat"
+    [[ "$GH_CHECK" == sum ]] && continue
     gh_fetch "$XRAY_RUGEO_URL/$f.dat.sha256sum" "$tmp/$f.sha" 64 any && want=$(awk '{print $1; exit}' "$tmp/$f.sha")
     rc=0; sha256_check "$tmp/$f.dat" "$want" || rc=$?
     (( rc == 1 )) && { err "$f.dat: контрольная сумма не совпала"; return 1; }
