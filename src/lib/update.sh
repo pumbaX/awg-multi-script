@@ -302,11 +302,15 @@ _script_ver() {  # файл awg2 → v1.2.0d (версия и буква тес�
 # Запуск из распакованного архива (sudo bash awg2.sh): бот, таймеры и команда
 # awg2 работают с установленной копией $SCRIPT_PATH — предложить заменить её.
 self_install_offer() {
-  local self cur def=y
-  # $0 без «/» — не путь к файлу («bash» при запуске через curl | bash):
-  # readlink нашёл бы ./bash в текущем каталоге и предложил поставить его
-  [[ "$0" == */* ]] || return 0
-  self=$(readlink -f "$0" 2>/dev/null) || return 0
+  local self cur def=y src="$0"
+  # $0 без «/»: «bash awg2.sh» из распакованного архива — файл в текущем
+  # каталоге. «bash» при curl | bash — не файл: readlink нашёл бы ./bash
+  # в текущем каталоге и предложил поставить его
+  if [[ "$src" != */* ]]; then
+    [[ "$src" == *.sh ]] || return 0
+    src="./$src"
+  fi
+  self=$(readlink -f "$src" 2>/dev/null) || return 0
   [[ -f "$self" && "$self" != "$(readlink -f "$SCRIPT_PATH" 2>/dev/null)" ]] || return 0
   head -c 4096 "$self" | grep -q '^VERSION="' || return 0
   cmp -s "$self" "$SCRIPT_PATH" && return 0

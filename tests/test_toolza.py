@@ -3400,10 +3400,11 @@ def selfcopy(build_letter, ver="v1.2.0"):
         f.write(f'#!/usr/bin/env bash\nVERSION="{ver}"\nBUILD="{build_letter}"\necho {ver}{build_letter}\n')
     return path
 
-def offer(self_path, target, auto=1):
+def offer(self_path, target, auto=1, cwd=None):
     code = (PRELUDE + f'SCRIPT_PATH="{target}"; VERSION=v1.2.0; BUILD=d; VERSION_SHOW=v1.2.0d; '
             f"AUTO_MODE={auto}; self_install_offer; echo rc=$?")
-    r = subprocess.run(["bash", "-c", code, self_path], input="", capture_output=True, text=True, env=ENV, timeout=60)
+    r = subprocess.run(["bash", "-c", code, self_path], input="", capture_output=True, text=True, env=ENV, timeout=60,
+                       cwd=cwd)
     return r.stdout + r.stderr
 
 new_d = selfcopy("d")
@@ -3412,6 +3413,10 @@ out = offer(new_d, target)
 chk("команды awg2 нет — копия из архива ставится в SCRIPT_PATH",
     os.path.exists(target) and open(target).read() == open(new_d).read() and "rc=0" in out, out)
 chk("установленная копия исполняемая", os.access(target, os.X_OK), oct(os.stat(target).st_mode))
+by_name = os.path.join(INST, "bin-by-name")
+out = offer(os.path.basename(new_d), by_name, cwd=INST)
+chk("«bash awg2.sh» из каталога архива (без ./) — тоже ставится, иначе бот не находит awg2",
+    os.path.exists(by_name) and open(by_name).read() == open(new_d).read(), out)
 out = offer(new_d, target)
 chk("та же копия — без вопросов", "rc=0" in out and "Установить" not in out, out)
 out = offer(target, target)
