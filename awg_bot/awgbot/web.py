@@ -628,7 +628,7 @@ class WebPanel:
         sub["bot"] = None                       # отправки в Telegram — только из бота
         sub.router.add_get("/", self.index)
         sub.router.add_get("/web.js", self.web_js)
-        sub.router.add_get(r"/{file:(app|icons)\.js}", self.static)
+        sub.router.add_get(r"/{file:(app|icons|fx)\.js}", self.static)
         sub.router.add_get(r"/fonts/{file:[a-z0-9-]{1,40}\.woff2}", self.font)
         sub.router.add_post("/api/login", self.login)
         sub.router.add_post("/api/logout", self.logout)

@@ -152,6 +152,7 @@ class MiniApp:
             app.router.add_get("/", self._index)
             app.router.add_get("/app.js", self._static)
             app.router.add_get("/icons.js", self._static)
+            app.router.add_get("/fx.js", self._static)
             app.router.add_get(r"/fonts/{file:[a-z0-9-]{1,40}\.woff2}", self._font)
             app.router.add_post("/api/me", self._me)
             app.router.add_post("/api/status", self._status)

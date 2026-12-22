@@ -65,6 +65,8 @@ const noGl = () => {
     if (page.url() === base + "#" + hash) await page.reload({ waitUntil: "domcontentloaded" });
     else await page.goto(base + "#" + hash, { waitUntil: "domcontentloaded" });
     await page.waitForSelector(sel);
+    // Прежний экран ещё уезжает (fx.js) — в нём могло найтись то же самое: ждём в новом
+    if (await page.locator(".fxg").count()) { await page.waitForSelector(".fxg", { state: "detached" }); await page.waitForSelector(sel); }
     // Обзор сперва рисуется из снимка на устройстве — проверки идут по свежему
     if (hash === "/") await page.waitForFunction(() => !/обновляю/.test((document.querySelector(".head .eyebrow") || {}).textContent || ""), null, { timeout: T(20000) });
     await page.waitForTimeout(300); await noNull();
@@ -404,6 +406,42 @@ const noGl = () => {
       if (!/alice/.test(t) || /ghost/.test(t)) throw new Error("события: " + t);
     } finally { if (was === null) fs.unlinkSync(logf); else fs.writeFileSync(logf, was); }
   });
+  await step("обзор: события — две строки, «ещё» до четырёх, «очистить» прячет их здесь, «вернуть» показывает снова", async () => {
+    if (profile === "none") return;
+    const logf = sandboxRoot + "/expire.log", was = fs.existsSync(logf) ? fs.readFileSync(logf, "utf8") : null, E = "[data-name=events]";
+    const ev = (d, t) => `2026-02-${d} ${t}:00 limit: alice (50.0 ГБ)\n`;
+    const rows = async (n) => { await page.waitForFunction(([e, k]) => document.querySelectorAll(e + " .feed > *").length === k, [E, n], { timeout: T(5000) })
+      .catch(async () => { throw new Error(`строк ${await page.locator(E + " .feed > *").count()}, ждали ${n}`); }); };
+    try {
+      fs.writeFileSync(logf, ["01", "02", "03", "04", "05", "06"].map((d) => ev(d, "10:00")).join(""));
+      await page.waitForTimeout(CACHE_WAIT);
+      await page.evaluate(() => { localStorage.removeItem("awg-events-cut"); S.evOpen = false; });
+      await nav("/", E + " .feed > *");
+      await rows(2);
+      const h2 = await page.evaluate((e) => document.querySelector(e).offsetHeight, E);
+      await page.click(E + " >> text=ещё 2");
+      await rows(4);
+      await page.click(E + " >> text=очистить");
+      await rows(0);
+      await page.waitForSelector(E + " >> text=Новых событий нет");
+      await page.waitForTimeout(400);
+      const h0 = await page.evaluate((e) => document.querySelector(e).offsetHeight, E);
+      if (h0 >= h2) throw new Error(`после очистки блок не уменьшился: ${h2} → ${h0}`);
+      if (fs.readFileSync(logf, "utf8").split("\n").length !== 7) throw new Error("журнал на сервере изменился");
+      // Пришло новое в ту же минуту, что и последнее прежнее, — видно только его
+      fs.appendFileSync(logf, ev("06", "10:00"));
+      await page.waitForTimeout(CACHE_WAIT);
+      await nav("/", E);
+      await rows(1);
+      await page.click(E + " >> text=очистить");
+      await page.click(E + " >> text=вернуть");
+      await rows(2);
+    } finally {
+      await page.evaluate(() => { localStorage.removeItem("awg-events-cut"); S.evOpen = false; });
+      if (was == null) fs.unlinkSync(logf); else fs.writeFileSync(logf, was);
+      await page.waitForTimeout(CACHE_WAIT);
+    }
+  });
   await step("список", async () => { await nav("/clients", "[data-name]"); await page.waitForSelector(".head h1 >> text=Клиенты"); await shot("02-clients"); });
   await step("поиск", async () => {
     await page.fill("input[type=search]", "анн");
@@ -441,7 +479,7 @@ const noGl = () => {
   await step("пустые графики: уход указателя не вызывает ошибку", async () => {
     const before = errors.length;
     await page.evaluate(() => {
-      for (const box of [barChart([]), lineChart({ days: [], rx: [], tx: [] })]) {
+      for (const box of [lineChart({ days: [], rx: [], tx: [] })]) {
         box.querySelector("svg").dispatchEvent(new Event("pointerleave"));
       }
     });
@@ -1789,26 +1827,48 @@ const noGl = () => {
 
   // ── Диагностика ──
   section("diag");
-  await step("обзор: трафик за 14 дней — по клиентам и линией", async () => {
-    await nav("/", "[data-name=traffic] .chart");
-    await page.waitForSelector("[data-name=traffic] .chips button.on >> text=Все");
-    if (await page.locator("[data-name=traffic] .chart .bar").count() !== 2) throw new Error("«Все»: ждали столбцы двух клиентов");
-    const cap = await page.textContent("[data-name=traffic] .chart .cap");
-    if (!cap.startsWith("alice")) throw new Error("первым — клиент с наибольшим трафиком: " + cap);
+  await step("обзор: трафик за 14 дней — линией, чей — из списка, выбор запоминается", async () => {
+    const T = "[data-name=traffic]", P = "[data-name=traffic-pick]";
+    await nav("/", T + " .chart.line path.ln");
+    const all = await page.textContent(T + " .tfpick");
+    if (!/Все клиенты/.test(all) || !/больше всех alice, \d+%/.test(all)) throw new Error("подпись выбора: " + all);
+    if (await page.locator(T + " .tfall").count()) throw new Error("сбросить нечего, а крестик есть");
     await shot("01b-traffic-clients");
-    await page.click("[data-name=traffic] .chips button >> text=bob");
-    await page.waitForSelector("[data-name=traffic] .chart.line path.ln");
-    await nav("/", "[data-name=traffic] .chart.line");
-    if (!(await page.textContent("[data-name=traffic] .chips button.on")).includes("bob")) throw new Error("выбор клиента не запомнился");
+    await page.click(T + " .tfpick");
+    await page.waitForSelector(P);
+    const rows = await page.locator(P + " .tfrow b").allTextContents();
+    if (rows.join() !== "Все клиенты,alice,bob") throw new Error("в списке: " + rows.join());
+    if (await page.locator(P + " input").count()) throw new Error("два клиента, а поиск есть");
+    await page.click(P + " .tfrow >> text=bob");
+    await page.waitForSelector(P, { state: "detached" });
+    await page.waitForSelector(T + " .tfpick b >> text=bob");
+    await nav("/", T + " .chart.line path.ln");
+    if (!(await page.textContent(T + " .tfpick b")).includes("bob")) throw new Error("выбор клиента не запомнился");
     await shot("01c-traffic-client");
-    await page.click("[data-name=traffic] .chips button >> text=Все");
-    await page.waitForSelector("[data-name=traffic] .chart .bar");
+    await page.click(T + " .tfall");
+    await page.waitForSelector(T + " .tfpick b >> text=Все клиенты");
+    // Сорок клиентов: список с поиском, а на «Обзоре» — по-прежнему одна кнопка
+    const many = await page.evaluate(() => {
+      const list = Array.from({ length: 40 }, (_, i) => ({ name: "user-" + (i + 1), rx: 1e9 * (40 - i), tx: 1e7 })), got = [];
+      trafficPick(list, "", 9e11, (n) => got.push(n)); window.__pick = got;
+      return document.querySelectorAll("[data-name=traffic-pick] .tfrow").length;
+    });
+    if (many !== 41) throw new Error("строк в списке " + many + ", ждали 41");
+    await page.fill(P + " input", "USER-39");
+    if (await page.locator(P + " .tfrow").count() !== 1) throw new Error("поиск не сузил список");
+    await page.fill(P + " input", "нет такого");
+    await page.waitForSelector(P + " >> text=Такого клиента нет");
+    await page.fill(P + " input", "user-39");
+    await page.click(P + " .tfrow");
+    await page.waitForSelector(P, { state: "detached" });
+    if ((await page.evaluate(() => window.__pick)).join() !== "user-39") throw new Error("выбран не тот клиент");
   });
   await step("обзор: период трафика — от 7 дней до 6 месяцев, по неделям, выбор запоминается", async () => {
     const T = "[data-name=traffic]", total = () => page.textContent(T + " header b");
     const pick = async (n) => {
       await page.click(`${T} .kpills button[data-days="${n}"]`);
       await page.waitForSelector(`${T} .kpills button.on[data-days="${n}"]`);
+      await page.waitForSelector(T + " [aria-busy]", { state: "detached" });
       await page.waitForSelector(T + " .chart");
     };
     // Перезагрузка, а не возврат с другого экрана: там сперва стоит прежний обзор, а в свежем
@@ -1823,8 +1883,10 @@ const noGl = () => {
     if (all6 === t14) throw new Error("за полгода столько же, сколько за 14 дней: " + t14);
     await page.waitForSelector(T + " [data-name=since] >> text=Данные с");
     await shot("01d-traffic-6m");
-    await page.click(T + " .chips button >> text=alice");
-    await page.waitForSelector(T + " .chart.line path.ln");
+    await page.click(T + " .tfpick");
+    await page.click("[data-name=traffic-pick] .tfrow >> text=alice");
+    await page.waitForSelector(T + " .tfpick b >> text=alice");
+    await page.waitForSelector(T + " [aria-busy]", { state: "detached" });
     if (await total() === all6) throw new Error("выбран один клиент, а итог — по всем");
     const week = async () => ({ n: await page.locator(T + " .chart .hit").count(), cap: await page.textContent(T + " .chart .cap") });
     let w = await week();
@@ -1837,7 +1899,7 @@ const noGl = () => {
     if (await page.getAttribute(T + " .kpills button.on", "data-days") !== "91") throw new Error("период не запомнился");
     await pick(7);
     await page.waitForFunction((s) => document.querySelectorAll(s + " .chart .hit").length === 7, T);
-    await page.click(T + " .chips button >> text=Все");
+    await page.click(T + " .tfall");
     await pick(14);
     if (await total() !== t14) throw new Error("вернулись на 14 дней, а итог другой");
   });
@@ -2704,6 +2766,7 @@ const noGl = () => {
     await page.waitForSelector("h1:has-text('Сертификат на IP') + .jobhead .pill.ok", { timeout: 60000 });
     // Сервер Mini App перезапускается через секунду после выпуска — дальше идём, когда он снова на месте
     await page.waitForTimeout(3000);
+    for (let i = 0; i < 100 && !await page.request.get(base + "icons.js").then((r) => r.ok(), () => false); i++) await page.waitForTimeout(200);
   });
   await step("все разделы — в нижней панели и «Ещё»", async () => {
     await nav("/", ".head h1");
@@ -2892,6 +2955,137 @@ const noGl = () => {
       if (bad.length) throw new Error(bad.join("; "));
     });
   }
+
+  // ── Плавность (fx.js): жесты и переходы. Мышь ведёт так же, как палец ──
+  section("motion");
+  const drag = async (x0, y0, x1, y1, o = {}) => {
+    const n = o.steps || 12;
+    await page.mouse.move(x0, y0); await page.mouse.down();
+    for (let i = 1; i <= n; i++) { await page.mouse.move(x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n); await page.waitForTimeout(16); }
+    if (o.hold) await page.waitForTimeout(o.hold);
+    if (o.mid) await o.mid();
+    await page.mouse.up();
+  };
+  const mid = async (sel) => { const b = await page.locator(sel).first().boundingBox(); return [b.x + b.width / 2, b.y + b.height / 2, b]; };
+  // Лист доехал: три замера подряд одинаковы
+  const still = async (sel) => { let was = null, n = 0;
+    for (let i = 0; i < 80 && n < 3; i++) { const b = JSON.stringify(await page.locator(sel).boundingBox()); n = b === was ? n + 1 : 0; was = b; await page.waitForTimeout(40); } };
+  const settled = () => page.waitForFunction(() => !document.querySelector(".fxg, .fxout") && !document.getElementById("app").style.transform, null, { timeout: T(5000) });
+  await step("плавность: лист тянется за пальцем, от короткого движения возвращается, от длинного закрывается", async () => {
+    await nav("/", ".head h1");
+    await page.evaluate(() => { const w = window.Telegram.WebApp; w.isVersionAtLeast = () => true; w.__v = [];
+      w.disableVerticalSwipes = () => w.__v.push("off"); w.enableVerticalSwipes = () => w.__v.push("on"); });
+    if (!await page.evaluate(() => document.documentElement.classList.contains("fx"))) throw new Error("слой плавности не включился");
+    const box = "[data-name=server-info]";
+    await page.click(".top .cflag");
+    await page.waitForSelector(box);
+    await still(box);
+    const [x, , b] = await mid(box);
+    // Первые 8 px жест решает, лист это или список; дальше — за пальцем один к одному
+    const at = async () => (await page.locator(box).boundingBox()).y;
+    let half = 0, full = 0;
+    await page.mouse.move(x, b.y + 14); await page.mouse.down();
+    for (let i = 1; i <= 16; i++) { await page.mouse.move(x, b.y + 14 + i * 5); await page.waitForTimeout(16); if (i === 6) half = await at(); }
+    await page.waitForTimeout(160);
+    full = await at();
+    await page.mouse.up();
+    if (Math.abs(full - half - 50) > 2 || half - b.y < 15) throw new Error(`палец прошёл 50 px, лист — ${full - half} (в начале ${half - b.y})`);
+    await still(box);
+    if (Math.abs((await page.locator(box).boundingBox()).y - b.y) > 1) throw new Error("после короткого движения лист не вернулся");
+    await drag(x, b.y + 14, x, b.y + b.height * 0.8, { steps: 6 });
+    await page.waitForSelector(box, { state: "detached", timeout: T(4000) });
+    const v = await page.evaluate(() => window.Telegram.WebApp.__v.join());
+    if (v !== "off,on") throw new Error("свайп Telegram на время листа: " + v);
+  });
+  await step("плавность: переход вглубь и назад, прежний экран не остаётся, прокрутка возвращается", async () => {
+    await nav("/", ".head h1");
+    await page.click("#tabbar a >> text=Клиенты");
+    await page.waitForSelector(".head h1 >> text=Клиенты");
+    await settled();
+    if (profile === "none") return;
+    await page.waitForSelector("#app:not(.reloading) [data-name=alice]");
+    await page.evaluate(() => { location.hash = "/client/alice"; });
+    await page.waitForFunction(() => document.querySelector(".fxg"), null, { timeout: T(3000), polling: 10 });
+    await page.waitForSelector("#app:not(.reloading) .actions");
+    await settled();
+    // Заголовок ушёл под шапку — его имя встаёт в неё
+    await page.evaluate(() => window.scrollTo(0, 400));
+    await page.waitForSelector(".top.fxn .fxt >> text=alice");
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForFunction(() => !document.querySelector(".top.fxn"));
+    // От левого края вправо — назад; короткое движение возвращает экран на место
+    await drag(8, 420, 90, 424, { hold: 160 });
+    await settled();
+    if (!/#\/client\/alice$/.test(page.url())) throw new Error("короткое движение увело с экрана: " + page.url());
+    await drag(8, 420, 330, 430);
+    await page.waitForURL(/#\/clients$/);
+    await settled();
+    await page.waitForSelector(".head h1 >> text=Клиенты");
+  });
+  await step("плавность: линзу нижней панели можно вести, отпустил — раздел открыт", async () => {
+    await nav("/", ".head h1");
+    await page.waitForSelector("#tabbar .lens");
+    const a = await mid("#tabbar a >> nth=0"), t = await mid("#tabbar a >> nth=2");
+    await drag(a[0], a[1], t[0], t[1], { hold: 160, mid: async () => {
+      if (await page.locator("#tabbar a.hot").textContent() !== "Туннели") throw new Error("под линзой не «Туннели»"); } });
+    await page.waitForURL(/#\/tunnels$/);
+    await settled();
+    await page.waitForFunction(() => !document.querySelector("#tabbar a.hot") && document.querySelectorAll("#tabbar a")[2].classList.contains("on"));
+  });
+  // Круг смены темы раньше рисовал скрипт — и Chromium время от времени ронял вкладку целиком
+  await step("плавность: тема меняется кругом от кнопки, десять раз подряд вкладка жива", async () => {
+    const p = await ctx.newPage();
+    try {
+      await p.goto(base + "#/", { waitUntil: "domcontentloaded" });
+      await p.waitForSelector(".head h1");
+      await p.click(".top button[aria-label='Тема']");
+      await p.waitForSelector(".drawer.on .even3");
+      if (!await p.evaluate(() => !!document.startViewTransition)) return;
+      let round = 0;
+      for (let i = 0; i < 10; i++) {
+        const mode = i % 2 ? "light" : "dark";
+        await p.click(`.drawer.on .even3 button:has-text('${i % 2 ? "Светлая" : "Тёмная"}')`);
+        await p.waitForFunction((m) => document.documentElement.dataset.theme === m, mode, { timeout: T(4000) });
+        await p.waitForTimeout(60 + i * 40);
+        round += await p.evaluate(() => document.getAnimations().filter((a) => a.animationName === "fxround").length);
+      }
+      if (!round) throw new Error("круга нет: тема сменилась рывком");
+    } finally { await p.close().catch(() => {}); }
+  });
+  await step("плавность: «Уменьшить движение» в системе — переходы и листы без движения", async () => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    try {
+      await nav("/", ".head h1");
+      const r = await page.evaluate(() => { location.hash = "/server"; return new Promise((ok) => setTimeout(() => ok(!!document.querySelector(".fxg")), 40)); });
+      if (r) throw new Error("экран едет, хотя движение убрано");
+      await page.waitForSelector("#app:not(.reloading) >> text=" + (profile === "none" ? "Сервер" : "Endpoint"));
+      await page.click(".top .cflag");
+      await page.waitForSelector("[data-name=server-info]");
+      await page.waitForTimeout(30);
+      if (await page.evaluate(() => document.querySelector("[data-name=server-info]").style.transform)) throw new Error("лист едет, хотя движение убрано");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("[data-name=server-info]", { state: "detached" });
+    } finally { await page.emulateMedia({ reducedMotion: null }); }
+  });
+  await step("плавность: без color-mix или без самого fx.js панель работает по-прежнему", async () => {
+    for (const how of ["старый движок", "файл не загрузился"]) {
+      const p = await ctx.newPage(), errs = [];
+      p.on("pageerror", (e) => errs.push(String(e)));
+      if (how === "старый движок") await p.addInitScript(() => { const f = CSS.supports.bind(CSS); CSS.supports = (...a) => (/color-mix/.test(a.join()) ? false : f(...a)); });
+      else await p.route(/\/fx\.js/, (r) => r.abort());
+      await p.goto(base + "#/", { waitUntil: "domcontentloaded" });
+      await p.waitForSelector(".head h1");
+      if (await p.evaluate(() => document.documentElement.classList.contains("fx"))) throw new Error(how + ": слой включён");
+      await p.click(".top .cflag");
+      await p.waitForSelector("[data-name=server-info]");
+      await p.keyboard.press("Escape");
+      await p.waitForSelector("[data-name=server-info]", { state: "detached" });
+      await p.click("#tabbar a >> text=Клиенты");
+      await p.waitForSelector(".head h1 >> text=Клиенты");
+      if (errs.length) throw new Error(how + ": " + errs.join(" | "));
+      await p.close();
+    }
+  });
 
   section("newyear");
   // Новый год — по дате устройства (часы и пояс браузера подменены: Новосибирск, UTC+7 — даты

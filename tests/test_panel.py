@@ -118,13 +118,13 @@ def run_job(job):
 # режется по разделам сценария (section в panel_drive.js): раздел идёт со
 # свежего стенда своего профиля. AWG_PANEL_JOBS=1 — по одному;
 # AWG_PANEL_ONLY=lite или lite:screens — только эти профили или части
-SECTIONS = ["head", "server", "ru", "tunnels", "diag", "backup", "update", "wgobf", "bot", "cards", "screens", "newyear"]
+SECTIONS = ["head", "server", "ru", "tunnels", "diag", "backup", "update", "wgobf", "bot", "cards", "screens", "motion", "newyear"]
 # Части — примерно поровну по времени (строка «Разделы» в конце отчёта)
 PARTS = {
     "lite": {"a": ["head", "ru", "bot", "cards", "newyear"], "b": ["server", "diag", "update"],
-             "c": ["tunnels", "backup"], "d": ["wgobf", "screens"]},
+             "c": ["tunnels", "backup", "motion"], "d": ["wgobf", "screens"]},
     "pro": {"a": ["head", "ru", "bot", "cards", "newyear"], "b": ["server", "diag", "update"],
-            "c": ["tunnels", "backup"], "d": ["wgobf"]},
+            "c": ["tunnels", "backup"], "d": ["wgobf", "motion"]},
     "none": {"all": SECTIONS},
 }
 JOBS = [(profile, part, secs) for profile, parts in PARTS.items() for part, secs in parts.items()]

@@ -1,4 +1,4 @@
-"""assets.py — файлы панели (index.html, app.js, icons.js) для Mini App и веб-панели.
+"""assets.py — файлы панели (index.html, app.js, icons.js, fx.js) для Mini App и веб-панели.
 
 Раньше каждое открытие панели заново качало ~550 КБ без сжатия. Теперь:
   • сжатие gzip — один раз на версию файла (в памяти), не на каждый запрос;
@@ -19,7 +19,7 @@ from typing import Callable
 from aiohttp import web
 
 STATIC = Path(__file__).with_name("webapp")
-SCRIPTS = ("app.js", "icons.js")
+SCRIPTS = ("app.js", "icons.js", "fx.js")
 TYPES = {".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8"}
 IMMUTABLE = "private, max-age=31536000, immutable"
 REVALIDATE = "no-cache"           # хранить можно, но каждый раз сверять ETag

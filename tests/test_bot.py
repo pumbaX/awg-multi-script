@@ -2384,11 +2384,14 @@ async def run():
             and {r["cmd"] for r in body["rows"]} >= {"status", "clients list", "server info", "tunnels status"}, body)
         async with http.get(base + "/icons.js") as r:
             chk("иконки панели отдаются", r.status == 200 and "const ICONS" in await r.text(), r.status)
+        async with http.get(base + "/fx.js") as r:
+            chk("плавность панели (fx.js) отдаётся", r.status == 200 and 'classList.add("fx")' in await r.text(), r.status)
         async with http.get(base + "/") as r:
             page, hd = await r.text(), r.headers
         m = re.search(r'src="app\.js\?v=([0-9a-f]{16})"', page)
         chk("страница Mini App: сжата gzip, скрипты — с отпечатком версии, сама — со сверкой (ETag)",
             hd.get("Content-Encoding") == "gzip" and m is not None and re.search(r'src="icons\.js\?v=[0-9a-f]{16}"', page)
+            and re.search(r'src="fx\.js\?v=[0-9a-f]{16}"', page)
             and hd.get("Cache-Control") == "no-cache" and hd.get("ETag"), dict(hd))
         async with http.get(base + "/", headers={"If-None-Match": hd.get("ETag", "")}) as r:
             chk("повторное открытие страницы — 304 без тела", r.status == 304 and not await r.read(), r.status)
@@ -2402,7 +2405,7 @@ async def run():
         # Встроенный браузер Telegram Desktop для Windows без WebView2 — Edge 18:
         # ES2017 и ни шагу дальше, иначе панель не запускается вовсе
         legacy = []
-        for fn in ("app.js", "icons.js"):
+        for fn in ("app.js", "icons.js", "fx.js"):
             src = open(os.path.join(HERE, "..", "awg_bot", "awgbot", "webapp", fn), encoding="utf-8").read()
             code = re.sub(r'"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`|//[^\n]*|/\*.*?\*/', '""', src, flags=re.S)
             for what, pat in (("catch без переменной", r"catch\s*\{"), ("??", r"\?\?"), ("?.", r"\?\.[A-Za-z_$(\[]"),

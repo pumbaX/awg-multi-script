@@ -220,43 +220,6 @@ function svg(tag, attrs) {
   return el;
 }
 const fmtDay = (d) => `${d.slice(8)}.${d.slice(5, 7)}`;
-// Столбцы (по дням или по клиентам): касание или наведение — подпись над
-// графиком; без выбора — столбец def. items: [{label, value, detail}].
-function barChart(items, { def = items.length - 1, axis = null } = {}) {
-  const n = items.length, max = Math.max(1, ...items.map((x) => x.value)), W = desk() ? 900 : 300, H = 96, gap = 2;
-  // Столбец в своей доле ширины, но не шире 1/8 графика — при двух-трёх клиентах не плиты
-  const slot = Math.max(1, (W - gap * (n - 1)) / n), bw = Math.min(slot, W / 8);
-  const box = h("div", { class: "chart", role: "img",
-    "aria-label": items.map((x) => `${x.label}: ${fmtBytes(x.value)}`).join(", ") });
-  const cap = h("div", { class: "cap" });
-  const plot = svg("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
-  const bars = [];
-  const show = (i, sel) => {
-    const x = items[i];
-    cap.textContent = `${x.label} · ${x.value ? fmtBytes(x.value) : "нет трафика"}` + (x.value && x.detail ? ` (${x.detail})` : "");
-    box.classList.toggle("sel", sel);
-    bars.forEach((el, j) => el && el.classList.toggle("on", sel && j === i));
-  };
-  items.forEach((it, i) => {
-    const x = i * (slot + gap) + (slot - bw) / 2, bh = it.value ? Math.max(2, (H - 2) * it.value / max) : 0, y = H - bh;
-    if (bh) {
-      // Скругление 4 px — только у верхнего края, основание прямое
-      const r = Math.min(4, bw / 2, bh);
-      bars[i] = svg("path", { class: "bar", d: `M${x},${H}V${y + r}Q${x},${y} ${x + r},${y}H${x + bw - r}`
-        + `Q${x + bw},${y} ${x + bw},${y + r}V${H}Z` });
-      plot.append(bars[i]);
-    }
-    const hit = svg("rect", { class: "hit", x: i * (slot + gap) - gap / 2, y: 0, width: slot + gap, height: H });
-    hit.addEventListener("pointerenter", () => show(i, true));
-    hit.addEventListener("click", () => show(i, true));
-    plot.append(hit);
-  });
-  plot.append(svg("line", { class: "base", x1: 0, x2: W, y1: H - 0.5, y2: H - 0.5 }));
-  plot.addEventListener("pointerleave", () => { if (n) show(def, false); });
-  if (n) show(def, false);
-  box.append(cap, plot, axis || h("div", { class: "ax" }, h("span", {}), h("span", {}, `макс ${fmtBytes(max)}`), h("span", {})));
-  return box;
-}
 
 // Периоды графиков трафика (awg2 хранит DAYS_KEEP дней). 3 и 6 месяцев — ровно
 // 13 и 26 недель: точка там — неделя, в один день из 180 пальцем не попасть
@@ -2772,60 +2735,115 @@ function homeAlerts(d) {
   ].filter(Boolean);
 }
 
-// Трафик за период (кнопками, запоминается): у «Все» при нескольких клиентах —
-// столбцы по клиентам, у одного клиента — линия по дням или неделям.
-// first — что загрузил обзор (homeExtraLoad); другой период и клиент — по нажатию
+// Трафик за период (кнопками, запоминается): линия по дням или неделям — всего сервера
+// или одного клиента. Чей — выбирается в листе с поиском: ряд кнопок на сорок имён
+// занимал весь экран. first — что загрузил обзор (homeExtraLoad); другой период и
+// клиент — по нажатию
 function trafficBox(first) {
   if (!first || !(first.total || first.since)) return null;
-  const got = {}, wait = {}, key = (days, sel) => days + "|" + sel;
+  const got = {}, wait = {}, key = (days, sel) => days + "|" + sel, sum = (c) => c.rx + c.tx;
   got[key(first.want || 14, "")] = first;
-  const pills = h("div"), body = h("div"), chips = h("div", { class: "chips", style: "margin-bottom:6px" });
+  const pills = h("div"), who = h("div", { class: "tfwho" }), body = h("div");
   const total = h("b", { class: "mono", style: "color:var(--text)" });
   const box = h("section", { class: "box", "data-name": "traffic" }, h("header", {}, h("h3", {}, "Трафик"),
-    h("div", { class: "r" }, total)), h("div", { class: "in" }, pills, chips, body));
-  const now = () => trafDays("traffic-days", 14);
-  // Ответ на прежний выбор кладётся в got, а рисуется только нынешний
-  function load(days, sel, fail) {
+    h("div", { class: "r" }, total)), h("div", { class: "in" }, pills, who, body));
+  const now = () => trafDays("traffic-days", 14), pick = (name) => { setPref("traffic-client", name); draw(); };
+  // Ответ на прежний выбор кладётся в got, а рисуется только нынешний; прежний график до ответа — бледный
+  function load(days, sel) {
     const k = key(days, sel);
-    body.replaceChildren(loadingRow());
+    if (!body.querySelector(".chart")) body.replaceChildren(loadingRow());
+    body.setAttribute("aria-busy", "true");
     if (wait[k]) return;
     wait[k] = true;
     call("traffic", "daily", sel || "all", days).then((d) => { got[k] = d || {}; wait[k] = false; draw(); })
-      .catch((e) => { wait[k] = false; if (now() === days) fail(e); });
+      .catch((e) => {
+        wait[k] = false;
+        if (now() !== days) return;
+        if (!got[key(days, "")]) total.textContent = "—";
+        body.removeAttribute("aria-busy");
+        body.replaceChildren(h("div", { class: "bad" }, "❌ " + e.message));
+      });
   }
   function draw() {
     const days = now(), t = got[key(days, "")];
     pills.replaceChildren(trafPills(days, (n) => { setPref("traffic-days", n); draw(); }));
-    if (!t) {
-      total.textContent = "…";
-      load(days, "", (e) => { total.textContent = "—"; body.replaceChildren(h("div", { class: "bad" }, "❌ " + e.message)); });
-      return;
-    }
-    const rows = (t.clients || []).slice(0, 15);
-    let sel = pref("traffic-client", "");
-    const mine = rows.find((c) => c.name === sel);
-    if (!mine) sel = "";
-    total.textContent = fmtBytes(mine ? mine.rx + mine.tx : t.total);
-    const pick = (name) => { setPref("traffic-client", name); draw(); };
-    chips.replaceChildren(...(rows.length > 1 ? [["", "Все"], ...rows.map((c) => [c.name, c.name])].map(([k, label]) =>
-      h("button", { class: k === sel ? "on" : null, onclick: () => pick(k) }, label)) : []));
+    if (!t) { total.textContent = "…"; return load(days, ""); }
+    const rows = t.clients || [], mine = rows.find((c) => c.name === pref("traffic-client", "")), sel = mine ? mine.name : "";
+    total.textContent = fmtBytes(mine ? sum(mine) : t.total);
+    const pct = (c) => { const p = sum(c) * 100 / (t.total || 1); return p && p < 1 ? "меньше 1%" : Math.round(p) + "%"; };
+    who.replaceChildren(...(rows.length > 1 && t.total ? [
+      h("button", { class: "tfpick", "aria-haspopup": "dialog", onclick: () => trafficPick(rows, sel, t.total, pick) }, icon(mine ? "user" : "users"),
+        h("span", {}, h("b", {}, mine ? mine.name : "Все клиенты"),
+          h("small", {}, mine ? pct(mine) + " трафика сервера" : `больше всех ${rows[0].name}, ${pct(rows[0])}`)),
+        h("em", {}, String(rows.length)), icon("chevron-down")),
+      mine ? h("button", { class: "tfall", title: "Все клиенты", "aria-label": "Показать всех клиентов", onclick: () => pick("") }, icon("x")) : null].filter(Boolean) : []));
     const one = got[key(days, sel)];
-    if (!t.total) {
-      body.replaceChildren(h("div", { class: "muted small" }, "За этот период трафика не было."));
-    } else if (!sel && rows.length > 1) {
-      const labels = rows.length <= 8 ? h("div", { class: "bl", style: `grid-template-columns:repeat(${rows.length},1fr)` },
-        rows.map((c) => h("span", {}, c.name))) : null;
-      body.replaceChildren(barChart(rows.map((c) => ({ label: c.name, value: c.rx + c.tx,
-        detail: `↓ ${fmtBytes(c.rx)} · ↑ ${fmtBytes(c.tx)}` })), { def: 0, axis: labels }));
-      if (t.since && t.since > (t.days || [])[0]) body.append(sinceRow(t.since));
-    } else if (one) {
-      body.replaceChildren(lineChart(one, { H: 64 }));
-    } else {
-      load(days, sel, () => { setPref("traffic-client", ""); draw(); });
-    }
+    if (t.total && !one) return load(days, sel);
+    body.removeAttribute("aria-busy");
+    body.replaceChildren(t.total ? lineChart(one, { H: 64 }) : h("div", { class: "muted small" }, "За этот период трафика не было."));
   }
   draw();
   return box;
+}
+// Чей трафик показать: все клиенты с объёмом и долей от самого большого, сверху поиск
+function trafficPick(rows, sel, all, pick) {
+  const sum = (c) => c.rx + c.tx, max = Math.max(1, ...rows.map(sum)), list = h("div", { class: "tflist" });
+  const q = rows.length > 8 ? h("input", { type: "search", placeholder: "Имя клиента", "aria-label": "Найти клиента", autocomplete: "off" }) : null;
+  let close = null;
+  const row = (name, title, v, part) => h("button", { class: "tfrow" + (name === sel ? " on" : ""), "aria-pressed": String(name === sel), onclick: () => { close(); pick(name); } },
+    h("b", {}, title), h("span", { class: "mono" }, v ? fmtBytes(v) : "нет"),
+    part == null ? null : h("i", { "aria-hidden": "true" }, h("i", { style: `width:${v ? Math.max(1, part * 100).toFixed(1) : 0}%` })));
+  const fill = () => {
+    const s = (q ? q.value : "").trim().toLowerCase(), hits = rows.filter((c) => c.name.toLowerCase().indexOf(s) >= 0);
+    list.replaceChildren(...[s ? null : row("", "Все клиенты", all), ...hits.map((c) => row(c.name, c.name, sum(c), sum(c) / max)),
+      hits.length ? null : h("div", { class: "muted small", style: "padding:14px 6px" }, "Такого клиента нет")].filter(Boolean));
+  };
+  if (q) q.oninput = fill;
+  fill();
+  const box = h("div", { class: "sheet tfsheet", tabindex: "-1", "data-name": "traffic-pick" }, h("h3", {}, "Чей трафик показать"),
+    q ? h("div", { class: "search" }, icon("search"), q) : null, list);
+  close = sheetOpen(box);
+  if (q && !desk()) box.focus({ preventScroll: true });      // на телефоне клавиатура сама не выскакивает
+}
+
+// События: две последних строки, по кнопке — до четырёх. «Очистить» прячет прежние на этом
+// устройстве, журнал на сервере цел. Отметка — минута самого нового события и сколько их в ней
+// было: пришедшее позже в ту же минуту не потеряется
+function eventsBox(events) {
+  const SHOW = 2, MAX = 4, at = (e) => e.day + " " + e.time;
+  const feed = h("div", { class: "feed" }), foot = h("div", { class: "evfoot" });
+  const clr = h("button", { class: "lnk", onclick: () => slide(() => {
+    const k = at(events[0]);
+    setPref("events-cut", k + "|" + events.filter((e) => at(e) === k).length); S.evOpen = false;
+  }) }, "очистить");
+  const el = box("События", [clr, linkTo("журнал →", "/log/expire")], feed, foot);
+  el.setAttribute("data-name", "events");
+  function fresh() {
+    const [k, n] = pref("events-cut", "").split("|");
+    if (!k) return events;
+    const same = events.filter((e) => at(e) === k);
+    return events.filter((e) => at(e) > k).concat(same.slice(0, Math.max(0, same.length - Number(n || 1))));
+  }
+  function paint() {
+    const v = fresh(), top = Math.min(MAX, v.length), n = S.evOpen ? top : Math.min(SHOW, top);
+    feed.replaceChildren(...v.slice(0, n).map(evRow));
+    feed.hidden = !n; clr.hidden = !v.length;
+    foot.replaceChildren(...(!events.length ? [h("span", { class: "muted small" }, "Блокировок по сроку и лимиту ещё не было.")]
+      : !v.length ? [h("span", { class: "muted small" }, "Новых событий нет"), h("button", { class: "lnk", onclick: () => slide(() => setPref("events-cut", "")) }, "вернуть")]
+        : top > SHOW ? [h("button", { class: "lnk", "aria-expanded": String(!!S.evOpen), onclick: () => slide(() => { S.evOpen = !S.evOpen; }) }, S.evOpen ? "свернуть" : `ещё ${top - SHOW}`)] : []));
+    foot.hidden = !foot.childElementCount;
+  }
+  // Высота меняется плавно (на ПК блоки в ряд одной высоты — менять нечего); нажатая кнопка перерисована — фокус на её месте
+  function slide(change) {
+    const a = el.offsetHeight;
+    change(); paint();
+    const b = el.offsetHeight, f = foot.querySelector("button") || (clr.hidden ? null : clr);
+    if (f && !el.contains(document.activeElement)) f.focus({ preventScroll: true });
+    if (a !== b && !desk() && el.animate && !matchMedia("(prefers-reduced-motion: reduce)").matches)
+      el.animate([{ height: a + "px", overflow: "hidden" }, { height: b + "px", overflow: "hidden" }], { duration: 320, easing: "cubic-bezier(.22, 1, .36, 1)" });
+  }
+  paint();
+  return el;
 }
 
 // График одного клиента в его карточке: период — кнопками, запоминается
@@ -3087,7 +3105,7 @@ route(/^\/$/, async (ctx) => {
       kpi("в сети", kOnline, `/ ${rows.length}`, h("span", {}, tun ? `${tun} через ${via}` : "все напрямую"), () => go("/clients")),
       kpi("сейчас", speedV, speedU, speedD),
       kpi("сегодня", ...fmtBytes(today).split(" "), h("span", {}, `за месяц ${fmtBytes(month)}`)),
-      kpi("аптайм сервера", h("span", {}, uD, h("small", {}, uDu), uH != null ? " " + uH : "", uH != null ? h("small", {}, uHu) : null), null,
+      kpi("аптайм сервера", h("span", {}, uD, h("small", { class: uDu === "д" ? "dd" : null }, uDu), uH != null ? " " + uH : "", uH != null ? h("small", {}, uHu) : null), null,
         h("span", {}, [comp.module ? "модуль " + comp.module : null, d.kernel ? "ядро " + String(d.kernel).split("-")[0] : null].filter(Boolean).join(" · ")))),
     h("div", { class: "g ov1" },
       h("section", { class: "box", "data-name": "routes" }, h("header", {}, h("h3", {}, "Маршруты трафика"), rhLink), routesBody),
@@ -3097,6 +3115,7 @@ route(/^\/$/, async (ctx) => {
           topToday.length ? h("div", { class: "talk" }, topToday.map((c) => h("div", { class: "trow", onclick: () => go("/client/" + encodeURIComponent(c.name)) },
             h("span", { class: "n" }, c.name), h("div", { class: "tbar" }, h("i", { style: `width:${(c.today * 100 / tmax).toFixed(1)}%;background:${mdl.get(mdl.of[c.name]).c}` })),
             h("span", { class: "s mono" }, fmtBytes(c.today))))) : h("div", { class: "muted small" }, "сегодня трафика ещё не было")))),
+    trafficBox(traffic),
     h("div", { class: "g ov2" },
       box("Лимиты", lims.length ? `${lims.length} ${plural(lims.length, "клиент", "клиента", "клиентов")}` : null,
         clErr ? h("div", { class: "muted small" }, "Клиенты не загрузились — лимиты неизвестны.")
@@ -3113,10 +3132,7 @@ route(/^\/$/, async (ctx) => {
             h("span", { class: "s mono", style: warn ? "color:var(--amber)" : null }, expShort(c.expires)));
         })) : h("div", { class: "muted small" }, "В ближайшие 30 дней ни у кого срок не истекает."),
         h("div", { class: "muted small", style: "margin-top:14px" }, "Истёкший клиент не удаляется — блокируется; новый срок возвращает его.")),
-      box("События", linkTo("журнал →", "/log/expire"),
-        events.length ? h("div", { class: "feed" }, events.slice(0, 6).map(evRow))
-          : h("div", { class: "muted small" }, "Блокировок по сроку и лимиту ещё не было."))),
-    trafficBox(traffic),
+      eventsBox(events)),
     box("Сервер", linkTo("подробнее →", "/server"), h("div", { class: "params" }, [
       ["протокол", "AWG " + (s.proto || "?")], ["профиль", s.profile_label || s.profile || "—"], ["порт", (s.port || "?") + "/udp"],
       ["MTU", String(s.mtu || "—")], ["мимикрия", s.mimicry && s.mimicry !== "none" ? s.mimicry : "без I1-I5"],
