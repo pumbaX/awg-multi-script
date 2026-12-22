@@ -474,7 +474,7 @@ class WebPanel:
     async def login(self, request: web.Request) -> web.Response:
         ip = request.remote or "?"
         try:
-            body = await request.json()
+            body = await panel._body(request)
             user, password = str(body.get("user") or "")[:64], str(body.get("password") or "")[:256]
         except (ValueError, AttributeError):
             raise web.HTTPBadRequest(text='{"error": "нужен JSON"}', content_type="application/json") from None
@@ -565,7 +565,7 @@ class WebPanel:
         адресом этого запроса: режим, который отрезал бы его, awg2 не поставит."""
         self.user_of(request)
         try:
-            body = await request.json()
+            body = await panel._body(request)
             mode = str(body.get("mode") or "")
             raw = body.get("allow") or []
             if not isinstance(raw, list):
@@ -591,7 +591,7 @@ class WebPanel:
         u = self.user_of(request)
         ip = request.remote or "?"
         try:
-            body = await request.json()
+            body = await panel._body(request)
             old, new = str(body.get("old") or "")[:256], str(body.get("new") or "")[:256]
         except (ValueError, AttributeError):
             raise web.HTTPBadRequest(text='{"error": "нужен JSON"}', content_type="application/json") from None
@@ -622,9 +622,9 @@ class WebPanel:
     def build(self) -> web.Application:
         if self.base == "/":
             raise SystemExit(f"WEB_PATH в {CONF} пуст — панель без секретного пути не запускается")
-        app = web.Application(client_max_size=64 * 1024, middlewares=[self.guard_mw])
+        app = web.Application(client_max_size=panel.BODY_MAX, middlewares=[self.guard_mw])
         app.on_response_prepare.append(self.headers)
-        sub = web.Application(client_max_size=64 * 1024)
+        sub = web.Application(client_max_size=panel.BODY_MAX)
         sub["bot"] = None                       # отправки в Telegram — только из бота
         sub.router.add_get("/", self.index)
         sub.router.add_get("/web.js", self.web_js)

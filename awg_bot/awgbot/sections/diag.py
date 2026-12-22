@@ -87,7 +87,7 @@ async def _dpi(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 @act("sniff")
 async def _sniff(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     # Имя не по правилам awg2 (старый бот, правка руками) не влезет в callback_data
-    rows = [r for r in (await api.data("diag", "sniff-list", default=[]) or []) if NAME_RE.match(r.get("name") or "")]
+    rows = [r for r in (await api.data("diag", "sniff-list", default=[]) or []) if NAME_RE.fullmatch(r.get("name") or "")]
     if not rows:
         await ui.render(cb, "Нет клиентов, которые уже подключались. Подключись с устройства и вернись сюда.",
                         ui.kb(("🔄 Обновить", act.data("sniff")), ui.back("diag")))
@@ -151,7 +151,7 @@ def _route_back(code: str, name: str = "") -> str:
 async def _route(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     code, _, page = arg.partition("|")
     rows = [c for c in (await api.data("clients", "list", default=[]) or [])
-            if isinstance(c, dict) and NAME_RE.match(c.get("name") or "")]
+            if isinstance(c, dict) and NAME_RE.fullmatch(c.get("name") or "")]
     back_to = "rud" if code == "r" else "diag"
     if not rows:
         await ui.render(cb, "Клиентов нет.", ui.kb(ui.back(back_to)))

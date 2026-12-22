@@ -83,6 +83,9 @@ scan_domains() {
 # чем отсутствие мимикрии. Первый пакет выдаётся всегда.
 gen_chain() {
   local profile="$1" domain="${2:-}" only="${3:-}" budget="${CPS_BUDGET:-0}" out
+  # Бюджет — и из метки awg0.conf (бэкап мог прийти чужой): не число bash в (( ))
+  # вычислил бы как выражение, с подстановкой команд
+  [[ "$budget" =~ ^[1-9][0-9]{0,5}$ ]] || budget=0
   (( budget <= 0 || budget > CPS_HARD_LIMIT )) && budget=$CPS_HARD_LIMIT
   out=$(cps "$profile" "$domain" ${only:+"$only"} --budget "$budget" 2>>"$LOG_FILE") || out=""
   mapfile -t I_LINES < <(printf '%s\n' "$out" | sed '/^$/d' | head -5)

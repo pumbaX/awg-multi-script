@@ -15,8 +15,10 @@ User-Agent, X-HWID…). Тулза представляется v2rayN, Happ, IN
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import re
 import time
+from typing import Awaitable, Callable
 
 from aiogram import Router
 from aiogram.exceptions import TelegramAPIError
@@ -29,6 +31,7 @@ from ..ui import esc
 router = Router()
 act = ui.Actions(router, "xs")
 TITLE = "Подписка Xray"
+SubHandler = Callable[[CallbackQuery, FSMContext, str, str], Awaitable[None]]
 PROMPT = ("Пришли адрес подписки: <code>https://…</code> — ссылку «для приложения» из панели провайдера "
           "(3x-ui, Marzban, Remnawave…). Подойдёт и ссылка приложения вида <code>happ://add/https://…</code>. "
           "Сообщение с адресом я сразу удалю: в нём ключ доступа.")
@@ -73,23 +76,38 @@ def lines_of(d: dict) -> list[str]:
     return out
 
 
-async def _sid(state: FSMContext) -> str:
-    """Номер подписки, которая открыта (1…9)."""
-    v = str((await state.get_data()).get("xs_id") or "1")
-    return v if re.fullmatch(r"[1-9]", v) else "1"
+# Номер подписки (1…9) — в каждой кнопке: «s2» или «s2|аргумент». В памяти бота его
+# сменила бы другая открытая подписка или стёр перезапуск, и «Убрать» убрала бы не ту.
+def _d(what: str, sid: str, arg: str = "") -> str:
+    return act.data(what, f"s{sid}" + (f"|{arg}" if arg else ""))
+
+
+def on(what: str) -> Callable[[SubHandler], SubHandler]:
+    """Кнопка подписки: обработчик получает её номер и аргумент. Без номера
+    (кнопка прежней версии бота) — отказ, а не подписка №1."""
+    def deco(fn: SubHandler) -> SubHandler:
+        async def run(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+            m = re.fullmatch(r"s([1-9])(?:\|(.*))?", arg)
+            if not m:
+                await cb.answer(ui.STALE, show_alert=True)
+                await show(cb, state)
+                return
+            await fn(cb, state, m[1], m[2] or "")
+        act(what)(run)
+        return fn
+    return deco
 
 
 @act()
 async def show(cb: CallbackQuery, state: FSMContext, arg: str = "") -> None:
     """Подписки списком; ни одной — сразу экран новой."""
-    await state.update_data(xs_pending="")          # http-адрес, не подтверждённый, — забыть
+    await ui.drop_stash(state, "xshttp")            # http-адрес, не подтверждённый, — забыть
     r = await api.call("xray", "sub", "list")
     d = r.data if r.ok and isinstance(r.data, dict) else {}
     subs = [x for x in d.get("subs") or [] if isinstance(x, dict) and x.get("id")]
     nxt = str(d.get("next") or "")
     if not subs:
-        await state.update_data(xs_id=nxt if re.fullmatch(r"[1-9]", nxt) else "1")
-        await screen(cb, sid=await _sid(state), back="xr")
+        await screen(cb, sid=nxt if re.fullmatch(r"[1-9]", nxt) else "1", back="xr")
         return
     text = ["<b>📡 Подписки Xray</b>",
             "Серверы подписок провайдеров становятся выходами Xray и обновляются сами. У каждой подписки — свой "
@@ -106,8 +124,11 @@ async def show(cb: CallbackQuery, state: FSMContext, arg: str = "") -> None:
 
 @act("o")
 async def _open(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    await state.update_data(xs_id=arg if re.fullmatch(r"[1-9]", arg) else "1", xs_pending="")
-    await screen(cb, sid=await _sid(state))
+    if not re.fullmatch(r"[1-9]", arg):
+        await show(cb, state)
+        return
+    await ui.drop_stash(state, "xshttp")
+    await screen(cb, sid=arg)
 
 
 async def screen(target: ui.Target, note: str = "", sid: str = "1", back: str = "") -> None:
@@ -127,28 +148,28 @@ async def screen(target: ui.Target, note: str = "", sid: str = "1", back: str = 
     text += lines_of(d)
     if on and int(d.get("count") or 0) > 1:
         text.append("\n<i>Серверов несколько — ⚖️ Балансировщик (leastPing) выберет самый быстрый.</i>")
-    addr = ("✏️ Сменить адрес" if on else "➕ Задать адрес", act.data("set"))
-    app = ("📱 Приложение", act.data("app"))
+    addr = ("✏️ Сменить адрес" if on else "➕ Задать адрес", _d("set", sid))
+    app = ("📱 Приложение", _d("app", sid))
     await ui.render(target, "\n".join(text), ui.kb(
-        ("🔄 Обновить сейчас", act.data("upd")) if on else None,
+        ("🔄 Обновить сейчас", _d("upd", sid)) if on else None,
         # Новая подписка: сначала приложение (им и скачается), потом адрес
         *((addr, app) if on else (app, addr)),
-        ("✏️ Название", act.data("nm")) if on else None,
-        ("🧹 Серверы", act.data("srv")) if on and d.get("servers") else None,
-        ("🕒 Обновление", act.data("ev")) if on else None,
+        ("✏️ Название", _d("nm", sid)) if on else None,
+        ("🧹 Серверы", _d("srv", sid)) if on and d.get("servers") else None,
+        ("🕒 Обновление", _d("ev", sid)) if on else None,
         ("⚖️ Балансировщик", "xr:bal") if on and int(d.get("count") or 0) > 1 else None,
-        ("🗑 Убрать", act.data("off")) if on else None,
+        ("🗑 Убрать", _d("off", sid)) if on else None,
         ui.back(back)))
 
 
-@act("set")
-async def _set(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    await ask.ask(cb, state, "xs_url", PROMPT, act.data("o", await _sid(state)))
+@on("set")
+async def _set(cb: CallbackQuery, state: FSMContext, sid: str, arg: str) -> None:
+    await ask.ask(cb, state, "xs_url", PROMPT, act.data("o", sid), sid=sid)
 
 
-@ask.on("xs_url")
+@ask.on("xs_url", secret=True)
 async def _url(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
-    sid = await _sid(state)
+    sid = ctx["sid"]
     url = "".join((msg.text or "").split())
     with contextlib.suppress(TelegramAPIError):
         await msg.delete()
@@ -159,28 +180,26 @@ async def _url(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
         return
     if low.startswith("http://"):
         # Адрес — только в памяти бота до ответа
-        await state.update_data(xs_pending=url)
+        n = await ui.stash(state, "xshttp", [sid, url])
         await ui.confirm(msg, "⚠️ Адрес по <b>http</b>: подписку могут подменить по дороге и подсунуть свои "
                               "серверы. Лучше адрес https. Всё равно использовать?",
-                         ("⚠️ Использовать http", act.data("http")), act.data("o", await _sid(state)))
+                         ("⚠️ Использовать http", act.data("http", n)), act.data("o", sid))
         return
     await jobs.start(msg, TITLE, "xray", "sub", sid, "set", stdin=url + "\n", back_to=act.data("o", sid))
 
 
 @act("http")
-async def _http(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    sid = await _sid(state)
-    url = str((await state.get_data()).get("xs_pending") or "")
-    await state.update_data(xs_pending="")
-    if not url:
-        await screen(cb, sid=sid)
+async def _http(cb: CallbackQuery, state: FSMContext, n: str) -> None:
+    snap = await ui.unstash(cb, state, "xshttp", n)
+    if snap is None:
+        await show(cb, state)
         return
+    sid, url = snap
     await jobs.start(cb, TITLE, "xray", "sub", sid, "set", "insecure", stdin=url + "\n", back_to=act.data("o", sid))
 
 
-@act("app")
-async def _app(cb: ui.Target, state: FSMContext, arg: str) -> None:
-    sid = await _sid(state)
+@on("app")
+async def _app(cb: ui.Target, state: FSMContext, sid: str, arg: str = "") -> None:
     r = await api.call("xray", "sub", sid, "status")
     if not r.ok or not isinstance(r.data, dict):
         await ui.render(cb, ui.fail(r, APP_TITLE), ui.kb(ui.back(act.data("o", sid))))
@@ -201,30 +220,45 @@ async def _app(cb: ui.Target, state: FSMContext, arg: str) -> None:
                  "подписки его не сбрасывает — провайдер видит одно устройство.</i>"]
     cur = d.get("app") or "auto"
     await ui.render(cb, "\n".join(text), ui.kb(
-        [(("✅ " if cur == k else "") + label, act.data("ap", k)) for label, k in APPS],
-        (("✅ " if cur == "custom" else "") + "✍️ Свои заголовки", act.data("hdr")),
+        [(("✅ " if cur == k else "") + label, _d("ap", sid, k)) for label, k in APPS],
+        (("✅ " if cur == "custom" else "") + "✍️ Свои заголовки", _d("hdr", sid)),
         ui.back(act.data("o", sid))))
 
 
 # ── Серверы подписки: снять галочку — не выход; фильтр по имени ──
-# Выбор копится в памяти бота (xs_skip, xs_flt) и применяется одной задачей.
+# Выбор копится в памяти бота (xs_pick: подписка, снятые теги, фильтр) и применяется
+# одной задачей. «Применить» несёт отпечаток показанного выбора: бот перезапустился
+# или выбор сменился на другом экране — не применяем, а показываем заново.
 SRV_PAGE = 10
+
+
+def _pick_id(pick: dict) -> str:
+    return hashlib.sha1("\n".join([pick["flt"], *sorted(pick["skip"])]).encode()).hexdigest()[:8]
+
+
+async def _pick(state: FSMContext, sid: str, d: dict, fresh: bool = False) -> dict:
+    """Выбор для подписки sid; его нет (или fresh) — с текущего состояния d."""
+    pick = (await state.get_data()).get("xs_pick") or {}
+    if fresh or pick.get("sid") != sid:
+        pick = {"sid": sid, "flt": d.get("filter") or "",
+                "skip": [x["tag"] for x in d.get("servers") or []
+                         if isinstance(x, dict) and x.get("tag") and x.get("skip")]}
+        await state.update_data(xs_pick=pick)
+    return pick
 
 
 def _words(text: str) -> list[str]:
     return [w.strip().lower() for w in re.split(r"[,|]", text or "") if w.strip()]
 
 
-async def _srv_screen(target: ui.Target, state: FSMContext, page: int) -> None:
-    sid = await _sid(state)
+async def _srv_screen(target: ui.Target, state: FSMContext, sid: str, page: int, fresh: bool = False) -> None:
     r = await api.call("xray", "sub", sid, "status")
     if not r.ok or not isinstance(r.data, dict):
         await ui.render(target, ui.fail(r, "Серверы подписки"), ui.kb(ui.back(act.data("o", sid))))
         return
     srvs = [x for x in r.data.get("servers") or [] if isinstance(x, dict) and x.get("tag")]
-    data = await state.get_data()
-    skip, flt = set(data.get("xs_skip") or []), data.get("xs_flt")
-    flt = (r.data.get("filter") or "") if flt is None else flt
+    pick = await _pick(state, sid, r.data, fresh)
+    skip, flt = set(pick["skip"]), pick["flt"]
     words = _words(flt)
     hidden = [any(w in (x.get("name") or "").lower() for w in words) for x in srvs]
     kept = sum(1 for x, hid in zip(srvs, hidden) if x["tag"] not in skip and not hid)
@@ -238,72 +272,71 @@ async def _srv_screen(target: ui.Target, state: FSMContext, page: int) -> None:
     if pages > 1:
         text.append(f"Страница {page + 1} из {pages}")
     rows = [(f"{'🔍' if hidden[i] else '⬜️' if srvs[i]['tag'] in skip else '✅'} {srvs[i].get('name') or srvs[i]['tag']}",
-             act.data("sk", f"{i}.{page}")) for i in range(page * SRV_PAGE, min(len(srvs), (page + 1) * SRV_PAGE))]
+             _d("sk", sid, f"{i}.{page}")) for i in range(page * SRV_PAGE, min(len(srvs), (page + 1) * SRV_PAGE))]
     await ui.render(target, "\n".join(text), ui.kb(
         rows,
-        ("◀️ Пред.", act.data("srv", str(page - 1))) if page > 0 else None,
-        ("След. ▶️", act.data("srv", str(page + 1))) if page < pages - 1 else None,
-        ("🔤 Фильтр", act.data("skf")), ("💾 Применить", act.data("ska")),
+        ("◀️ Пред.", _d("srv", sid, str(page - 1))) if page > 0 else None,
+        ("След. ▶️", _d("srv", sid, str(page + 1))) if page < pages - 1 else None,
+        ("🔤 Фильтр", _d("skf", sid)), ("💾 Применить", _d("ska", sid, _pick_id(pick))),
         ui.back(act.data("o", sid))))
 
 
-@act("srv")
-async def _srv(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    sid = await _sid(state)
-    if not arg:            # вход с экрана подписки — выбор с текущего состояния
-        r = await api.call("xray", "sub", sid, "status")
-        srvs = r.data.get("servers") or [] if r.ok and isinstance(r.data, dict) else []
-        await state.update_data(xs_skip=[x["tag"] for x in srvs if isinstance(x, dict) and x.get("skip")], xs_flt=None)
-    await _srv_screen(cb, state, int(arg) if arg.isdigit() else 0)
+@on("srv")
+async def _srv(cb: CallbackQuery, state: FSMContext, sid: str, arg: str) -> None:
+    # Без страницы — вход с экрана подписки: выбор с текущего состояния
+    await _srv_screen(cb, state, sid, int(arg) if arg.isdigit() else 0, fresh=not arg)
 
 
-@act("sk")
-async def _sk(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    sid = await _sid(state)
+@on("sk")
+async def _sk(cb: CallbackQuery, state: FSMContext, sid: str, arg: str) -> None:
     i, _, page = arg.partition(".")
     r = await api.call("xray", "sub", sid, "status")
     srvs = r.data.get("servers") or [] if r.ok and isinstance(r.data, dict) else []
     if i.isdigit() and int(i) < len(srvs):
         tag = srvs[int(i)].get("tag")
-        skip = set((await state.get_data()).get("xs_skip") or [])
-        skip.symmetric_difference_update({tag})
-        await state.update_data(xs_skip=sorted(skip))
-    await _srv_screen(cb, state, int(page) if page.isdigit() else 0)
+        pick = await _pick(state, sid, r.data)
+        await state.update_data(xs_pick={**pick, "skip": sorted(set(pick["skip"]) ^ {tag})})
+    await _srv_screen(cb, state, sid, int(page) if page.isdigit() else 0)
 
 
-@act("skf")
-async def _skf(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+@on("skf")
+async def _skf(cb: CallbackQuery, state: FSMContext, sid: str, arg: str) -> None:
     await ask.ask(cb, state, "xs_flt", "Пришли части имени через запятую — такие серверы скрыть, например: "
-                                       "<code>Белые списки, торрент</code>. Без регистра.", act.data("srv", "0"),
-                  buttons=[("↩️ Без фильтра", act.data("skr"))])
+                                       "<code>Белые списки, торрент</code>. Без регистра.", _d("srv", sid, "0"),
+                  buttons=[("↩️ Без фильтра", _d("skr", sid))], sid=sid)
+
+
+async def _set_filter(target: ui.Target, state: FSMContext, sid: str, flt: str) -> None:
+    r = await api.call("xray", "sub", sid, "status")
+    if r.ok and isinstance(r.data, dict):       # нет — ошибку покажет экран
+        await state.update_data(xs_pick={**await _pick(state, sid, r.data), "flt": flt})
+    await _srv_screen(target, state, sid, 0)
 
 
 @ask.on("xs_flt")
 async def _skf_text(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
+    sid = ctx["sid"]
     v = " ".join((msg.text or "").split())
     if len(v) > 200:
         await ask.retry(msg, state, ctx, "Фильтр — не длиннее 200 знаков")
         return
-    await state.update_data(xs_flt=v)
-    await _srv_screen(msg, state, 0)
+    await _set_filter(msg, state, sid, v)
 
 
-@act("skr")
-async def _skr(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    await state.update_data(xs_flt="")
-    await _srv_screen(cb, state, 0)
+@on("skr")
+async def _skr(cb: CallbackQuery, state: FSMContext, sid: str, arg: str) -> None:
+    await _set_filter(cb, state, sid, "")
 
 
-@act("ska")
-async def _ska(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    sid = await _sid(state)
-    data = await state.get_data()
-    flt = data.get("xs_flt")
-    if flt is None:
-        r = await api.call("xray", "sub", sid, "status")
-        flt = (r.data.get("filter") or "") if r.ok and isinstance(r.data, dict) else ""
-    stdin = flt + "\n" + "".join(t + "\n" for t in data.get("xs_skip") or [])
-    await state.update_data(xs_skip=None, xs_flt=None)
+@on("ska")
+async def _ska(cb: CallbackQuery, state: FSMContext, sid: str, arg: str) -> None:
+    pick = (await state.get_data()).get("xs_pick") or {}
+    if pick.get("sid") != sid or _pick_id(pick) != arg:
+        await cb.answer("Выбор на этом экране устарел — проверь и примени ещё раз", show_alert=True)
+        await _srv_screen(cb, state, sid, 0)
+        return
+    stdin = pick["flt"] + "\n" + "".join(t + "\n" for t in pick["skip"])
+    await state.update_data(xs_pick={})
     await jobs.start(cb, "Подписка: серверы", "xray", "sub", sid, "skip", stdin=stdin, back_to=act.data("o", sid))
 
 
@@ -312,9 +345,8 @@ EVERY = (("🤖 Авто", "auto"), ("1 ч", "1"), ("3 ч", "3"), ("6 ч", "6"),
          ("✋ Вручную", "0"))
 
 
-@act("ev")
-async def _ev(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    sid = await _sid(state)
+@on("ev")
+async def _ev(cb: CallbackQuery, state: FSMContext, sid: str, arg: str) -> None:
     if arg:
         if arg not in {v for _, v in EVERY}:
             await screen(cb, sid=sid)
@@ -331,20 +363,20 @@ async def _ev(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
                         + (" — как велит подписка" if cur == "auto" else "") + "\n\n"
                         "<i>«Авто» — как велит сама подписка (заголовок profile-update-interval), без него — раз в 6 ч. "
                         "«Вручную» — только кнопкой «🔄 Обновить сейчас».</i>",
-                    ui.kb([(("✅ " if cur == v else "") + label, act.data("ev", v)) for label, v in EVERY],
+                    ui.kb([(("✅ " if cur == v else "") + label, _d("ev", sid, v)) for label, v in EVERY],
                           ui.back(act.data("o", sid))))
 
 
-@act("nm")
-async def _nm(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+@on("nm")
+async def _nm(cb: CallbackQuery, state: FSMContext, sid: str, arg: str) -> None:
     await ask.ask(cb, state, "xs_name", "Пришли название подписки — до 32 знаков. Его видно в Обзоре и в "
-                                        "выборе выхода клиенту.", act.data("o", await _sid(state)),
-                  buttons=[("↩️ Как в подписке", act.data("nmr"))])
+                                        "выборе выхода клиенту.", act.data("o", sid), sid=sid,
+                  buttons=[("↩️ Как в подписке", _d("nmr", sid))])
 
 
 @ask.on("xs_name")
 async def _nm_text(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
-    sid = await _sid(state)
+    sid = ctx["sid"]
     v = " ".join((msg.text or "").split())
     if not v or len(v) > 32:
         await ask.retry(msg, state, ctx, "Название — от 1 до 32 знаков")
@@ -353,9 +385,8 @@ async def _nm_text(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     await screen(msg, "" if r.ok else ui.fail(r, "Название"), sid=sid)
 
 
-@act("nmr")
-async def _nm_reset(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    sid = await _sid(state)
+@on("nmr")
+async def _nm_reset(cb: CallbackQuery, state: FSMContext, sid: str, arg: str) -> None:
     r = await api.call("xray", "sub", sid, "name", "")
     await screen(cb, "" if r.ok else ui.fail(r, "Название"), sid=sid)
 
@@ -365,9 +396,8 @@ async def _is_set(sid: str) -> bool:
     return bool(r.ok and isinstance(r.data, dict) and r.data.get("set"))
 
 
-@act("ap")
-async def _ap(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    sid = await _sid(state)
+@on("ap")
+async def _ap(cb: CallbackQuery, state: FSMContext, sid: str, arg: str) -> None:
     if arg not in {k for _, k in APPS}:
         await screen(cb, sid=sid)
         return
@@ -375,21 +405,21 @@ async def _ap(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
         # Подписки ещё нет — приложение только запоминается, сразу
         r = await api.call("xray", "sub", sid, "app", arg)
         if not r.ok:
-            await ui.render(cb, ui.fail(r, APP_TITLE), ui.kb(ui.back(act.data("app"))))
+            await ui.render(cb, ui.fail(r, APP_TITLE), ui.kb(ui.back(_d("app", sid))))
             return
-        await _app(cb, state, "")
+        await _app(cb, state, sid)
         return
     await jobs.start(cb, APP_TITLE, "xray", "sub", sid, "app", arg, back_to=act.data("o", sid))
 
 
-@act("hdr")
-async def _hdr(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    await ask.ask(cb, state, "xs_hdr", HDR_PROMPT, act.data("app"))
+@on("hdr")
+async def _hdr(cb: CallbackQuery, state: FSMContext, sid: str, arg: str) -> None:
+    await ask.ask(cb, state, "xs_hdr", HDR_PROMPT, _d("app", sid), sid=sid)
 
 
-@ask.on("xs_hdr")
+@ask.on("xs_hdr", secret=True)
 async def _hdr_text(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
-    sid = await _sid(state)
+    sid = ctx["sid"]
     text = (msg.text or "").strip()
     with contextlib.suppress(TelegramAPIError):
         await msg.delete()
@@ -401,32 +431,31 @@ async def _hdr_text(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
         if not r.ok:
             await ask.retry(msg, state, ctx, r.message or "Заголовки не приняты")
             return
-        await _app(msg, state, "")
+        await _app(msg, state, sid)
         return
     await jobs.start(msg, APP_TITLE, "xray", "sub", sid, "app", "custom", stdin=text + "\n", back_to=act.data("o", sid))
 
 
-@act("upd")
-async def _upd(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    sid = await _sid(state)
+@on("upd")
+async def _upd(cb: CallbackQuery, state: FSMContext, sid: str, arg: str) -> None:
     await jobs.start(cb, "Обновление подписки", "xray", "sub", sid, "update", back_to=act.data("o", sid))
 
 
-@act("off")
-async def _off(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    sid = await _sid(state)
+@on("off")
+async def _off(cb: CallbackQuery, state: FSMContext, sid: str, arg: str) -> None:
     r = await api.call("xray", "sub", sid, "status")
     if r.ok and isinstance(r.data, dict) and r.data.get("only"):
         # Туннель держится только на подписке — убрать её можно только вместе с ним
         await ui.confirm(cb, "Убрать подписку? Туннель Xray держится только на её серверах — он выключится, "
                              "клиенты пойдут напрямую. Включить снова — со своим выходом (ссылкой) или новой подпиской.",
-                         ("🗑 Убрать и выключить", act.data("offok", "down")), act.data("o", sid))
+                         ("🗑 Убрать и выключить", _d("offok", sid, "down")), act.data("o", sid))
         return
     await ui.confirm(cb, "Убрать подписку? Её серверы уйдут из выходов Xray, клиенты, закреплённые за ними, — на "
-                         "выход по умолчанию. Свои выходы останутся.", ("🗑 Убрать", act.data("offok")), act.data("o", sid))
+                         "выход по умолчанию. Свои выходы останутся.",
+                     ("🗑 Убрать", _d("offok", sid)), act.data("o", sid))
 
 
-@act("offok")
-async def _off_ok(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    sid = await _sid(state)
-    await jobs.start(cb, "Подписка убирается", "xray", "sub", sid, "off", *(["down"] if arg == "down" else []), back_to=act.data())
+@on("offok")
+async def _off_ok(cb: CallbackQuery, state: FSMContext, sid: str, arg: str) -> None:
+    await jobs.start(cb, "Подписка убирается", "xray", "sub", sid, "off", *(["down"] if arg == "down" else []),
+                     back_to=act.data())

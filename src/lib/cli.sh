@@ -44,7 +44,14 @@ tunnel_cli() {  # туннель действие
   case "$a" in
     up) "$up" ;;
     down) "$down" ;;
-    restart) "$down" quiet; "$up" ;;
+    restart)
+      # Перезапуск — не выключение: туннель остаётся включённым, «блокировать» держит клиентов
+      case "$t" in
+        warp) warp_restart ;;
+        xray) xray_restart ;;
+        exits) if exits_is_up; then systemctl restart "$EXITS_UNIT" && ok "Exit-ноды перезапущены"; else exits_up; fi ;;
+        *) if t2s_is_up; then systemctl restart "$T2S_UNIT" && ok "tun2socks перезапущен"; else t2s_up; fi ;;
+      esac ;;
   esac
 }
 
@@ -84,23 +91,23 @@ main() {
       [[ -n "${2:-}" ]] || { err "Использование: awg2 --add-client ИМЯ"; exit 1; }
       AUTO_MODE=1
       client_create "$2" && exit 0 || exit 1 ;;
-    --tunnel) AUTO_MODE=1; tunnel_cli "${2:-}" "${3:-}" && exit 0 || exit 1 ;;
+    --tunnel) AUTO_MODE=1; op_locked tunnel_cli "${2:-}" "${3:-}" && exit 0 || exit 1 ;;
     --xray-balancer)
       [[ -n "${2:-}" ]] || { err "Использование: awg2 --xray-balancer random|roundRobin|leastPing|leastLoad|off"; exit 1; }
       AUTO_MODE=1
       xray_installed || { err "Xray не установлен"; exit 1; }
-      xray_balancer "$2" && exit 0 || exit 1 ;;
+      op_locked xray_balancer "$2" && exit 0 || exit 1 ;;
     --xray-observatory)
       [[ -n "${2:-}" && -n "${3:-}" ]] \
         || { err "Использование: awg2 --xray-observatory url|interval|concurrency ЗНАЧЕНИЕ"; exit 1; }
       AUTO_MODE=1
-      xray_observatory "$2" "$3" && exit 0 || exit 1 ;;
+      op_locked xray_observatory "$2" "$3" && exit 0 || exit 1 ;;
     --xray-ru-update)
       xray_ru_on || { info "РФ-правила Xray выключены — обновлять нечего"; exit 0; }
       xray_ru_update || exit 1
       info "Новые базы подхватятся при перезапуске туннеля Xray"
       exit 0 ;;
-    --wgobf) AUTO_MODE=1; wgobf_cli "${@:2}" && exit 0 || exit 1 ;;
+    --wgobf) AUTO_MODE=1; op_locked wgobf_cli "${@:2}" && exit 0 || exit 1 ;;
     "") [[ "${AUTOINSTALL:-}" == 1 ]] && { AUTO_MODE=1; do_autoinstall; exit; } ;;
     *) err "Неизвестный аргумент: $1"; info "awg2 --help — список аргументов"; exit 1 ;;
   esac

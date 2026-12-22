@@ -11,16 +11,26 @@ do_clean_clients() {
 }
 
 clients_clean() {
-  local n
   server_exists || { err "Сервер не создан"; return 1; }
+  auto_backup clean || _without_backup || return 1
+  op_locked _clients_clean_run
+}
+_clients_clean_run() {
+  local n ip outs ips=()
   n=$(grep -c '^\[Peer\]' "$SERVER_CONF" || true)
-  auto_backup clean || warn "Авто-бэкап не удался"
+  # Адреса сразу выдаются заново: правила «адрес → туннель» и выходы Xray
+  # прежних клиентов достались бы новым
+  mapfile -t ips < <(clients_tsv | awk -F'\t' '{split($5 != "" ? $5 : $3, a, "/"); if (a[1] != "") print a[1]}')
+  outs=$(_xray_outs)
   py peers-clear "$SERVER_CONF" || { err "Конфиг не изменён"; return 1; }
-  rm -f "$CLIENT_DIR"/*_awg[23].conf
+  rm -f "$CLIENT_DIR"/*_awg[23].conf{,.bak.*}
+  for ip in ${ips[@]+"${ips[@]}"}; do _tunnel_peer_drop "$ip"; done
   : > "$WARP_PEERS" 2>/dev/null || true
   [[ -f "$XRAY_PEERS" ]] && : > "$XRAY_PEERS"
   [[ -f "$EXITS_PEERS" ]] && : > "$EXITS_PEERS"
   server_apply
+  speed_check
+  _xray_outs_apply "$outs" || true
   ok "Клиенты удалены: $n"
   log_info "удалены все клиенты ($n)"
 }
@@ -40,10 +50,11 @@ tunnels_remove_all() {
   cascade_uninstall quiet
   if [[ -f "$DNS_PROXY_STATE" ]]; then
     dns_rules_down
+    fw_saved_forget "$DNS_TAG"
     ufw_delete_matching "$DNS_TAG"
     systemctl disable --now dnscrypt-proxy.service dnscrypt-proxy.socket &>/dev/null || true
     [[ -f "$DNS_PROXY_BACKUP_CONF" ]] && cp -a "$DNS_PROXY_BACKUP_CONF" "$DNS_PROXY_CONF"
-    sysctl -qw net.ipv4.conf.all.route_localnet=0 2>/dev/null || true
+    _dns_localnet_down
   fi
   rm -rf "$WARP_DIR" "$WARP_CONF" /usr/local/bin/wgcf "$WARP_BACKEND_FILE" "$WARP_HEALTH_SCRIPT" \
     "$USQUE_DIR" "$USQUE_BIN" "$USQUE_SYSCTL" "$WARPSCOUT_DIR" "$WARPSCOUT_BIN" \
@@ -106,7 +117,7 @@ do_uninstall() {
   [[ "$del_wgobf" == y ]] && opts+=(wgobf)
   [[ "$del_web" == y ]] && opts+=(web)
   [[ "$del_self" == y ]] && opts+=(self)
-  uninstall_all "${opts[@]}"
+  uninstall_all "${opts[@]}" || return 1
   if [[ "$del_src" == y ]]; then
     for d in "${src[@]}"; do [[ "$d" == /* ]] && rm -rf -- "$d"; done
     ok "Распакованные архивы удалены: ${#src[@]}"
@@ -118,7 +129,7 @@ do_uninstall() {
 # uninstall_all [bot] [wgobf] [self] — без вопросов; полный бэкап делается всегда.
 UNINSTALLED_SELF=0
 uninstall_all() {
-  local v o del_bot=n del_wgobf=n del_web=n del_self=n
+  local o del_bot=n del_wgobf=n del_web=n del_self=n
   for o in "$@"; do
     case "$o" in bot) del_bot=y ;; wgobf) del_wgobf=y ;; web) del_web=y ;; self) del_self=y ;; esac
   done
@@ -129,7 +140,11 @@ uninstall_all() {
     info "Без awg2 веб-панель не работает — удаляю и её"
   fi
 
-  server_exists && do_backup
+  if server_exists && ! do_backup; then _without_backup || return 1; fi
+  op_locked _uninstall_run
+}
+_uninstall_run() {  # del_* — из uninstall_all
+  local v
   awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
   expire_remove
   systemctl disable awg-quick@awg0 &>/dev/null || true
@@ -154,7 +169,7 @@ uninstall_all() {
   apt-get remove -y -q amneziawg amneziawg-tools &>/dev/null || true
   systemctl daemon-reload
   rm -rf "$AWG_DIR"
-  rm -f "$CLIENT_DIR"/*_awg[23].conf "$MOD_TAG_FILE" "$TOOLS_TAG_FILE" "$UPSTREAM_CACHE" "$MOD_LOG"
+  rm -f "$CLIENT_DIR"/*_awg[23].conf{,.bak.*} "$MOD_TAG_FILE" "$TOOLS_TAG_FILE" "$UPSTREAM_CACHE" "$MOD_LOG"
   ufw_delete_matching AmneziaWG
   # Панель — раньше обфускатора: удаление VPN поправило бы её доступ зря
   if [[ "$del_web" == y ]] && web_installed; then web_remove quiet; fi

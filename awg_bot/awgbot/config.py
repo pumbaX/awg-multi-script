@@ -53,23 +53,33 @@ def _read_file(path: str) -> dict[str, str]:
     return data
 
 
+def _admin_ids(fileconf: dict[str, str]) -> set[int]:
+    # ADMIN_ID — наше имя; ADMIN_CHAT_ID — имя из старого бота pumbaX (миграция).
+    raw = (os.environ.get("ADMIN_ID")
+           or fileconf.get("ADMIN_ID")
+           or fileconf.get("ADMIN_CHAT_ID", ""))
+    parts = (p.strip() for p in raw.replace(";", ",").split(","))
+    return {int(p) for p in parts if p.isascii() and p.isdigit()}
+
+
+def admin_ids() -> set[int]:
+    """Владельцы бота из его конфига — для веб-панели: она отдельный процесс и
+    конфиг бота целиком не загружает (бота может и не быть). Не читается — пусто."""
+    try:
+        return _admin_ids(_read_file(CONF_PATH))
+    except (SystemExit, ValueError):
+        return set()
+
+
 def load_config() -> Config:
     fileconf = _read_file(CONF_PATH)
     token = os.environ.get("BOT_TOKEN") or fileconf.get("BOT_TOKEN", "")
-    # ADMIN_ID — наше имя; ADMIN_CHAT_ID — имя из старого бота pumbaX (миграция).
-    raw_admin = (os.environ.get("ADMIN_ID")
-                 or fileconf.get("ADMIN_ID")
-                 or fileconf.get("ADMIN_CHAT_ID", ""))
 
     if not token:
         raise SystemExit(
             f"BOT_TOKEN не задан. Укажи его в {CONF_PATH} или env BOT_TOKEN."
         )
-    admins: set[int] = set()
-    for part in raw_admin.replace(";", ",").split(","):
-        part = part.strip()
-        if part.isdigit():
-            admins.add(int(part))
+    admins = _admin_ids(fileconf)
     if not admins:
         raise SystemExit(
             f"ADMIN_ID не задан. Укажи свой Telegram ID в {CONF_PATH} или env ADMIN_ID.\n"

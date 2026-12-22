@@ -22,10 +22,14 @@
           открывает Mini App или веб-панель; не открывал — Москва).
 
 Каждое событие — один раз, пока не сменится (новая версия, другое ядро).
+«Сообщено» — только когда дошло хотя бы одному: Telegram недоступен — повтор на
+следующей проверке.
 Сроки и лимиты трафика клиентов сообщает таймер awg2: он работает и без бота.
 
 Автобэкап: полный бэкап раз в день или неделю — файлом в чат, только
-владельцам (в нём приватные ключи). На сервере остаются последние keep.
+владельцам (в нём приватные ключи). На сервере остаются последние keep. Не
+дошёл — через час уходит тот же файл, а не новый: иначе ротация вытеснила бы
+прежние копии.
 
   alerts.json        настройки: выключенные уведомления, режим автобэкапа;
   alerts_state.json  что уже сообщено (ведёт только цикл);
@@ -49,7 +53,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import (TelegramAPIError, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter,
+                                TelegramServerError)
 from aiogram.types import BufferedInputFile, InlineKeyboardMarkup
 
 from . import access, api, sentlog, store, ui
@@ -63,6 +68,13 @@ BACKUP_STATE = store.STATE_DIR / "autobackup.json"
 
 CHECK_INTERVAL = int(os.environ.get("AWG_ALERTS_INTERVAL", 120))
 IFACE_STRIKES = 2
+# Проба через выход Xray — запрос по чужой сети: одна-две неудачи подряд обычны и при
+# рабочем выходе. Тревога — после трёх, «снова работает» — после двух удачных; сразу
+# после восстановления новая тревога — только о долгом сбое (выход то есть, то нет)
+XRAY_STRIKES = 3
+XRAY_OK = 2
+XRAY_CALM = 3600
+XRAY_AGAIN = 8
 DISK_WARN, DISK_OK = 90, 85
 BOOT_ID = Path(os.environ.get("AWG_BOOT_ID", "/proc/sys/kernel/random/boot_id"))
 CERT_FULL = Path(os.environ.get("AWG_CERT_FULL", "/etc/awg2/cert/fullchain.pem"))
@@ -98,6 +110,7 @@ USER_TZ = store.STATE_DIR / "user_tz.json"
 NEWYEAR_TZ = "Europe/Moscow"                    # пояс тех, кто панель не открывал
 NEWYEAR_MINUTE = 1                              # 00:01
 NEWYEAR_WAKE = 3600                             # не дольше: новые админы и пояса
+NEWYEAR_RETRY = 300.0                           # Telegram недоступен — повтор
 
 
 EXIT_WHY = {"silent": "не отвечает", "nonet": "без выхода в интернет", "link": "лежит: интерфейс не поднят"}
@@ -176,35 +189,82 @@ def overview() -> dict[str, Any]:
 
 
 # ── Отправка ──────────────────────────────────────────────
-async def _deliver(fn, uid: int, kind: str = "") -> bool:    # type: ignore[no-untyped-def]
-    """kind — уведомление: оно попадёт в журнал, и старое бот уберёт из чата."""
+async def _try(fn, uid: int, kind: str = "") -> str:    # type: ignore[no-untyped-def]
+    """"ok" — дошло; "retry" — Telegram недоступен, позже может дойти; "no" —
+    повторять незачем (бота заблокировали, чата нет)."""
     for attempt in (1, 2):
         try:
             msg = await fn(uid)
             if kind:
                 sentlog.note(uid, msg, kind)
-            return True
+            return "ok"
         except TelegramRetryAfter as e:
             if attempt == 2:
-                return False
+                return "retry"
             await asyncio.sleep(min(int(e.retry_after) + 1, 60))
         except TelegramForbiddenError:
             log.warning("%s заблокировал бота — уведомления ему не доходят", uid)
-            return False
+            return "no"
         except TelegramAPIError as e:
             log.warning("Уведомление %s не ушло: %s", uid, e)
-            return False
-    return False
+            return "retry" if isinstance(e, (TelegramNetworkError, TelegramServerError)) else "no"
+        except Exception as e:                              # noqa: BLE001
+            # Ошибки SOCKS-прокси aiogram не оборачивает в свои
+            log.warning("Уведомление %s не ушло: %s: %s", uid, type(e).__name__, e)
+            return "retry"
+    return "retry"
+
+
+async def _deliver(fn, uid: int, kind: str = "") -> bool:    # type: ignore[no-untyped-def]
+    """kind — уведомление: оно попадёт в журнал, и старое бот уберёт из чата."""
+    return await _try(fn, uid, kind) == "ok"
+
+
+def _settled(results: list[str]) -> bool:
+    """Сообщено: дошло хотя бы одному — или повтор никому не поможет."""
+    return "ok" in results or "retry" not in results
 
 
 async def notify(bot: Bot, text: str, markup: InlineKeyboardMarkup | None = None,
-                 owner_markup: bool = False) -> None:
+                 owner_markup: bool = False) -> bool:
     """Владельцам и приглашённым админам. owner_markup — кнопка ведёт в раздел
-    владельца: админу она ответила бы только «настраивает владелец»."""
+    владельца: админу она ответила бы только «настраивает владелец».
+    False — не дошло никому, повторить позже."""
     owners = access.owners()
+    res = []
     for uid in sorted(access.all_ids()):
         kb = markup if not owner_markup or uid in owners else None
-        await _deliver(lambda u, kb=kb: bot.send_message(u, text, reply_markup=kb), uid, "alert")
+        res.append(await _try(lambda u, kb=kb: bot.send_message(u, text, reply_markup=kb), uid, "alert"))
+    return _settled(res)
+
+
+# Сбой awg0, WARP и Xray в alerts_state.json: «p» — сколько проверок подряд, «p_since» —
+# с какого времени, «p_sent» — сообщено, «p_lost» — сообщить не вышло, «p_back» —
+# когда снова заработало (сообщение об этом ещё не дошло)
+def _open(st: dict[str, Any], p: str) -> bool:
+    return bool(st.get(f"{p}_sent") or st.get(f"{p}_lost"))
+
+
+def _forget(st: dict[str, Any], p: str) -> None:
+    for k in (f"{p}_down", f"{p}_since", f"{p}_sent", f"{p}_lost", f"{p}_back"):
+        st.pop(k, None)
+
+
+def _reported(st: dict[str, Any], p: str, ok: bool) -> None:
+    if ok:
+        st[f"{p}_sent"] = True
+        st.pop(f"{p}_lost", None)
+    else:
+        st[f"{p}_lost"] = True
+
+
+async def _recovered(bot: Bot, st: dict[str, Any], p: str, what: str, now: int) -> None:
+    """Сбой кончился — «снова работает» с простоем. Не дошло — повтор на следующей проверке."""
+    back = _as_int(st.setdefault(f"{p}_back", now), now)
+    gone = ui.fmt_dur(back - _as_int(st.get(f"{p}_since"), now))
+    lost = "" if st.get(f"{p}_sent") else "\nСообщение о сбое не дошло: Telegram был недоступен."
+    if await notify(bot, f"🟢 <b>{what} снова работает</b>\nПростой: около {gone}{lost}"):
+        _forget(st, p)
 
 
 # ── Проверки ──────────────────────────────────────────────
@@ -300,10 +360,12 @@ async def newyear_tick(bot: Bot, now: float) -> float:
         start = datetime(local.year, 1, 1, 0, NEWYEAR_MINUTE, tzinfo=z)
         if local.month == 1 and local.day == 1 and local >= start:
             if sent.get(str(uid)) != local.year and enabled("newyear"):
-                sent[str(uid)] = local.year
-                changed = True
                 text = newyear_text(local.year)
-                await _deliver(lambda u, t=text: bot.send_message(u, t), uid)
+                if await _try(lambda u, t=text: bot.send_message(u, t), uid) == "retry":
+                    wait = min(wait, NEWYEAR_RETRY)
+                else:
+                    sent[str(uid)] = local.year
+                    changed = True
             start = datetime(local.year + 1, 1, 1, 0, NEWYEAR_MINUTE, tzinfo=z)
         elif local >= start:
             start = datetime(local.year + 1, 1, 1, 0, NEWYEAR_MINUTE, tzinfo=z)
@@ -337,10 +399,10 @@ async def support_tick(bot: Bot, st: dict[str, Any], now: int) -> None:
     if (lt.tm_wday != SUPPORT_WDAY or lt.tm_hour < SUPPORT_HOUR or st.get("support") == week
             or now - since < SUPPORT_GRACE or not enabled("support")):
         return
-    st["support"] = week
     markup = ui.kb(ui.Row(SUPPORT_BUTTON))
-    for uid in sorted(access.owners()):
-        await _deliver(lambda u: bot.send_message(u, SUPPORT_TEXT, reply_markup=markup), uid, "support")
+    if _settled([await _try(lambda u: bot.send_message(u, SUPPORT_TEXT, reply_markup=markup), uid, "support")
+                 for uid in sorted(access.owners())]):
+        st["support"] = week
 
 
 async def tick(bot: Bot, st: dict[str, Any]) -> bool:
@@ -354,13 +416,15 @@ async def tick(bot: Bot, st: dict[str, Any]) -> bool:
     # Перезагрузка: boot_id меняется при каждой загрузке ядра
     boot = _read(BOOT_ID)
     if boot:
+        told = True
         if st.get("boot") and st["boot"] != boot and enabled("reboot"):
             s = d.get("server") or {}
             awg = ("🟢 awg0 работает" if s.get("up") else "🔴 awg0 не поднялся") if s.get("exists") else ""
-            await notify(bot, f"🔄 <b>{host}</b> перезагрузился — работает {ui.fmt_dur(_uptime())}"
-                              + (f"\n{awg}" if awg else ""),
+            told = await notify(bot, f"🔄 <b>{host}</b> перезагрузился — работает {ui.fmt_dur(_uptime())}"
+                                + (f"\n{awg}" if awg else ""),
                          None if not s.get("exists") or s.get("up") else ui.kb(("🛠 Починить", "srv:repair")))
-        st["boot"] = boot
+        if told:
+            st["boot"] = boot
 
     # awg0: две проверки подряд — перезапуск из меню или бота не тревога
     s = d.get("server") or {}
@@ -368,18 +432,18 @@ async def tick(bot: Bot, st: dict[str, Any]) -> bool:
         st["down"] = _as_int(st.get("down")) + 1
         if st["down"] == 1:
             st["down_since"] = now
-        if st["down"] == IFACE_STRIKES and enabled("iface"):
-            await notify(bot, f"🔴 <b>{host}: awg0 не работает</b> — клиенты без связи.\n"
-                              "Сервер → 🛠 Починить.", ui.kb(("🛠 Починить", "srv:repair")))
-            st["down_sent"] = True
+        st.pop("down_back", None)
+        if st["down"] >= IFACE_STRIKES and not st.get("down_sent") and enabled("iface"):
+            _reported(st, "down", await notify(bot, f"🔴 <b>{host}: awg0 не работает</b> — клиенты без связи.\n"
+                                                    "Сервер → 🛠 Починить.", ui.kb(("🛠 Починить", "srv:repair"))))
     else:
+        st.pop("down", None)
         # «Снова работает» — только если awg0 и правда поднят: сервер могли
         # удалить (сброс) — это не восстановление
-        if st.get("down_sent") and s.get("exists") and s.get("up"):
-            gone = ui.fmt_dur(now - _as_int(st.get("down_since"), now))
-            await notify(bot, f"🟢 <b>{host}: awg0 снова работает</b>\nПростой: около {gone}")
-        for k in ("down", "down_since", "down_sent"):
-            st.pop(k, None)
+        if _open(st, "down") and s.get("exists") and s.get("up"):
+            await _recovered(bot, st, "down", f"{host}: awg0", now)
+        else:
+            _forget(st, "down")
 
     # WARP упал: включён, а туннеля нет — клиенты WARP идут напрямую, с IP
     # сервера (или ждут его без интернета — режим «блокировать»). Увёл их health-check (метка failover) — сразу: он уже проверил
@@ -387,14 +451,21 @@ async def tick(bot: Bot, st: dict[str, Any]) -> bool:
     # WARP не отвечает: warp0 поднят, а Cloudflare молчит — клиенты WARP без
     # интернета. Без health-check это проверяет бот сам (с ним — health-check)
     t = d.get("tunnels") or {}
-    failed, dead, health, failover = bool(t.get("warp_failed")), False, False, False
+    failed, dead, health, failover, unsure = bool(t.get("warp_failed")), False, False, False, False
     if (failed or t.get("warp") == "up") and enabled("warp"):
         # Пока сбой не закрыт — пинг и с health-check: «снова работает» только по ответу Cloudflare
-        p = await api.data("warp", "probe", *(("ping",) if st.get("warp_sent") else ()), timeout=30)
+        p = await api.data("warp", "probe", *(("ping",) if _open(st, "warp") else ()), timeout=30)
         if isinstance(p, dict):
             health, failover = bool(p.get("health")), bool(p.get("failover"))
             dead = not failed and p.get("up") is True and p.get("ok") is False
-    if failed or dead:
+        # Проба не ответила или туннель не поднят — неизвестно: это и не сбой, и не
+        # «снова работает». С health-check поднятый WARP без сбоя не пингуют — ответа нет
+        works = isinstance(p, dict) and p.get("up") is True and (p.get("ok") is True or not _open(st, "warp"))
+        unsure = not failed and not dead and not works
+    if unsure:
+        pass                                        # состояние прежнее — до следующей проверки
+    elif failed or dead:
+        st.pop("warp_back", None)
         st["warp_down"] = _as_int(st.get("warp_down")) + 1
         if st["warp_down"] == 1:
             st["warp_since"] = now
@@ -402,43 +473,51 @@ async def tick(bot: Bot, st: dict[str, Any]) -> bool:
         if st["warp_down"] >= need and not st.get("warp_sent") and enabled("warp"):
             if failed and t.get("warp_block"):
                 # «Если туннель упал → блокировать»: клиенты ждут WARP, а не уходят напрямую
-                await notify(bot, f"🟠 <b>{host}: WARP упал</b> — клиенты WARP ждут его без интернета "
-                                  "(режим «блокировать»), IP сервера не светится.\n"
-                                  + ("Health-check вернёт его сам, когда Cloudflare снова ответит." if health
-                                     else "Туннели → WARP → ▶️ Включить."),
-                             ui.kb(("▶️ Включить WARP", "warp:up"), ("🪂 Если упал", "tf")))
+                ok = await notify(bot, f"🟠 <b>{host}: WARP упал</b> — клиенты WARP ждут его без интернета "
+                                       "(режим «блокировать»), IP сервера не светится.\n"
+                                       + ("Health-check вернёт его сам, когда Cloudflare снова ответит." if health
+                                          else "Туннели → WARP → ▶️ Включить."),
+                                  ui.kb(("▶️ Включить WARP", "warp:up"), ("🪂 Если упал", "tf")))
             elif failed:
-                await notify(bot, f"🟠 <b>{host}: WARP упал</b> — клиенты WARP идут напрямую, с IP сервера.\n"
-                                  + ("Health-check вернёт его сам, когда Cloudflare снова ответит." if health
-                                     else "Туннели → WARP → ▶️ Включить."), ui.kb(("▶️ Включить WARP", "warp:up")))
+                ok = await notify(bot, f"🟠 <b>{host}: WARP упал</b> — клиенты WARP идут напрямую, с IP сервера.\n"
+                                       + ("Health-check вернёт его сам, когда Cloudflare снова ответит." if health
+                                          else "Туннели → WARP → ▶️ Включить."), ui.kb(("▶️ Включить WARP", "warp:up")))
             else:
-                await notify(bot, f"🟠 <b>{host}: WARP не отвечает</b> — клиенты WARP без интернета.\n"
-                                  "Перезапусти WARP или включи health-check: он уведёт клиентов напрямую "
-                                  "и сам вернёт WARP, когда Cloudflare ответит.",
-                             ui.kb(("🔄 Перезапустить", "warp:restart"),
-                                   ("🩺 Health-check", "warp:health:on")))
-            st["warp_sent"] = True
-    else:
-        if st.get("warp_sent") and t.get("warp") == "up":
-            gone = ui.fmt_dur(now - _as_int(st.get("warp_since"), now))
-            await notify(bot, f"🟢 <b>{host}: WARP снова работает</b>\nПростой: около {gone}")
-        for k in ("warp_down", "warp_since", "warp_sent"):
-            st.pop(k, None)
+                ok = await notify(bot, f"🟠 <b>{host}: WARP не отвечает</b> — клиенты WARP без интернета.\n"
+                                       "Перезапусти WARP или включи health-check: он уведёт клиентов напрямую "
+                                       "и сам вернёт WARP, когда Cloudflare ответит.",
+                                  ui.kb(("🔄 Перезапустить", "warp:restart"),
+                                        ("🩺 Health-check", "warp:health:on")))
+            _reported(st, "warp", ok)
+    elif _open(st, "warp") and t.get("warp") == "up" and enabled("warp"):
+        st.pop("warp_down", None)
+        await _recovered(bot, st, "warp", f"{host}: WARP", now)
+    else:                                           # сбоя не было, WARP выключили руками или выключено уведомление
+        _forget(st, "warp")
 
     # Xray: включён, а не работает — выход (ссылка) больше не пускает или Xray не запущен.
     # notraffic — служба маршрутов не дождалась трафика через выход: клиенты Xray не в
     # туннеле (напрямую или ждут — «блокировать»); down — Xray не запущен. Работает, но
     # выход отвалился на ходу — проверяет бот сам (через SOCKS Xray): клиенты Xray без
-    # интернета. Две проверки подряд — перезапуск из меню или бота не тревога.
-    xfail, xdead = str(t.get("xray_fail") or ""), False
+    # интернета. Несколько проверок подряд — перезапуск из меню или бота не тревога.
+    xfail, xdead, xunsure = str(t.get("xray_fail") or ""), False, False
     if not xfail and t.get("xray") == "up" and enabled("xray"):
         p = await api.data("xray", "probe", timeout=40)
         xdead = isinstance(p, dict) and p.get("up") is True and p.get("ok") is False
-    if xfail or xdead:
+        # Проба не ответила или маршруты ещё не готовы (up=false) — неизвестно
+        xunsure = not xdead and not (isinstance(p, dict) and p.get("ok") is True)
+    if xunsure:
+        pass                                        # состояние прежнее — до следующей проверки
+    elif xfail or xdead:
+        st.pop("xray_back", None)
+        st.pop("xray_ok", None)
         st["xray_down"] = _as_int(st.get("xray_down")) + 1
         if st["xray_down"] == 1:
             st["xray_since"] = now
-        if st["xray_down"] >= IFACE_STRIKES and not st.get("xray_sent") and enabled("xray"):
+        need = IFACE_STRIKES             # служба сама сказала: не запущен или трафик не пошёл
+        if not xfail:
+            need = XRAY_AGAIN if now - _as_int(st.get("xray_last")) < XRAY_CALM else XRAY_STRIKES
+        if st["xray_down"] >= need and not st.get("xray_sent") and enabled("xray"):
             who = ("клиенты Xray ждут его без интернета (режим «блокировать»)" if t.get("xray_block")
                    else "клиенты Xray идут напрямую, с IP сервера")
             check = ("Проверь ссылку выхода: она могла устареть или сервер выхода недоступен — "
@@ -449,29 +528,39 @@ async def tick(bot: Bot, st: dict[str, Any]) -> bool:
                 text = f"🟠 <b>{host}: Xray — через выход трафик не идёт</b>, {who}.\n{check}"
             else:
                 text = f"🟠 <b>{host}: Xray не отвечает</b> — через выход трафик не идёт, клиенты Xray без интернета.\n{check}"
-            await notify(bot, text, ui.kb(("🩺 Диагностика", "xr:diag"), ("🔄 Перезапустить", "xr:restart")))
-            st["xray_sent"] = True
-    else:
+            why = str(t.get("xray_why") or "")     # новый awg2: причина, и он сам пробует вернуть
+            if why:
+                text += f"\nПричина: {ui.esc(why)}.\nТулза сама пробует вернуть его раз в 5 минут."
+                if t.get("xray_block"):
+                    text += " Не нужен — Туннели → Xray → ⏹ Выключить."
+            _reported(st, "xray", await notify(bot, text, ui.kb(("🩺 Диагностика", "xr:diag"),
+                                                                ("🔄 Перезапустить", "xr:restart"))))
+    elif _open(st, "xray") and t.get("xray") == "up" and enabled("xray"):
         # «Снова работает» — только если Xray и правда работает: выключили руками — молча
-        if st.get("xray_sent") and t.get("xray") == "up":
-            gone = ui.fmt_dur(now - _as_int(st.get("xray_since"), now))
-            await notify(bot, f"🟢 <b>{host}: Xray снова работает</b>\nПростой: около {gone}")
-        for k in ("xray_down", "xray_since", "xray_sent"):
-            st.pop(k, None)
+        st.pop("xray_down", None)
+        st["xray_ok"] = _as_int(st.get("xray_ok")) + 1
+        if st["xray_ok"] >= XRAY_OK:
+            await _recovered(bot, st, "xray", f"{host}: Xray", now)
+            if not _open(st, "xray"):
+                st.pop("xray_ok", None)
+                st["xray_last"] = now
+    else:
+        st.pop("xray_ok", None)
+        _forget(st, "xray")
 
     # Новая версия: один раз на версию
     upd = d.get("update") or ""
     if upd and upd != st.get("update"):
-        if enabled("update"):
-            await notify(bot, update_text(d, upd),
-                         ui.kb(ui.Row(("⬆️ Обновить", "upd:go"), ("📋 Что нового", "upd:notes"))))
-        st["update"] = upd
+        if not enabled("update") or await notify(
+                bot, update_text(d, upd), ui.kb(ui.Row(("⬆️ Обновить", "upd:go"), ("📋 Что нового", "upd:notes")))):
+            st["update"] = upd
 
     # Exit-ноды: сторож awg2 признал ноду упавшей или вернувшейся — общий выход
     # он уже переключил, здесь только сообщаем. Строка «нода:причина,…»
     if t.get("exits") == "up":
         dead = exits_dead(t.get("exits_dead"))
         prev = st.get("exits_dead") if isinstance(st.get("exits_dead"), dict) else {}
+        known = dict(dead)                          # что сообщено: не дошедшее повторится
         active = str(t.get("exits_active") or "").replace("+", " + ")
         if enabled("exits"):
             for n, why in dead.items():
@@ -481,13 +570,16 @@ async def tick(bot: Bot, st: dict[str, Any]) -> bool:
                         "Живых нод не осталось — клиенты exit-нод " + ("ждут их без интернета (режим «блокировать»)."
                                                                        if t.get("exits_block")
                                                                        else "идут напрямую, с адреса сервера."))
-                await notify(bot, f"🔴 <b>{host}: exit-нода {esc(n)} {EXIT_WHY.get(why, EXIT_WHY['silent'])}</b>\n{tail}",
-                             ui.kb(("🚪 Exit-ноды", "ex")))
+                if not await notify(bot, f"🔴 <b>{host}: exit-нода {esc(n)} "
+                                         f"{EXIT_WHY.get(why, EXIT_WHY['silent'])}</b>\n{tail}",
+                                    ui.kb(("🚪 Exit-ноды", "ex"))):
+                    known.pop(n)
             for n in prev:
-                if n not in dead:
-                    await notify(bot, f"🟢 <b>{host}: exit-нода {esc(n)} снова работает</b>"
-                                      + (f"\nОбщий выход: <b>{esc(active)}</b>." if active else ""))
-        st["exits_dead"] = dead
+                if n not in dead and not await notify(
+                        bot, f"🟢 <b>{host}: exit-нода {esc(n)} снова работает</b>"
+                             + (f"\nОбщий выход: <b>{esc(active)}</b>." if active else "")):
+                    known[n] = prev[n]
+        st["exits_dead"] = known
     else:
         st.pop("exits_dead", None)
 
@@ -505,31 +597,31 @@ async def tick(bot: Bot, st: dict[str, Any]) -> bool:
                or now - _as_int(seen.get("at")) >= KERNEL_FIX_WAIT)
         if due and gap != st.get("kernel"):
             why = str(comp.get("kernel_fix_why") or "")
-            if enabled("kernel"):
-                await notify(bot, f"⚠️ <b>{host}: ядро {esc(gap)} без модуля AWG</b>\n"
-                                  + (f"Автосборка не справилась: {esc(why)}\n" if why else "")
-                                  + "Сервер загрузится в него после перезагрузки — и VPN не поднимется. "
-                                  + ("Пересобери модуль или обнови его." if why else "Пересобери модуль заранее."),
-                             ui.kb(("🧱 Пересобрать", "mod:rebuild"), ("🧩 Модуль ядра", "mod")))
-            st["kernel"] = gap
+            if not enabled("kernel") or await notify(
+                    bot, f"⚠️ <b>{host}: ядро {esc(gap)} без модуля AWG</b>\n"
+                         + (f"Автосборка не справилась: {esc(why)}\n" if why else "")
+                         + "Сервер загрузится в него после перезагрузки — и VPN не поднимется. "
+                         + ("Пересобери модуль или обнови его." if why else "Пересобери модуль заранее."),
+                    ui.kb(("🧱 Пересобрать", "mod:rebuild"), ("🧩 Модуль ядра", "mod"))):
+                st["kernel"] = gap
     else:
         st["kernel"] = ""
         st.pop("kernel_seen", None)
     # Модуль под новое ядро готов — одно напоминание перезагрузиться, на каждое ядро
     new = str(comp.get("kernel_new") or "")
-    if new and new != st.get("kernel_new") and enabled("kernel"):
-        await notify(bot, f"🔄 <b>{host}: новое ядро {esc(new)} — модуль AWG к нему готов</b>\n"
-                          "Перезагрузи сервер, когда удобно: VPN поднимется уже на новом ядре.",
-                     ui.kb(("♻️ Перезагрузить", "srv:reboot")))
-    st["kernel_new"] = new
+    if not new or new == st.get("kernel_new") or not enabled("kernel") or await notify(
+            bot, f"🔄 <b>{host}: новое ядро {esc(new)} — модуль AWG к нему готов</b>\n"
+                 "Перезагрузи сервер, когда удобно: VPN поднимется уже на новом ядре.",
+            ui.kb(("♻️ Перезагрузить", "srv:reboot"))):
+        st["kernel_new"] = new
 
     # Диск
     pct = disk_pct()
     if pct >= DISK_WARN and not st.get("disk"):
-        if enabled("disk"):
-            await notify(bot, f"💽 <b>{host}: диск заполнен на {pct}%</b>\n"
-                              "Когда место кончится, перестанут писаться конфиги, журналы и бэкапы.")
-        st["disk"] = True
+        if not enabled("disk") or await notify(
+                bot, f"💽 <b>{host}: диск заполнен на {pct}%</b>\n"
+                     "Когда место кончится, перестанут писаться конфиги, журналы и бэкапы."):
+            st["disk"] = True
     elif pct and pct < DISK_OK:
         st.pop("disk", None)
 
@@ -539,12 +631,15 @@ async def tick(bot: Bot, st: dict[str, Any]) -> bool:
         issued, expires = dates
         threshold = 2 * 86400 if expires - issued < 10 * 86400 else 10 * 86400
         if expires - now < threshold and st.get("cert") != expires:
+            told = True
             if enabled("cert"):
                 left = "истёк" if expires <= now else f"истекает через {ui.fmt_dur(expires - now)}"
-                await notify(bot, f"🔐 <b>Сертификат Mini App {left}</b>\n"
-                                  "Автопродление не сработало: Telegram-бот → 📱 Mini App → 🔐 На IP или 🌍 На домен…",
-                             ui.kb(("📱 Mini App", "app")), owner_markup=True)
-            st["cert"] = expires
+                told = await notify(bot, f"🔐 <b>Сертификат Mini App {left}</b>\n"
+                                         "Автопродление не сработало: Telegram-бот → 📱 Mini App → "
+                                         "🔐 На IP или 🌍 На домен…",
+                                    ui.kb(("📱 Mini App", "app")), owner_markup=True)
+            if told:
+                st["cert"] = expires
 
     await support_tick(bot, st, now)
     return True
@@ -555,9 +650,13 @@ BACKUP_RETRY = 3600
 BACKUP_UPLOAD_TIMEOUT = 300         # файл до 50 МБ: стандартных 60 с на медленном канале мало
 
 
-async def _backup_failed(bot: Bot, st: dict[str, Any], now: int, error: str) -> str:
-    """Неудача: время последнего удачного бэкапа остаётся, повтор — через час."""
-    store.save(BACKUP_STATE, {**st, "ok": False, "error": error, "retry_at": now + BACKUP_RETRY})
+async def _backup_failed(bot: Bot, st: dict[str, Any], now: int, error: str,
+                         made: dict[str, Any] | None = None) -> str:
+    """Неудача: время последнего удачного бэкапа остаётся, повтор — через час.
+    made — архив уже на сервере, не дошла отправка: повторим с ним же."""
+    st = {k: v for k, v in st.items() if k != "made"}
+    store.save(BACKUP_STATE, {**st, "ok": False, "error": error, "retry_at": now + BACKUP_RETRY,
+                              **({"made": made} if made else {})})
     log.warning("Автобэкап не удался: %s", error)
     await notify(bot, f"⚠️ <b>Автобэкап не удался</b>\n{esc(error)}\nПовторю через час.")
     return "fail"
@@ -612,20 +711,26 @@ async def _backup_due_locked(bot: Bot, force: bool = False) -> str:
             retry = 0
         if (retry and now < retry) or (not retry and now - slot < period - 300):
             return ""
-    r = await api.call("backup", "create", "auto", bk["keep"], timeout=900)
-    if not r.ok and r.rc == 75:
-        return "busy"
-    path = (r.data or {}).get("path") if r.ok and isinstance(r.data, dict) else None
-    if not path or not os.path.isfile(path):
-        return await _backup_failed(bot, st, now, r.message if not r.ok else "нет файла")
+    # Архив прошлой попытки не дошёл — отправить его же (новый вытеснил бы ротацией
+    # прежние копии). Старше срока — уже не свежий: делаем новый
+    old = st.get("made") if isinstance(st.get("made"), dict) else {}
+    path, at = str(old.get("path") or ""), _as_int(old.get("at"))
+    if force or not path or not os.path.isfile(path) or not 0 <= now - at < period:
+        r = await api.call("backup", "create", "auto", bk["keep"], timeout=900)
+        if not r.ok and r.rc == 75:
+            return "busy"
+        path, at = (r.data or {}).get("path") if r.ok and isinstance(r.data, dict) else None, now
+        if not path or not os.path.isfile(path):
+            return await _backup_failed(bot, st, now, r.message if not r.ok else "нет файла")
+    made = {"path": path, "at": at}
     size = os.path.getsize(path)
-    when = time.strftime("%d.%m.%Y %H:%M")
+    when = time.strftime("%d.%m.%Y %H:%M", time.localtime(at))
     packed: api.Packed | None = None
     if size <= SEND_MAX:
         # В чат — файл на выдачу: с паролем бэкапов awg2 его шифрует
         p = await api.pack_backup(path)
         if not isinstance(p, api.Packed):
-            return await _backup_failed(bot, st, now, p.message)
+            return await _backup_failed(bot, st, now, p.message, made)
         packed, size = p, len(p.data)
     caption = (f"💾 <b>Автобэкап</b> · {when} · {ui.fmt_bytes(size)}\n"
                + ("🔐 Зашифрован паролем бэкапов. " if packed and packed.encrypted
@@ -643,7 +748,7 @@ async def _backup_due_locked(bot: Bot, force: bool = False) -> str:
                 u, f"💾 Автобэкап {when}: {ui.fmt_bytes(size)} — больше 50 МБ, в чат не влезает.\n"
                    f"На сервере: <code>{esc(path)}</code>"), uid)
     if not sent:
-        return await _backup_failed(bot, st, now, "файл не дошёл ни до одного владельца")
+        return await _backup_failed(bot, st, now, "файл не дошёл ни до одного владельца", made)
     # Расписание держится за слот, а не за момент проверки: иначе бэкап
     # каждый раз сдвигался на время до ближайшей проверки
     slot = slot + period if slot and not force and -300 <= now - slot - period < period else now

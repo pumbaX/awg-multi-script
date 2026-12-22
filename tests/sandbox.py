@@ -182,6 +182,8 @@ RUBLOCK_DIR="$STATE_DIR/rublock"; RUBLOCK_CONF="$RUBLOCK_DIR/rublock.conf"; RUBL
 SMTPBLOCK_FLAG="$STATE_DIR/smtpblock"
 RUDIRECT_DIR="$STATE_DIR/rudirect"; RUDIRECT_CONF="$RUDIRECT_DIR/rudirect.conf"; RUDIRECT_USER="{ROOT}/etc/awg2/rudirect"
 RUDIRECT_LOG="{ROOT}/rudirect.log"; TUNFAIL_CONF="{ROOT}/etc/awg2/tunnel-fail.conf"; TUNFAIL_LOG="{ROOT}/tunfail.log"
+TUNFAIL_RUN="{ROOT}/tunfail-run"; FW_SAVED_DIR="{ROOT}/etc/iptables"; NETWORKD_DROPIN="{ROOT}/etc/systemd/networkd.conf.d/50-awg2.conf"
+DNS_SYSCTL="{ROOT}/etc/sysctl.d/99-awg-dns.conf"
 DIAG_FWD="{ROOT}/ip_forward"; RUDIRECT_RPF="{ROOT}/rpf"
 EXITS_HEALTH_DIR="{ROOT}/run/exits-health"; EXITS_LOCK="{ROOT}/exits.lock"; EXITS_HEALTH_LOG="{ROOT}/exits-health.log"
 AMNEZIA_STATE_DIR="$STATE_DIR/amnezia"

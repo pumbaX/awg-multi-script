@@ -15,15 +15,40 @@ _backup_tunnel_paths() {
   return 0
 }
 
+# Код 1 у tar — «файл изменился, пока читался»: архив при этом целый.
+_tar_ok() { local rc=0; tar "$@" 2>/dev/null || rc=$?; (( rc <= 1 )); }
+
+# Копия файла или каталога в бэкап. Права и владельца сохранить нельзя (сетевой
+# диск) — важно содержимое.
+_bk_cp() { cp -aT "$1" "$2" 2>/dev/null || cp -RT "$1" "$2"; }
+
+# Бэкапа перед удалением нет: в меню — только с явного согласия, боту и
+# панели — отказ, пока он не запишется.
+_without_backup() {
+  err "Бэкап не записан — проверь место на диске: df -h $BACKUP_DIR"
+  if (( ! AUTO_MODE )); then
+    read_confirm "${R}  Продолжить БЕЗ бэкапа — ключи не вернуть? (введи yes): ${N}" && return 0
+  fi
+  err "Ничего не изменено"
+  return 1
+}
+
+# Имя архива — в AUTO_BACKUP; хранятся 10 последних на каждую причину.
+AUTO_BACKUP=""
 auto_backup() {  # причина
   local files=() arch f
+  AUTO_BACKUP=""
   [[ -f "$SERVER_CONF" ]] || return 0
-  mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR"
+  mkdir -p "$BACKUP_DIR" || return 1
+  chmod 700 "$BACKUP_DIR" || true
   arch="$BACKUP_DIR/auto_${1:-operation}_$(date +%Y%m%d_%H%M%S).tar.gz"
   files=("${SERVER_CONF#/}")
   while IFS= read -r f; do files+=("${f#/}"); done < <(client_files)
-  tar -czf "$arch" -C / "${files[@]}" 2>/dev/null || return 1
+  # Обрезок (кончилось место) не оставлять: в списке он выглядел бы бэкапом
+  _tar_ok -czf "$arch" -C / "${files[@]}" || { rm -f "$arch"; return 1; }
   chmod 600 "$arch"
+  AUTO_BACKUP="${arch##*/}"
+  _keep_last 10 "$BACKUP_DIR/auto_${1:-operation}"_[0-9]*.tar.gz
   info "Авто-бэкап: ${arch##*/}"
 }
 
@@ -34,7 +59,7 @@ do_backup() { backup_create; }
 # awg2_backup_<время>_auto.tar.gz, из таких хранятся N последних (по умолчанию 7).
 BACKUP_PATH=""
 backup_create() {
-  local ts dir n=0 f auto=0 keep=7
+  local ts dir f auto=0 keep=7
   if [[ "${2:-}" == auto ]]; then
     auto=1
     [[ "${3:-}" =~ ^[0-9]{1,3}$ ]] && (( 10#$3 >= 1 )) && keep=$((10#$3))
@@ -47,40 +72,13 @@ backup_create() {
     [[ -e "$dir" || -e "$dir.tar.gz" ]] || break
     sleep 1
   done
-  mkdir -p "$dir" && chmod 700 "$BACKUP_DIR" "$dir"
-  if [[ -f "$SERVER_CONF" ]]; then cp -a "$SERVER_CONF" "$dir/awg0.conf"; n=$((n + 1)); ok "Сервер: awg0.conf"
-  else warn "Серверного конфига нет"; fi
-  while IFS= read -r f; do cp -a "$f" "$dir/"; n=$((n + 1)); done < <(client_files)
-  (( n > 1 )) && ok "Клиентов: $((n - 1))"
-  iface_up && awg show "$AWG_IF" > "$dir/awg_show_dump.txt" 2>/dev/null
-  # WARP: перерегистрация упирается в лимиты Cloudflare — аккаунт бережём
-  if [[ -d "$WARP_DIR" ]]; then
-    mkdir -p "$dir/warp" && cp -a "$WARP_DIR" "$dir/warp/wgcf" && ok "WARP (wg): аккаунт"
-    [[ -f "$WARP_CONF" ]] && cp -a "$WARP_CONF" "$dir/warp/warp0.conf"
+  # Записалось не всё — это не бэкап: каталог убирается, вызвавший не
+  # продолжит удаление
+  if ! _backup_fill "$dir" "$ts"; then
+    rm -rf "$dir"
+    err "Бэкап не записан — проверь место на диске: df -h $BACKUP_DIR"
+    return 1
   fi
-  if [[ -f "$USQUE_CONF" ]]; then
-    mkdir -p "$dir/warp/usque" && cp -a "$USQUE_CONF" "$dir/warp/usque/config.json" && ok "WARP (usque): регистрация"
-  fi
-  if wgobf_installed; then
-    mkdir -p "$dir/wgobf"
-    cp -a "$WGOBF_DIR" "$dir/wgobf/etc" && cp -a "$WGOBF_WG_CONF" "$dir/wgobf/$WGOBF_IF.conf" && ok "WG + обфускатор"
-    [[ -d "$WGOBF_CLIENTS" ]] && cp -a "$WGOBF_CLIENTS" "$dir/wgobf/clients"
-  fi
-  _backup_tunnel_paths
-  if (( ${#_BACKUP_TUNNEL_PATHS[@]} )); then
-    tar -czf "$dir/tunnels.tar.gz" -C / "${_BACKUP_TUNNEL_PATHS[@]}" 2>/dev/null && ok "Настройки туннелей"
-  fi
-  [[ -f "$LOG_FILE" ]] && cp -a "$LOG_FILE" "$dir/awg-manager.log"
-  {
-    echo "timestamp=$ts"
-    echo "server_conf=$SERVER_CONF"
-    echo "backed_files=$n"
-    echo "awg_version=$(server_proto 2>/dev/null)"
-    echo "warp_backend=$(warp_backend)"
-    echo "toolza=$VERSION"
-    echo "hostname=$(hostname)"
-  } > "$dir/backup_meta.txt"
-  chmod -R go-rwx "$dir"
   BACKUP_PATH="$dir"
   if [[ "${1:-}" == archive ]]; then
     # Архив не записался (кончилось место) — обрезок не оставлять: в нём
@@ -101,6 +99,56 @@ backup_create() {
   fi
   success_box "Бэкап: $BACKUP_PATH"
   log_info "бэкап: $BACKUP_PATH"
+}
+
+_backup_fill() {  # каталог время
+  local dir="$1" ts="$2" n=0 f
+  mkdir -p "$dir" || return 1
+  chmod 700 "$BACKUP_DIR" "$dir" || true
+  if [[ -f "$SERVER_CONF" ]]; then
+    _bk_cp "$SERVER_CONF" "$dir/awg0.conf" || return 1
+    n=$((n + 1)); ok "Сервер: awg0.conf"
+  else warn "Серверного конфига нет"; fi
+  while IFS= read -r f; do _bk_cp "$f" "$dir/${f##*/}" || return 1; n=$((n + 1)); done < <(client_files)
+  # Счётчики трафика: без них на новом сервере лимит «всего» начинался с нуля
+  if [[ -f "$TRAFFIC_DB" ]]; then
+    _traffic_flush
+    _bk_cp "$TRAFFIC_DB" "$dir/traffic.json" || return 1
+  fi
+  (( n > 1 )) && ok "Клиентов: $((n - 1))"
+  iface_up && awg show "$AWG_IF" > "$dir/awg_show_dump.txt" 2>/dev/null
+  # WARP: перерегистрация упирается в лимиты Cloudflare — аккаунт бережём
+  if [[ -d "$WARP_DIR" ]]; then
+    mkdir -p "$dir/warp" && _bk_cp "$WARP_DIR" "$dir/warp/wgcf" || return 1
+    ok "WARP (wg): аккаунт"
+    [[ ! -f "$WARP_CONF" ]] || _bk_cp "$WARP_CONF" "$dir/warp/warp0.conf" || return 1
+  fi
+  if [[ -f "$USQUE_CONF" ]]; then
+    mkdir -p "$dir/warp/usque" && _bk_cp "$USQUE_CONF" "$dir/warp/usque/config.json" || return 1
+    ok "WARP (usque): регистрация"
+  fi
+  if wgobf_installed; then
+    mkdir -p "$dir/wgobf" && _bk_cp "$WGOBF_DIR" "$dir/wgobf/etc" \
+      && _bk_cp "$WGOBF_WG_CONF" "$dir/wgobf/$WGOBF_IF.conf" || return 1
+    [[ ! -d "$WGOBF_CLIENTS" ]] || _bk_cp "$WGOBF_CLIENTS" "$dir/wgobf/clients" || return 1
+    ok "WG + обфускатор"
+  fi
+  _backup_tunnel_paths
+  if (( ${#_BACKUP_TUNNEL_PATHS[@]} )); then
+    _tar_ok -czf "$dir/tunnels.tar.gz" -C / "${_BACKUP_TUNNEL_PATHS[@]}" || return 1
+    ok "Настройки туннелей"
+  fi
+  [[ -f "$LOG_FILE" ]] && cp -a "$LOG_FILE" "$dir/awg-manager.log"
+  {
+    echo "timestamp=$ts"
+    echo "server_conf=$SERVER_CONF"
+    echo "backed_files=$n"
+    echo "awg_version=$(server_proto 2>/dev/null)"
+    echo "warp_backend=$(warp_backend)"
+    echo "toolza=$VERSION"
+    echo "hostname=$(hostname)"
+  } > "$dir/backup_meta.txt" || return 1
+  chmod -R go-rwx "$dir" || true
 }
 
 _restore_list() {  # → строки «путь» (новые сверху)
@@ -229,9 +277,9 @@ _restore_prepare() {
   RESTORE_SRC="$d"
 }
 
-_restore_awg_files() {  # каталог бэкапа
-  local src="$1" f keep
-  install -D -m 600 "$src/awg0.conf" "$SERVER_CONF"
+_restore_awg_files() {  # каталог бэкапа, проверенный awg0.conf
+  local src="$1" f keep bad=0
+  write_file "$SERVER_CONF" 600 < "$2" || { err "$SERVER_CONF не записан"; return 1; }
   # Конфиги клиентов, которых нет в восстановленном awg0.conf, иначе остаются
   # сиротами: видны в «Показать конфиг», занимают имя и попадают в архив.
   # Конфиги пиров, которые в awg0 есть, не трогаем: бэкап мог прийти без них.
@@ -246,13 +294,18 @@ _restore_awg_files() {  # каталог бэкапа
   fi
   while IFS= read -r -d '' f; do
     rm -f "$CLIENT_DIR/$(client_name_of "$f")"_awg[23].conf
-    install -m 600 "$f" "$CLIENT_DIR/${f##*/}"
+    install -m 600 "$f" "$CLIENT_DIR/${f##*/}" || bad=1
   done < <(find "$src" -maxdepth 1 -name '*_awg[23].conf' -print0)
+  (( ! bad )) || { err "Конфиги клиентов записаны не все — проверь место на диске"; return 1; }
 }
 
 _restore_warp() {  # каталог бэкапа
   local src="$1/warp" be f
   [[ -d "$src" ]] || return 0
+  # Работающий туннель — выключить: без состояния он жил бы на старых
+  # настройках до перезагрузки, а после неё клиенты молча пошли бы напрямую
+  # (и упавший: «блокировать» держало бы его клиентов без интернета)
+  { warp_is_up || [[ -f "$WARP_STATE" ]]; } && warp_down quiet >/dev/null
   if [[ -d "$src/wgcf" ]]; then
     # Только данные аккаунта: в каталоге лежит и скрипт автозапуска, который
     # служба выполняет от root, — его Тулза пишет сама, из бэкапа не берём.
@@ -280,16 +333,21 @@ _restore_warp() {  # каталог бэкапа
 # правила каскада и адрес tun2socks — по формату, конфиг dnscrypt-proxy —
 # шаблон Тулзы, из бэкапа берутся только имена резолверов.
 _restore_tunnels() {  # каталог бэкапа
-  local arch="$1/tunnels.tar.gz" x f n names
+  local arch="$1/tunnels.tar.gz" x f n names why
   [[ -f "$arch" ]] || return 0
   mktmp x -d || return 1
   py safe-untar "$arch" "$x" || { warn "Настройки туннелей не распаковались"; return 0; }
+  # Работающие — выключить до замены настроек (как WARP выше)
+  { xray_is_up || [[ -f "$XRAY_STATE" ]]; } && xray_down quiet >/dev/null
+  { exits_is_up || rt_tunnel_on "$EXITS_TABLE"; } && exits_down quiet >/dev/null
+  t2s_is_up && t2s_down quiet >/dev/null
   if [[ -f "$x$XRAY_CONF" ]]; then
     # Xray работает от root: из чужого конфига — только выходы и маршруты,
     # входы (SOCKS на 0.0.0.0, API) и журналы Тулза пишет сама
     if n=$(py xray-restore-clean "$x$XRAY_CONF" 2>/dev/null); then
       install -D -m 600 "$x$XRAY_CONF" "$XRAY_CONF"
       [[ -n "$n" ]] && warn "Из конфига Xray бэкапа убрано: $n"
+      _restore_xray_subs "$x$XRAY_DIR"
     else warn "Конфиг Xray из бэкапа не разобран — пропущен"; fi
   fi
   for f in "$XRAY_PEERS" "$XRAY_PEERS.wgobf" "$EXITS_STATE" "$EXITS_PEERS" "$EXITS_PEERS.wgobf"; do
@@ -299,7 +357,8 @@ _restore_tunnels() {  # каталог бэкапа
     [[ -f "$f" ]] || continue
     n="${f##*/awg-exit-}"; n="${n%.conf}"
     [[ "$n" =~ ^[A-Za-z0-9_]{1,6}$ ]] || { warn "Пропущен конфиг exit-ноды: ${f##*/}"; continue; }
-    py exit-conf-fix "$f" && install -m 600 "$f" "$EXITS_DIR/awg-exit-$n.conf"
+    why=$(py exit-conf-fix "$f" 2>&1) || { warn "Exit-нода $n из бэкапа пропущена: ${why##*$'\n'}"; continue; }
+    install -m 600 "$f" "$EXITS_DIR/awg-exit-$n.conf"
   done
   [[ -f "$x$CASCADE_RULES" ]] && _restore_cascade_rules "$x$CASCADE_RULES"
   if [[ -f "$x$T2S_CONF" ]]; then
@@ -328,6 +387,53 @@ _restore_tunnels() {  # каталог бэкапа
   for n in $(exits_nodes); do systemctl enable --now "awg-quick@awg-exit-$n" &>/dev/null || warn "Нода $n не поднялась"; done
   (( $(cascade_count) )) && { _cascade_persist; systemctl restart awg-cascade.service &>/dev/null; }
   ok "Настройки туннелей восстановлены; маршрутизация клиентов выключена"
+}
+
+# Подписки Xray: без них серверы из бэкапа больше не обновлялись бы. Файл мог
+# прийти чужим — берутся только известные ключи и каждый с проверкой.
+_restore_xray_subs() {  # каталог Xray из бэкапа
+  local n sfx f k v ins kv was="$XSUB_ID" hin hout got=0
+  mktmp hin && mktmp hout || return 1
+  for n in 1 2 3 4 5 6 7 8 9; do
+    sfx=""; [[ "$n" == 1 ]] || sfx=$n
+    f="$1/sub$sfx.conf"
+    v=$(sed -n 's/^URL=//p' "$f" 2>/dev/null | tail -1)
+    [[ -n "$v" ]] || continue
+    ins=$(sed -n 's/^INSECURE=//p' "$f" | tail -1); [[ "$ins" == 1 ]] || ins=0
+    _xsub_url_ok "$v" "$ins" || { warn "Подписка Xray №$n из бэкапа пропущена"; continue; }
+    kv=("URL=$v" "INSECURE=$ins")
+    while IFS='=' read -r k v; do
+      case "$k" in
+        NAME|TITLE) v=$(_xsub_name_ok "$v" 2>/dev/null) || continue ;;
+        APP|APPGOT) [[ "$v" =~ ^[a-z0-9-]{1,20}$ ]] || continue ;;
+        HWID|HWID_happ|HWID_incy|HWID_v2raytun) _xsub_hwid_ok "$v" || continue ;;
+        HWOWN|STAMP|EVERY|UPDATED|CHECKED|COUNT|EXCL|SKIPPED|UP|DOWN|TOTAL|EXPIRE|INTERVAL)
+          [[ "$v" =~ ^[0-9]{1,20}$ ]] || continue ;;
+        # Длину — отдельно: на повторе {1,20000} glibc съедает гигабайты, и
+        # восстановление убивала нехватка памяти
+        SKIP) (( ${#v} <= 20000 )) && [[ "$v" =~ ^[A-Za-z0-9_.,-]+$ ]] || continue ;;
+        FILTER) v="${v//[[:cntrl:]\\]/ }"; v="${v:0:500}" ;;
+        CUSTOM|HEADERS)
+          base64 -d <<< "$v" > "$hin" 2>/dev/null && _xsub_hdr_clean "$hin" "$hout" || continue
+          v=$(base64 -w0 < "$hout") ;;
+        *) continue ;;
+      esac
+      kv+=("$k=$v")
+    done < "$f"
+    _xsub_use "$n"
+    rm -f "$XRAY_SUB_CONF"
+    _xsub_set "${kv[@]}" || { warn "Подписка Xray №$n не записана"; continue; }
+    for k in list all; do
+      [[ -f "$1/sub$sfx.$k" ]] || continue
+      tr -d '\000-\010\013-\037\177\\' < "$1/sub$sfx.$k" | LC_ALL=C grep -aP "^sub$sfx"'_[^\t]{1,64}(\t|$)' \
+        | write_file "$XRAY_DIR/sub$sfx.$k" 600
+    done
+    got=$((got + 1))
+  done
+  _xsub_use "$was"
+  (( got )) || return 0
+  xray_sub_watchdog >/dev/null || true
+  ok "Подписки Xray: $got"
 }
 
 # Правила каскада из бэкапа — с теми же проверками, что при добавлении:
@@ -360,11 +466,13 @@ _restore_cascade_rules() {  # файл правил из бэкапа
 # Хуки конфига из бэкапа (PostUp и т. п.) выполняются от root при подъёме
 # интерфейса. Команды не из Тулзы (не iptables, ip_forward, MTU) в меню —
 # показать и спросить, в боте и панели — убрать с предупреждением в итоге.
+# Проверяется копия, до остановки awg0 и записи на место: непроверенный конфиг
+# на месте awg0.conf выполнился бы при перезагрузке.
 _restore_hooks() {  # конфиг [разрешённые команды…]
   local conf="$1" bad
   shift
-  bad=$(py conf-hooks "$conf" check "$@") || { err "${conf##*/} из бэкапа не читается"; return 1; }
-  [[ -n "$bad" ]] || return 0
+  bad=$(py conf-hooks "$conf" check "$@" 2>&1) || { err "${conf##*/} из бэкапа: ${bad##*$'\n'}"; return 1; }
+  [[ -n "$bad" ]] || { py conf-hooks "$conf" fix "$@" >/dev/null; return; }
   warn "В ${conf##*/} из бэкапа — команды, которые выполнятся от root при запуске:"
   sed 's/^/    /; s/\t/ = /' <<< "$bad"
   if (( ! AUTO_MODE )) && ask_yes "  Оставить их? Только если ты сам их туда вписал [y/N]: " n; then
@@ -443,19 +551,65 @@ do_restore() {
 
 # backup_restore БЭКАП [wgobf] [tunnels] — сервер и клиенты всегда, остальное по флагам.
 backup_restore() {
-  local src="$1" label="${1##*/}" port f bad
+  local src="$1" label="${1##*/}" new proto rc=0
   shift
   command -v awg-quick &>/dev/null || { err "Нет awg-quick — сначала установи компоненты (Сервер → Установить компоненты)"; return 1; }
   _restore_prepare "$src" || return $?
   src="$RESTORE_SRC"
+  # Всё, что пойдёт в awg-quick, проверяется до первого изменения: отвергнутый
+  # бэкап оставляет сервер как был
+  mktmp new -d || return 1
+  cp "$src/awg0.conf" "$new/awg0.conf" || return 1
+  if ! _restore_hooks "$new/awg0.conf" \
+     || { [[ " $* " == *" wgobf "* && -f "$src/wgobf/$WGOBF_IF.conf" && -d "$src/wgobf/etc" ]] \
+          && ! _wgobf_restore_check "$src/wgobf" "$new"; }; then
+    err "Бэкап не восстановлен — на сервере ничего не изменено"
+    [[ " $* " == *" wgobf "* ]] && info "Если дело в обфускаторе — восстанови без него: сервер и клиенты от него не зависят"
+    return 1
+  fi
+  # Модуль, не умеющий версию бэкапа, такой awg0 не поднимет
+  proto=$(SERVER_CONF="$new/awg0.conf"; server_proto)
+  if [[ "$proto" == 3* ]]; then
+    proto_supported "$proto" || rc=$?
+    if (( rc == 1 )); then
+      err "В бэкапе сервер AWG $proto, а модуль или tools её не умеют — обнови их (Сервер → Модуль ядра) и повтори"
+      err "Бэкап не восстановлен — на сервере ничего не изменено"
+      return 1
+    fi
+  fi
+  # Клиентов, которых в бэкапе нет, восстановление убирает вместе с ключами
+  auto_backup restore || _without_backup || return 1
+  op_locked _backup_restore_run "$src" "$new" "$label" "$@"
+}
+_backup_restore_run() {  # распакованный бэкап, проверенные конфиги, имя, что ещё восстановить
+  local src="$1" new="$2" label="$3" port f bad snap="" up=0
+  shift 3
+  if server_exists; then
+    _params_snapshot snap && conf_keep_copy pre_restore \
+      || { err "Копия текущего сервера не записана — ничего не изменено"; return 1; }
+  fi
+  _traffic_flush
   awg-quick down "$SERVER_CONF" &>/dev/null || ip link del "$AWG_IF" &>/dev/null || true
-  [[ -f "$SERVER_CONF" ]] && cp -a "$SERVER_CONF" "$SERVER_CONF.pre_restore.$(date +%s)"
-  _restore_awg_files "$src"
-  _restore_hooks "$SERVER_CONF" || return 1
+  if ! _restore_awg_files "$src" "$new/awg0.conf"; then
+    [[ -n "$snap" ]] && _params_restore "$snap" "Бэкап не записан — возвращаю прежний сервер"
+    return 1
+  fi
   # Бэкап с другого VPS: NAT — на аплинк этого сервера
   conf_uplink_sync force || true
+  conf_meta_sync || true
   client_files_sync_suffix
+  # awg0 — сразу, до туннелей: не поднялся — прежний сервер возвращается, и
+  # остальное не тронуто. На чистом сервере возвращать нечего — ставим всё
+  ip_forward_enable
+  if awg_up_diag; then up=1
+  elif [[ -n "$snap" ]]; then
+    _params_restore "$snap" "awg0 не поднялся с конфигом из бэкапа — возвращаю прежний сервер"
+    err "Бэкап не восстановлен"
+    return 1
+  fi
   ok "Сервер и клиенты: $(client_files | wc -l) кл."
+  [[ -f "$src/traffic.json" ]] && { py traffic-merge "$TRAFFIC_DB" "$src/traffic.json" \
+    || warn "Счётчики трафика из бэкапа не приняты — лимиты считаются заново"; }
   # Повреждённые метки клиентов (бэкап правили руками или подменили): срок и
   # лимит — таймер блокирует до исправления, скорость и режим лимита не действуют
   bad=$(py meta-check "$SERVER_CONF" 2>/dev/null | awk -F'\t' '{printf "%s%s (%s)", (NR > 1 ? ", " : ""), $1, $2}')
@@ -463,18 +617,18 @@ backup_restore() {
   _restore_warp "$src"
   for f in "$@"; do
     case "$f" in
-      wgobf) [[ -f "$src/wgobf/$WGOBF_IF.conf" && -d "$src/wgobf/etc" ]] && { wgobf_restore "$src/wgobf" || true; } ;;
+      wgobf) [[ -f "$src/wgobf/$WGOBF_IF.conf" && -d "$src/wgobf/etc" ]] && { wgobf_restore "$src/wgobf" "$new" || true; } ;;
       tunnels) _restore_tunnels "$src" ;;
     esac
   done
-  # Восстановление на чистый сервер: автозапуск, форвардинг и порт в UFW
-  ip_forward_enable
+  # Восстановление на чистый сервер: автозапуск и порт в UFW
   setup_autostart
   port=$(server_port)
   [[ -n "$port" ]] && ufw_allow "$port/udp" AmneziaWG
   expire_install
   web_vpn_changed
-  if awg_up_diag; then ok "awg0 поднят"; else err "awg0 не поднялся — конфиг: $SERVER_CONF"; return 1; fi
+  if (( up )); then ok "awg0 поднят"; else err "awg0 не поднялся — конфиг: $SERVER_CONF"; return 1; fi
+  [[ -n "$snap" && -n "$AUTO_BACKUP" ]] && info "Прежний сервер и клиенты — в авто-бэкапе $AUTO_BACKUP"
   success_box "Восстановлено из $label"
   log_info "восстановление из $label"
 }

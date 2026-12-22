@@ -399,17 +399,32 @@ mod_backup_src() {  # → путь к архиву
   local t f
   t=$(mod_tag); t="${t#≈}"
   f="$MOD_BACKUP_DIR/src-${t:-unknown}-$(date +%Y%m%d-%H%M%S).tar.gz"
-  tar czf "$f" -C /usr/src "${MOD_NAME}-${MOD_DKMS_VER}" && echo "$f"
+  # Обрезок (кончилось место) — не копия: в списке отката он выглядел бы целым
+  tar czf "$f" -C "${MOD_SRC_DIR%/*}" "${MOD_SRC_DIR##*/}" || { rm -f "$f"; return 1; }
+  echo "$f"
 }
 
+# Архив сперва распаковывается рядом и проверяется, и только потом меняет
+# рабочую версию: битый оставил бы сервер совсем без модуля.
 mod_restore_src() {
-  local f="$1"
+  local f="$1" d
   [[ -f "$f" ]] || return 1
+  d=$(mktemp -d "${MOD_SRC_DIR%/*}/.awg2-mod.XXXXXX") || return 1
+  if ! tar xzf "$f" -C "$d" || [[ ! -f "$d/${MOD_SRC_DIR##*/}/dkms.conf" ]]; then
+    rm -rf "$d"
+    err "Архив ${f##*/} повреждён — установленная версия не тронута"
+    return 1
+  fi
   dkms remove -m "$MOD_NAME" -v "$MOD_DKMS_VER" --all >/dev/null 2>&1 || true
   rm -rf "$MOD_SRC_DIR"
-  tar xzf "$f" -C /usr/src || return 1
+  mv "$d/${MOD_SRC_DIR##*/}" "$MOD_SRC_DIR" || { rm -rf "$d"; return 1; }
+  rm -rf "$d"
   _mod_dkms_install_all
 }
+
+# Копия версии, стоявшей до установки или отката в этом запуске, и её тег:
+# новая не загрузится — mod_reload вернёт прежнюю.
+MOD_PREV_SRC="" MOD_PREV_TAG=""
 
 # Ставит модуль из тега $1. Старая сборка не трогается, пока новая не
 # собралась пробно; при сбое установки — возврат из резервной копии.
@@ -430,7 +445,10 @@ mod_install_tag() {
   }
 
   if [[ -d "$MOD_SRC_DIR" ]]; then
-    backup=$(mod_backup_src) && [[ -n "$backup" ]] && ok "Резервная копия исходников: $backup"
+    backup=$(mod_backup_src) && [[ -n "$backup" ]] \
+      || { err "Резервная копия модуля не записалась — проверь место на диске. Установленная версия не тронута"; return 1; }
+    ok "Резервная копия исходников: $backup"
+    MOD_PREV_SRC="$backup" MOD_PREV_TAG=$(cat "$MOD_TAG_FILE" 2>/dev/null)
   fi
   dkms remove -m "$MOD_NAME" -v "$MOD_DKMS_VER" --all >/dev/null 2>&1 || true
   rm -rf "$MOD_SRC_DIR"
@@ -441,6 +459,7 @@ mod_install_tag() {
     if [[ -n "$backup" ]]; then
       run_step "Возврат прежней версии" mod_restore_src "$backup" && ok "Прежняя версия возвращена"
     fi
+    MOD_PREV_SRC=""
     return 1
   fi
   mkdir -p "$STATE_DIR"
@@ -501,20 +520,47 @@ _ssh_via_awg() {
   return 1
 }
 
+# Поднять то, что работало до перезагрузки: юниты, затем интерфейсы без
+# активного юнита. awg0 Тулза поднимает сама через awg-quick, а юнит только
+# включает в автозагрузку — до первой перезагрузки VPS он неактивен. warp0 с
+# параметрами AmneziaWG — не из awg-quick: его поднимает свой скрипт.
+_mod_up_cmd() {  # юниты интерфейсы
+  printf '%s\n' "for u in $1; do systemctl start \"\$u\"; done
+for i in $2; do
+  ip link show \"\$i\" >/dev/null 2>&1 && continue
+  if [ -f \"$AWG_DIR/\$i.conf\" ]; then awg-quick up \"\$i\" || down=1
+  elif [ \"\$i\" = $WARP_IF ] && [ -x \"$WARP_AUTOSTART_SCRIPT\" ]; then \"$WARP_AUTOSTART_SCRIPT\"; fi
+done"
+}
+
+# Неудача, после которой VPN работает на прежней сборке (отказ от вопроса,
+# модуль занят), — не ошибка установки: новая версия уже на диске.
+_mod_reload_soft() { [[ "$MOD_RELOAD_WHY" == cancel || "$MOD_RELOAD_WHY" == busy ]]; }
+
+# Почему mod_reload вернул 1: cancel — отказ, busy — модуль занят, load —
+# новый не загрузился, iface — модуль загружен, а интерфейс не поднялся.
+MOD_RELOAD_WHY=""
 mod_reload() {
-  local units ifaces cmd rc out
+  local units ifaces cmd up rc out
+  MOD_RELOAD_WHY=""
   units=$(systemctl list-units --type=service --state=active --no-legend --plain 'awg-quick@*' 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
   ifaces=$(awg_ifaces | tr '\n' ' ')
   echo -e "  ${D}юниты: ${units:-нет}; интерфейсы: ${ifaces:-нет}${N}"
   warn "Туннели лягут на несколько секунд, клиенты переподключатся сами"
-  (( AUTO_MODE )) || ask_yes "  Перезагрузить модуль сейчас? [Y/n]: " y || { info "Отменено"; return 1; }
+  (( AUTO_MODE )) || ask_yes "  Перезагрузить модуль сейчас? [Y/n]: " y || { MOD_RELOAD_WHY=cancel; info "Отменено"; return 1; }
 
-  cmd="for u in $units; do systemctl stop \"\$u\"; done
+  _traffic_flush
+  up=$(_mod_up_cmd "$units" "$ifaces")
+  cmd="down=0
+for u in $units; do systemctl stop \"\$u\"; done
 for i in $ifaces; do ip link show \"\$i\" >/dev/null 2>&1 && { awg-quick down \"\$i\" 2>/dev/null || ip link del \"\$i\"; }; done
-rmmod $MOD_NAME || { for u in $units; do systemctl start \"\$u\"; done; exit 3; }
+if ! rmmod $MOD_NAME; then
+$up
+exit \$((down ? 5 : 3))
+fi
 modprobe $MOD_NAME || exit 4
-for u in $units; do systemctl start \"\$u\"; done
-exit 0"
+$up
+exit \$((down ? 5 : 0))"
 
   if _ssh_via_awg; then
     warn "SSH идёт через туннель — перезапуск отвязан от сессии (systemd-run)"
@@ -528,12 +574,34 @@ exit 0"
   mod_log "перезагрузка модуля rc=$rc: $(tr '\n' ';' <<< "$out")"
   case $rc in
     0) _PROTO_PROBE=(); ok "Модуль перезагружен, в памяти новая сборка" ;;
-    3) err "rmmod не выгрузил модуль — его держит ещё какой-то интерфейс; туннели подняты на прежней сборке"
+    3) MOD_RELOAD_WHY=busy
+       err "rmmod не выгрузил модуль — его держит ещё какой-то интерфейс; туннели подняты на прежней сборке"
        info "Проверь: ip -all netns exec ip link show type amneziawg"
        info "Надёжно — перезагрузка сервера: новая сборка уже на диске"
        return 1 ;;
-    *) err "Модуль не загрузился — dmesg | tail -20"; return 1 ;;
+    5) MOD_RELOAD_WHY=iface; _PROTO_PROBE=()
+       err "После перезагрузки модуля поднялось не всё ($ifaces) — Сервер → Починить"; return 1 ;;
+    *) MOD_RELOAD_WHY=load
+       err "Модуль не загрузился — dmesg | tail -20"
+       _mod_reload_back "$up"
+       return 1 ;;
   esac
+}
+
+# Новая сборка не загрузилась — вернуть ту, что стояла до установки, и поднять
+# туннели: без этого VPN лежал бы до ручного отката.
+_mod_reload_back() {  # команда подъёма
+  local f="$MOD_PREV_SRC"
+  MOD_PREV_SRC=""
+  [[ -n "$f" ]] || return 0
+  _PROTO_PROBE=()
+  run_step "Возврат прежней версии модуля" mod_restore_src "$f" || { err "Прежняя версия не вернулась: $f"; return 0; }
+  if [[ -n "$MOD_PREV_TAG" ]]; then echo "$MOD_PREV_TAG" > "$MOD_TAG_FILE"; else rm -f "$MOD_TAG_FILE"; fi
+  modprobe "$MOD_NAME" || { err "Прежний модуль тоже не загрузился — dmesg | tail -20"; return 0; }
+  if bash -c "down=0
+$1
+exit \$down" >/dev/null 2>&1; then warn "Возвращена прежняя версия модуля — туннели работают на ней"
+  else err "Прежний модуль загружен, но поднялось не всё — Сервер → Починить"; fi
 }
 
 # ── Действия из меню ──────────────────────────────────────
@@ -553,7 +621,7 @@ mod_update_flow() {
   fi
   mod_install_tag "$tag" || return 1
   mod_autoload
-  if mod_loaded; then mod_reload || true; else modprobe "$MOD_NAME" 2>/dev/null || true; fi
+  if mod_loaded; then mod_reload || _mod_reload_soft; else modprobe "$MOD_NAME" 2>/dev/null || true; fi
 }
 
 # Модуль и tools разом: для 3.1 нужны оба — бот и панель предлагают одну кнопку.
@@ -759,10 +827,13 @@ mod_backups() { ls -1t "$MOD_BACKUP_DIR"/src-*.tar.gz 2>/dev/null || true; }
 
 mod_rollback() {  # архив из mod_backups
   [[ -f "$1" && "$1" == "$MOD_BACKUP_DIR"/src-*.tar.gz ]] || { err "Нет такой резервной копии"; return 1; }
+  # Нынешняя версия — тоже в копии: откат может оказаться хуже неё
+  if MOD_PREV_SRC=$(mod_backup_src); then MOD_PREV_TAG=$(cat "$MOD_TAG_FILE" 2>/dev/null)
+  else MOD_PREV_SRC=""; warn "Копия нынешней версии не записалась — вернуться к ней будет нельзя"; fi
   run_step "Возврат модуля из ${1##*/}" mod_restore_src "$1" || return 1
   rm -f "$MOD_TAG_FILE"
   ok "Модуль возвращён из резервной копии"
-  mod_reload || true
+  mod_reload || _mod_reload_soft
 }
 
 mod_pick_tag() {  # → тег в stdout

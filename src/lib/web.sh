@@ -340,6 +340,7 @@ web_access_set() {
   [[ "$mode" != ip ]] || web_conf_set WEB_ALLOW "$WEB_ACCESS_LIST" || return 1
   _web_fw_emit || true
   web_fw_run apply || warn "Файрвол: правило не встало — адреса проверяет сама панель"
+  if [[ "$mode" == all ]]; then fw_saved_forget "$WEB_FW_TAG"; fi
   log_info "веб-панель: доступ $mode${WEB_ACCESS_LIST:+ ($WEB_ACCESS_LIST)}"
   ok "Доступ к веб-панели: $(web_access_label)"
   [[ "$mode" == all ]] || info "Через VPN: $(web_vpn_url || echo 'адрес awg0, порт и путь панели')"
@@ -400,11 +401,13 @@ EOF
 }
 
 web_restart() {
-  local i
+  local i n=0
   systemctl enable "$WEB_UNIT" &>/dev/null || true
   systemctl restart "$WEB_UNIT" || true
-  for (( i = 0; i < 8; i++ )); do sleep 1; web_active && break; done
-  if web_active; then ok "Веб-панель работает"
+  # Служба (Type=simple) active с первой же секунды, даже если тут же упадёт на
+  # старте: «работает» — когда продержалась три секунды подряд
+  for (( i = 0; i < 10 && n < 3; i++ )); do sleep 1; if web_active; then n=$((n + 1)); else n=0; fi; done
+  if (( n >= 3 )); then ok "Веб-панель работает"
   else err "Веб-панель не запустилась: journalctl -u ${WEB_UNIT%.service} -n 30"; return 1; fi
 }
 
@@ -507,6 +510,7 @@ web_remove() {
   fi
   remove_unit "$WEB_UNIT" "$WEB_FW_UNIT"
   web_fw_run down
+  fw_saved_forget "$WEB_FW_TAG"
   rm -f "$WEB_FW_SCRIPT"
   rm -rf "$WEB_CONF" "$WEB_DIR" "$WEB_LOG"
   ufw_delete_comment awg-web

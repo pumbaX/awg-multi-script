@@ -21,24 +21,38 @@ share_config() {  # файл [qr]
 }
 
 # Добавляет клиента в awg0.conf и в работающий интерфейс, пишет его конфиг.
-# Мимикрия берётся из I_LINES/MIMICRY. $5 — срок действия (unix-время), пусто — бессрочно.
-client_add() {
-  local name="$1" addr="$2" dns="$3" mtu="$4" expire="${5:-}" priv pub psk size ent=""
+# Мимикрия берётся из I_LINES/MIMICRY. $2 — адрес, пусто — первый свободный;
+# $5 — срок действия (unix-время), пусто — бессрочно. Адрес клиента — в
+# CLIENT_ADDR. Имя и адрес сверяются уже под замком: пока админ отвечал на
+# вопросы, их мог занять бот. Сначала файл клиента, потом сервер: не
+# записалось — на сервере ничего не осталось.
+CLIENT_ADDR=""
+client_add() { op_locked _client_add "$@"; }
+_client_add() {
+  local name="$1" addr="$2" dns="$3" mtu="$4" expire="${5:-}" priv pub psk f ent=""
+  _name_free "$name" || { err "Имя $name занято или недопустимо"; return 1; }
+  addr=$(free_client_ip "$addr") || { err "Адрес ${2:-клиента} занят или не из подсети сервера"; return 1; }
+  CLIENT_ADDR="$addr"
   priv=$(awg genkey) && pub=$(awg pubkey <<< "$priv") && psk=$(awg genpsk) || return 1
-  size=$(stat -c%s "$SERVER_CONF")
   client_new_entry
   [[ -n "$_ENTRY_NEW" ]] && ent="# entry=$_ENTRY_NEW"$'\n'
-  printf '\n[Peer]\n# %s\n# mimicry=%s\n%sPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s\n' \
-    "$name" "$(mimicry_tag)" "$ent" "$pub" "$psk" "$addr" >> "$SERVER_CONF"
-  if iface_up && ! awg set "$AWG_IF" peer "$pub" preshared-key <(printf '%s\n' "$psk") allowed-ips "$addr"; then
-    truncate -s "$size" "$SERVER_CONF"
-    err "Ядро не приняло пира — запись откатана"
+  # Срок — сразу в записи пира: отдельной правкой он мог не дописаться, и
+  # временный клиент становился бессрочным
+  [[ -n "$expire" ]] && { expire_install; ent+="# expires=$expire"$'\n'; }
+  f=$(client_file "$name")
+  write_client_conf "$f" "$priv" "$addr" "$psk" "$dns" "$mtu" "$_ENTRY_NEW_ADDR" \
+    || { rm -f "$f"; err "Конфиг клиента не записан — клиент не создан"; return 1; }
+  if ! { cat "$SERVER_CONF" && printf '\n[Peer]\n# %s\n# mimicry=%s\n%sPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s\n' \
+      "$name" "$(mimicry_tag)" "$ent" "$pub" "$psk" "$addr"; } | write_file "$SERVER_CONF" 600; then
+    rm -f "$f"
+    err "$SERVER_CONF не записан — клиент не создан"
     return 1
   fi
-  write_client_conf "$(client_file "$name")" "$priv" "$addr" "$psk" "$dns" "$mtu" "$_ENTRY_NEW_ADDR" || return 1
-  if [[ -n "$expire" ]]; then
-    expire_install
-    py expire-set "$SERVER_CONF" "$name" "$expire"
+  if iface_up && ! awg set "$AWG_IF" peer "$pub" preshared-key <(printf '%s\n' "$psk") allowed-ips "$addr"; then
+    py peer-del "$SERVER_CONF" "$pub" >/dev/null
+    rm -f "$f"
+    err "Ядро не приняло пира — запись откатана"
+    return 1
   fi
   # Exit-ноды «для выбранных» с выходом новых «общий выход» — клиент сразу там
   exits_new_client "${addr%%/*}"
@@ -46,7 +60,8 @@ client_add() {
 }
 
 # Удаляет пира по ключу: из конфига, из ядра, файл клиента и списки туннелей.
-client_delete() {
+client_delete() { op_locked _client_delete "$@"; }
+_client_delete() {
   local pub="$1" name ip
   # У заблокированного в AllowedIPs заглушка 127.0.0.2, настоящий адрес — в
   # orig_ips: иначе его строки в туннелях и ip rule оставались, а адрес
@@ -54,7 +69,8 @@ client_delete() {
   ip=$(clients_tsv | awk -F'\t' -v k="$pub" '$2 == k {split($5 != "" ? $5 : $3, a, "/"); print a[1]; exit}')
   name=$(py peer-del "$SERVER_CONF" "$pub") || return 1
   iface_up && awg set "$AWG_IF" peer "$pub" remove 2>/dev/null
-  [[ -n "$name" ]] && rm -f "$CLIENT_DIR/${name}_awg2.conf" "$CLIENT_DIR/${name}_awg3.conf"
+  # Вместе с копиями .bak прежней мимикрии: в них тот же приватный ключ
+  [[ -n "$name" ]] && rm -f "$CLIENT_DIR/${name}"_awg[23].conf{,.bak.*}
   rm -f "$EXPIRE_STATE_DIR/warn1h_${pub//[^A-Za-z0-9]/_}"
   [[ -n "$ip" ]] && tunnel_peers_forget "$ip"
   # Полоса скорости удалённого не должна достаться новому клиенту с тем же адресом
@@ -64,11 +80,12 @@ client_delete() {
 }
 
 # ── Ядра операций (без вопросов: меню, командная строка и бот) ──
-client_pub() { clients_tsv | awk -F'\t' -v n="$1" '$1 == n {print $2; exit}'; }
+client_pub() { clients_tsv | awk -F'\t' -v n="$1" '$1 == (n "") {print $2; exit}'; }
 
 # client_create ИМЯ [СРОК] [МИМИКРИЯ] [DNS] [MTU]
 # МИМИКРИЯ — строка mimicry_from_spec, по умолчанию «как у сервера».
-client_create() {
+client_create() { op_locked _client_create "$@"; }
+_client_create() {
   local name="$1" expire="${2:-}" spec="${3:-server}" dns="${4:-1.1.1.1, 1.0.0.1}" mtu="${5:-}" addr
   server_exists || { err "Сервер не создан"; return 1; }
   _name_free "$name" || { err "Имя $name занято или недопустимо (латиница, цифры, _ -, до 32)"; return 1; }
@@ -89,13 +106,17 @@ client_remove() {  # имя
   client_delete "$pub"
 }
 
-client_rename() {  # старое новое
-  local old="$1" new="$2" pub f
+client_rename() { op_locked _client_rename "$@"; }
+_client_rename() {  # старое новое
+  local old="$1" new="$2" pub f b
   pub=$(client_pub "$old")
   [[ -n "$pub" ]] || { err "Клиента $old нет"; return 1; }
   _name_free "$new" || { err "Имя $new занято или недопустимо"; return 1; }
   py peer-rename "$SERVER_CONF" "$pub" "$new" || return 1
   f=$(client_file "$old")
+  for b in "$f".bak.*; do
+    [[ -f "$b" ]] && mv -f "$b" "$CLIENT_DIR/${new}$(client_suffix).conf.bak.${b##*.bak.}"
+  done
   [[ -f "$f" ]] && mv -f "$f" "$CLIENT_DIR/${new}$(client_suffix).conf"
   log_info "клиент переименован: $old → $new"
   ok "Переименован: $old → $new"
@@ -114,13 +135,24 @@ client_no_conf() {  # имя
 # Перевыпуск: новый ключ клиенту, адрес, сроки, лимиты, скорость и маршруты —
 # прежние. Старый конфиг перестаёт работать. Для перенесённых из Amnezia —
 # способ получить конфиг и QR в Тулзе.
-client_reissue() {  # имя
-  local name="$1" old priv pub psk addr
+client_reissue() { op_locked _client_reissue "$@"; }
+_client_reissue() {  # имя
+  local name="$1" old priv pub psk addr f
   old=$(client_pub "$name")
   [[ -n "$old" ]] || { err "Клиента $name нет"; return 1; }
   priv=$(awg genkey) && pub=$(awg pubkey <<< "$priv") && psk=$(awg genpsk) || return 1
-  addr=$(py peer-rekey "$SERVER_CONF" "$old" "$pub" "$psk") || return 1
-  addr="${addr%%,*}"
+  # Новый конфиг — рядом и до смены ключа на сервере: не записался — у клиента
+  # остаётся рабочий старый
+  mimicry_from_spec server || return 1
+  addr=$(clients_tsv | awk -F'\t' -v k="$old" '$2 == k {split($5 != "" ? $5 : $3, a, ","); print a[1]; exit}')
+  f=$(client_file "$name")
+  if ! write_client_conf "$f.new" "$priv" "$addr" "$psk" "1.1.1.1, 1.0.0.1" "$(conf_iface_get MTU)" \
+       "$(client_endpoint "$name")" || ! py peer-rekey "$SERVER_CONF" "$old" "$pub" "$psk" >/dev/null; then
+    rm -f "$f.new"
+    err "Новый конфиг $name не записан — прежний продолжает работать"
+    return 1
+  fi
+  mv -f "$f.new" "$f" || { err "Новый конфиг $name остался в $f.new"; return 1; }
   if iface_up; then
     awg set "$AWG_IF" peer "$old" remove 2>/dev/null
     awg set "$AWG_IF" peer "$pub" preshared-key <(printf '%s\n' "$psk") \
@@ -129,9 +161,6 @@ client_reissue() {  # имя
   fi
   [[ -f "$TRAFFIC_DB" ]] && { py traffic-rekey "$TRAFFIC_DB" "$old" "$pub" || warn "Счётчики трафика начнутся заново"; }
   rm -f "$EXPIRE_STATE_DIR/warn1h_${old//[^A-Za-z0-9]/_}"
-  mimicry_from_spec server || return 1
-  write_client_conf "$(client_file "$name")" "$priv" "$addr" "$psk" "1.1.1.1, 1.0.0.1" "$(conf_iface_get MTU)" \
-    "$(client_endpoint "$name")" || return 1
   peer_meta_set "$name" mimicry "$(mimicry_tag)" || true
   log_info "клиент перевыпущен: $name"
   ok "Новый конфиг $name: $(client_file "$name")"
@@ -139,22 +168,25 @@ client_reissue() {  # имя
 }
 
 # Мимикрия выданного клиента: меняются только его I1-I5 — сервер их не видит.
-client_set_mimicry() {  # имя строка
+client_set_mimicry() { op_locked _client_set_mimicry "$@"; }
+_client_set_mimicry() {  # имя строка
   [[ -f "$(client_file "$1")" ]] || { client_no_conf "$1"; return 1; }
   mimicry_from_spec "$2" && _client_write_mimicry "$1"
 }
 
+client_write_mimicry() { op_locked _client_write_mimicry "$@"; }
 _client_write_mimicry() {  # имя — записать текущие I_LINES
   local name="$1" f
   f=$(client_file "$name")
-  cp -a "$f" "$f.bak.$(date +%s)"
+  cp -a "$f" "$f.bak.$(date +%s)" && _keep_last 3 "$f".bak.*
   i_lines_block | py i-replace "$f" || return 1
   peer_meta_set "$name" mimicry "$(mimicry_tag)" || warn "Метку в awg0.conf обновить не удалось"
   ok "Мимикрия $name: $(mimicry_tag), пакетов: ${#I_LINES[@]}"
   warn "Клиенту нужен новый конфиг"
 }
 
-client_expire_set() {  # имя unix-время
+client_expire_set() { op_locked _client_expire_set "$@"; }
+_client_expire_set() {  # имя unix-время
   [[ "$2" =~ ^[0-9]+$ ]] && (( $2 > $(date +%s) + 60 )) || { err "Срок должен быть в будущем"; return 1; }
   client_exists "$1" || { err "Клиента $1 нет"; return 1; }
   expire_install
@@ -176,7 +208,8 @@ client_expire_set() {  # имя unix-время
 }
 
 # Снять срок; заблокированный клиент получает прежний адрес.
-client_expire_clear() {
+client_expire_clear() { op_locked _client_expire_clear "$@"; }
+_client_expire_clear() {
   local r
   client_exists "$1" || { err "Клиента $1 нет"; return 1; }
   r=$(_expire_unblock "$1") || return 1
@@ -218,7 +251,8 @@ _expire_held() {  # имя причина
 
 # Лимит трафика: РАЗМЕР (50G, 500M) за месяц или всего; off — снять.
 # Применяется сразу: превысивший блокируется, уложившийся — разблокируется.
-client_limit_set() {  # имя размер|off [month|total]
+client_limit_set() { op_locked _client_limit_set "$@"; }
+_client_limit_set() {  # имя размер|off [month|total]
   local name="$1" size="$2" period="${3:-month}" v tr
   client_exists "$name" || { err "Клиента $name нет"; return 1; }
   [[ "$period" == month || "$period" == total ]] || { err "Период: month или total"; return 1; }
@@ -232,7 +266,8 @@ client_limit_set() {  # имя размер|off [month|total]
   else ok "Лимит $name: $v $([[ "$period" == month ]] && echo "в месяц" || echo "всего")"; fi
 }
 
-client_limit_reset() {  # имя
+client_limit_reset() { op_locked _client_limit_reset "$@"; }
+_client_limit_reset() {  # имя
   local tr
   client_exists "$1" || { err "Клиента $1 нет"; return 1; }
   tr=$(_traffic_snapshot) || return 1
@@ -253,10 +288,13 @@ limit_fmt() {  # метка limit (БАЙТ/период) использован
 # разблокируются сами в новом месяце или после смены лимита, за повреждённые
 # метки (meta) — после исправления метки; причину, которой этот awg2 не знает,
 # тоже не трогаем.
-clients_purge_blocked() {
-  local pub n=0
+clients_purge_blocked() { op_locked _clients_purge_blocked; }
+_clients_purge_blocked() {
+  local pub n=0 outs XRAY_OUTS_DEFER=1
+  outs=$(_xray_outs)
   while IFS= read -r pub; do client_delete "$pub" && n=$((n + 1)); done \
     < <(clients_tsv | awk -F'\t' '$5 != "" && $8 == "" {print $2}')
+  _xray_outs_apply "$outs" || true
   ok "Удалено с истёкшим сроком: $n"
 }
 
@@ -327,7 +365,7 @@ _client_mimicry() {
 
 do_add_client() {
   server_exists || { err "Сервер не создан"; return 1; }
-  local name addr ip expire base rnd
+  local name addr ip expire net rnd
   while true; do
     rnd=$(rand_client_name) || rnd=""
     read_line name "${C}  Имя клиента (латиница, цифры, _ -)${rnd:+; Enter — случайное ${rnd}}; 0 — отмена: ${N}"
@@ -337,18 +375,15 @@ do_add_client() {
     valid_client_name "$name" && warn "Клиент $name уже есть" || warn "Имя: латиница, цифры, _ и -, до 32 символов"
   done
   addr=$(free_client_ip) || { err "В подсети нет свободных адресов"; return 1; }
-  if ! ask_yes "  Адрес $addr? [Y/n]: " y; then
-    base=$(server_net); base="${base%.*}"
+  if ask_yes "  Адрес $addr? [Y/n]: " y; then
+    addr=""   # возьмётся при создании: этот могут занять, пока идут вопросы
+  else
+    net=$(server_net)
     while true; do
-      read_line ip "${C}  Адрес ${base}.N: ${N}"
-      ip="${ip%/32}"
+      read_line ip "${C}  Адрес из $net: ${N}"
       [[ -z "$ip" ]] && return 0
-      if [[ "$ip" =~ ^${base//./\\.}\.([0-9]+)$ ]] && (( BASH_REMATCH[1] >= 2 && BASH_REMATCH[1] <= 254 )) \
-         && ! clients_tsv | cut -f3,5 | tr '\t,' '\n\n' | grep -qx "$ip/32" \
-         && [[ "$ip" != "$(conf_iface_get Address | cut -d/ -f1)" ]]; then
-        addr="$ip/32"; break
-      fi
-      warn "Нужен свободный адрес ${base}.2-254"
+      addr=$(free_client_ip "$ip") && break
+      warn "Нужен свободный адрес из $net"
     done
   fi
   S_DNS="1.1.1.1, 1.0.0.1"
@@ -358,14 +393,14 @@ do_add_client() {
   expire=$(_ask_expire)
   client_add "$name" "$addr" "$S_DNS" "$MTU" "$expire" || return 1
   share_config "$(client_file "$name")"
-  success_box "Клиент $name: $addr"
+  success_box "Клиент $name: $CLIENT_ADDR"
   if [[ -n "$expire" ]]; then info "Срок действия: $(expire_fmt "$expire")"; fi
 }
 
 
 do_bulk_add() {
   server_exists || { err "Сервер не создан"; return 1; }
-  local c raw prefix count names=() n i addr expire created=0 part
+  local c raw prefix count names=() n i expire created=0 part
   local -a parts=()
   echo -e "  ${C}1)${N} Префикс + количество ${D}(user-001...)${N}"
   echo -e "  ${C}2)${N} Имена через запятую"
@@ -398,9 +433,9 @@ do_bulk_add() {
   expire=$(_ask_expire)
   ask_yes "  Создать клиентов: ${#names[@]}? [Y/n]: " y || return 0
   for n in "${names[@]}"; do
-    addr=$(free_client_ip) || { warn "Подсеть заполнена — стоп"; break; }
-    client_add "$n" "$addr" "$S_DNS" "$MTU" "$expire" || { warn "$n: не создан"; continue; }
-    echo -e "  ${G}+${N} $n → $addr"
+    free_client_ip >/dev/null || { warn "Подсеть заполнена — стоп"; break; }
+    client_add "$n" "" "$S_DNS" "$MTU" "$expire" || { warn "$n: не создан"; continue; }
+    echo -e "  ${G}+${N} $n → $CLIENT_ADDR"
     created=$((created + 1))
   done
   success_box "Создано клиентов: $created из ${#names[@]}"
@@ -426,7 +461,7 @@ _pick_client() {
 
 do_delete_client() {
   server_exists || { err "Сервер не создан"; return 1; }
-  local c raw n pubs=() names=() row pub
+  local c raw n pubs=() names=() row pub outs XRAY_OUTS_DEFER=1
   local -a parts=()
   echo -e "  ${C}1)${N} Одного по номеру"
   echo -e "  ${C}2)${N} Несколько по именам"
@@ -439,15 +474,17 @@ do_delete_client() {
     IFS=',' read -r -a parts <<< "$raw"
     for n in "${parts[@]}"; do
       n="${n// /}"; [[ -n "$n" ]] || continue
-      row=$(clients_tsv | awk -F'\t' -v n="$n" '$1 == n {print $2; exit}')
+      row=$(clients_tsv | awk -F'\t' -v n="$n" '$1 == (n "") {print $2; exit}')
       if [[ -n "$row" ]]; then names+=("$n"); pubs+=("$row"); else warn "Нет клиента: $n"; fi
     done
     (( ${#pubs[@]} )) || return 0
   fi
   warn "Будут удалены: ${names[*]:-без имени}"
   read_confirm "${R}  Подтверди удаление (введи yes): ${N}" || { info "Отменено"; return 0; }
-  cp -a "$SERVER_CONF" "${SERVER_CONF}.pre_delete.$(date +%s)"
+  conf_keep_copy pre_delete
+  outs=$(_xray_outs)
   for pub in "${pubs[@]}"; do client_delete "$pub" || true; done
+  _xray_outs_apply "$outs" || true
 }
 
 do_rename_client() {
@@ -512,7 +549,7 @@ do_list_clients() {
     echo -e "  ${W}$i) ${name:-без имени}${N}  ${D}$aip${N}"
     echo -e "     $st  ↑ $(fmt_bytes "${tx:-0}")  ↓ $(fmt_bytes "${rx:-0}")${ep:+  ${D}${ep%:*}${N}}"
     IFS='|' read -r lim per used month today by <<< "${tl[x$name]:-0|||0|0|}"
-    (( ${month:-0} )) && echo -e "     ${D}за месяц $(fmt_bytes "$month"), сегодня $(fmt_bytes "${today:-0}")${N}"
+    [[ "$month" =~ ^[1-9][0-9]*$ ]] && echo -e "     ${D}за месяц $(fmt_bytes "$month"), сегодня $(fmt_bytes "${today:-0}")${N}"
     if [[ "$by" == meta ]]; then echo -e "     ${R}заблокирован: повреждена метка срока или лимита — задай заново${N}"
     elif [[ "$by" == traffic ]]; then echo -e "     ${R}заблокирован: исчерпан лимит — $(limit_fmt "$lim/$per" "$used")${N}"
     elif [[ "${lim:-0}" != 0 ]]; then echo -e "     ${D}лимит: $(limit_fmt "$lim/$per" "$used")${N}"; fi
@@ -545,7 +582,7 @@ do_change_mimicry() {
     choose_cps_domain
     mimicry_generate
   fi
-  _client_write_mimicry "$name" || return 1
+  client_write_mimicry "$name" || return 1
   share_config "$f"
 }
 

@@ -74,6 +74,9 @@ _api_wants_stdin() {
     # С номером подписки (xray sub 2 set) — те же слова на одно дальше
     "xray sub") local w=("${@:3}"); [[ "${w[0]:-}" =~ ^[1-9]$ ]] && w=("${w[@]:1}")
                 [[ "${w[0]:-}" == set || "${w[0]:-}" == skip || "${w[0]:-} ${w[1]:-}" == "app custom" ]] ;;
+    # Секреты «-»: значение — первой строкой stdin (_api_secret)
+    "warp license"|"xray add") [[ "${3:-}" == - ]] ;;
+    "bot proxy") [[ "${3:-} ${4:-}" == "set -" ]] ;;
     *) return 1 ;;
   esac
 }
@@ -81,6 +84,16 @@ _api_stdin() {
   (( API_STDIN_READ )) && return 0
   API_STDIN_READ=1
   [[ -t 4 ]] || cat <&4 > "$API_IN"
+}
+# Секрет команды → REPLY: аргументом (как раньше) или, если он «-», — первой
+# строкой stdin: аргументы видны всем в списке процессов, пока awg2 работает
+_api_secret() {
+  REPLY="${1:-}"
+  [[ "$REPLY" == - ]] || return 0
+  REPLY=""
+  _api_stdin
+  IFS= read -r REPLY < "$API_IN" || true
+  REPLY="${REPLY%$'\r'}"
 }
 
 # «up» — работает, «off» — настроен и выключен, «none» — не настроен.
@@ -160,7 +173,7 @@ _api_status() {
     _kv tunnels.xray "$(_api_tun xray_is_up "$XRAY_CONF")"
     # Для оповещений бота: Xray включён, а не работает (down|notraffic)
     if [[ -f "$XRAY_STATE" ]]; then
-      _kv tunnels.xray_fail "$(xray_fail)"; _kv tunnels.xray_block:b "$(_b tunfail_block xray)"
+      _kv tunnels.xray_fail "$(xray_fail)"; _kv tunnels.xray_why "$(xray_fail_why)"; _kv tunnels.xray_block:b "$(_b tunfail_block xray)"
     fi
     _kv tunnels.tun2socks "$(_api_tun t2s_is_up "$T2S_CONF")"
     _kv tunnels.exits "$(_api_tun exits_is_up "$EXITS_DIR"/awg-exit-*.conf)"
@@ -328,7 +341,7 @@ _api_clients() {
 # clients del a,b,c — как «Удалить → Несколько по именам» в меню: копия
 # awg0.conf рядом, затем по одному. data — список удалённых.
 _api_clients_del() {
-  local n pub names=() gone=() parts=()
+  local n pub names=() gone=() parts=() outs XRAY_OUTS_DEFER=1
   [[ -n "${1:-}" ]] || { _api_usage "clients del ИМЯ,ИМЯ..."; return; }
   server_exists || { err "Сервер не создан"; return 1; }
   IFS=',' read -r -a parts <<< "$1"
@@ -336,12 +349,14 @@ _api_clients_del() {
     n="${n// /}"
     [[ -n "$n" ]] && names+=("$n")
   done
-  cp -a "$SERVER_CONF" "${SERVER_CONF}.pre_delete.$(date +%s)"
+  conf_keep_copy pre_delete
+  outs=$(_xray_outs)
   for n in "${names[@]}"; do
     pub=$(client_pub "$n")
     if [[ -z "$pub" ]]; then warn "Нет клиента: $n"; continue; fi
     client_delete "$pub" && gone+=("$n")
   done
+  _xray_outs_apply "$outs" || true
   printf '%s\n' "${gone[@]}" | api_list
   (( ${#gone[@]} )) || { err "Никого не удалил"; return 1; }
 }
@@ -402,7 +417,7 @@ _api_clients_bulk() {
   for n in "${names[@]}"; do
     addr=$(free_client_ip) || { warn "Подсеть заполнена — стоп"; break; }
     client_add "$n" "$addr" "$_O_DNS" "$_O_MTU" "$_O_EXPIRE" || { warn "$n: не создан"; continue; }
-    ok "$n → $addr"
+    ok "$n → $CLIENT_ADDR"
     created+=("$n")
   done
   printf '%s\n' "${created[@]}" | api_list
@@ -516,7 +531,7 @@ _api_diag() {
       # err пишет в stdout: при отказе он в rows — вернуть его в журнал
       if ! rows=$(diag_route "$2" "$3"); then printf '%s\n' "$rows"; return 1; fi
       { _kv client "$2"; _kv input "$3"
-        _kv ip "$(clients_name_ip | awk -F'|' -v n="$2" '$1 == n {print $2; exit}')"
+        _kv ip "$(clients_name_ip | awk -F'|' -v n="$2" '$1 == (n "") {print $2; exit}')"
         printf '%s\n' "$rows" | _kvr rows ip kind dev note; } | api_obj ;;
     *) _api_usage "diag status|domains world|ru|sniff-list|sniff ИМЯ|dpi-hint|route КЛИЕНТ АДРЕС" ;;
   esac
@@ -583,6 +598,8 @@ _api_tunnels() {
       _api_ro_prefetch units
       { _kv warp "$(_api_tun warp_is_up "$WARP_CONF" "$USQUE_CONF")"
         _kv xray "$(_api_tun xray_is_up "$XRAY_CONF")"
+        # Включён, но лежит: переключатель не «выключен» — его ещё надо уметь выключить
+        _kv warp_failed:b "$(_b warp_failed)"; _kv xray_failed:b "$(_b xray_failed)"
         _kv tun2socks "$(_api_tun t2s_is_up "$T2S_CONF")"
         _kv exits "$(_api_tun exits_is_up "$EXITS_DIR"/awg-exit-*.conf)"
         _kv cascade:n "$(cascade_count)"
@@ -632,7 +649,7 @@ _api_warp() {
       _api_ro_prefetch units
       # Подпись страны — в этой оболочке: её же спросит текстовый журнал
       [[ -s "$WARP_SCOUT_COUNTRY" ]] && cc_label "$(cat "$WARP_SCOUT_COUNTRY" 2>/dev/null)" >/dev/null
-      { _kv backend "$be"; _kv up:b "$(_b warp_is_up)"
+      { _kv backend "$be"; _kv up:b "$(_b warp_is_up)"; _kv enabled:b "$(_b test -f "$WARP_STATE")"
         _kv configured:b "$(_b warp_configured)"
         _kv failed:b "$(_b test -f "$WARP_STATE.failed")"
         _kv health:b "$(_b unit_active awg-warp-healthcheck.timer)"
@@ -653,7 +670,7 @@ _api_warp() {
     install) if [[ "$be" == wg ]]; then warp_wg_install; else warp_usque_install; fi ;;
     up) warp_up ;;
     down) warp_down ;;
-    restart) warp_down quiet; warp_up ;;
+    restart) warp_restart ;;
     # Для уведомлений бота: отвечает ли поднятый warp0. С health-check
     # проверяет он сам — тогда без пинга, кроме «probe ping» (бот ждёт конца
     # сбоя); failover — клиентов увёл health-check
@@ -669,9 +686,10 @@ _api_warp() {
         *) _api_usage "warp health on|off" ;;
       esac ;;
     license)
-      [[ -n "${1:-}" ]] || { _api_usage "warp license КЛЮЧ"; return; }
+      _api_secret "${1:-}"
+      [[ -n "$REPLY" ]] || { _api_usage "warp license КЛЮЧ|- (- — ключ через stdin)"; return; }
       [[ "$be" == wg ]] || { err "Warp+ — только для бэкенда wg"; return 1; }
-      warp_license_set "$1" ;;
+      warp_license_set "$REPLY" ;;
     import)
       [[ "$be" == wg ]] || { err "Импорт профиля — только для бэкенда wg"; return 1; }
       _api_stdin
@@ -700,7 +718,7 @@ _api_xray() {
       # Конфиг — один Python на весь статус (и на текстовый журнал после него)
       _api_ro_prefetch clients; _xray_facts
       if xray_installed; then inst=1 bal=$_XF_BAL main=$_XF_MAIN obs=$_XF_OBS outs=("${_XF_OUTS[@]}"); fi
-      { _kv installed:b "$inst"; _kv up:b "$(_b xray_is_up)"
+      { _kv installed:b "$inst"; _kv up:b "$(_b xray_is_up)"; _kv enabled:b "$(_b test -f "$XRAY_STATE")"
         _kv version "$(xray_version)"
         _kv mode "$(xray_state_get tun_mode)"
         printf '%s\n' "${_XF_TAGS[@]}" | _kvl tags
@@ -709,7 +727,7 @@ _api_xray() {
         xray_client_outs | tr '|' '\t' | _kvr clients name ip out
         # Выходы для карточек: протокол, защита, транспорт, адрес
         printf '%s\n' "${outs[@]}" | _kvr outs tag proto sec net host port:n name ms:n tcp:n at:n
-        _kv ru:b "$(_b xray_ru_on)"; _kv fail "$(xray_fail)"; _kv sub:b "$(_b xray_sub_any)"
+        _kv ru:b "$(_b xray_ru_on)"; _kv fail "$(xray_fail)"; _kv why "$(xray_fail_why)"; _kv sub:b "$(_b xray_sub_any)"
         _kv sub_name "$(xray_sub_on && xray_sub_name)"
         # Подписки: номер, начало тегов её серверов, название — группы на экранах
         local sid
@@ -726,8 +744,9 @@ _api_xray() {
       { _kv up:b "$up"; _kv ok:b "$ok"; _kv why "$why"; } | api_obj ;;
     install) xray_install update ;;
     add)
-      [[ -n "${1:-}" ]] || { _api_usage "xray add ССЫЛКА"; return; }
-      xray_add_link "$1" ;;
+      _api_secret "${1:-}"
+      [[ -n "$REPLY" ]] || { _api_usage "xray add ССЫЛКА|- (- — ссылка через stdin)"; return; }
+      xray_add_link "$REPLY" ;;
     del)
       [[ -n "${1:-}" ]] || { _api_usage "xray del ТЕГ"; return; }
       xray_del_tag "$1" ;;
@@ -1198,8 +1217,9 @@ _api_bot() {
             printf '%s\t%s\t%s\n' "${line%%|*}" "${line#*|}" "$([[ "$line" == *"НЕ отвечает" ]] && echo 0 || echo 1)"
           done < <(_bot_proxy_candidates) | api_rows url label ok:b ;;
         set)
-          [[ -n "${2:-}" ]] || { _api_usage "bot proxy set URL [force]"; return; }
-          bot_proxy_set "$2" "${3:-}" ;;
+          _api_secret "${2:-}"
+          [[ -n "$REPLY" ]] || { _api_usage "bot proxy set URL|- [force] (- — адрес через stdin)"; return; }
+          bot_proxy_set "$REPLY" "${3:-}" ;;
         clear) bot_proxy_set "" ;;
         *) _api_usage "bot proxy get|check|candidates|set URL [force]|clear" ;;
       esac ;;
@@ -1449,11 +1469,11 @@ _api_job_start() {
   if _api_wants_stdin "$@"; then _api_stdin; cp "$API_IN" "$dir/stdin"; fi
   : > "$dir/log"
   unit=$(_api_job_unit "$id")
-  { _kv id "$id"; _kv cmd "$*"; _kv started:n "$(date +%s)"; _kv unit "$unit"
+  { _kv id "$id"; _kv cmd "$(_api_shown "$@")"; _kv started:n "$(date +%s)"; _kv unit "$unit"
     _kv cancel:b "$(_b _api_job_cancellable "$@")"; } | py json-kv > "$dir/meta.json"
   [[ -n "${AWG2_UPDATE_CHANNEL:-}" ]] && envs+=("--setenv=AWG2_UPDATE_CHANNEL=$AWG2_UPDATE_CHANNEL")
   if command -v systemd-run &>/dev/null \
-     && systemd-run --unit="$unit" --collect --quiet --description="awg2: $*" ${envs[@]+"${envs[@]}"} \
+     && systemd-run --unit="$unit" --collect --quiet --description="awg2: $(_api_shown "$@")" ${envs[@]+"${envs[@]}"} \
           "$API_SELF" api job run "$id" &>/dev/null; then
     :
   else
@@ -1462,7 +1482,7 @@ _api_job_start() {
     echo "$!" > "$dir/pid"
   fi
   { _kv id "$id"; _kv unit "$unit"; _kv cancel:b "$(_b _api_job_cancellable "$@")"; } | api_obj
-  ok "Задача $id: $*"
+  ok "Задача $id: $(_api_shown "$@")"
 }
 
 # Задачи, которые можно прервать без вреда: поиск и диагностика ничего не
@@ -1514,8 +1534,19 @@ _api_job_active() {  # id → 0, если задача ещё выполняет
   fi
 }
 
+# Задача не запустилась (или убита до старта) — её stdin с паролем бэкапа не
+# должен ждать общей чистки. Минута — на запуск юнита.
+_api_jobs_forget_stdin() {
+  local f id
+  while IFS= read -r f; do
+    id="${f%/stdin}"; id="${id##*/}"
+    _api_job_active "$id" || rm -f "$f"
+  done < <(find "$API_JOBS" -mindepth 2 -maxdepth 2 -name stdin -mmin +1 2>/dev/null)
+}
+
 _api_job() {
   local a="${1:-}" id="${2:-}" active=() d
+  [[ "$a" == start || "$a" == status || "$a" == list ]] && _api_jobs_forget_stdin
   case "$a" in
     start) shift; _api_job_start "$@" ;;
     status)
@@ -1667,6 +1698,7 @@ _api_readonly() {
 _api_lock() {
   local wait="${API_LOCK_WAIT:-20}" holder
   mkdir -p "$STATE_DIR" || { err "Не удалось создать каталог блокировки API"; return 73; }
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
   exec 8>>"$API_LOCK" || { err "Не удалось открыть файл блокировки API"; return 73; }
   # Занято — сказать, чего ждём: задача иначе молча стоит на «запускаю…»,
   # пока не закончится прошлая (поиск WARP идёт минуты)
@@ -1680,14 +1712,18 @@ _api_lock() {
     err "Идёт другая операция${holder:+ ($holder)} — повтори, когда она закончится"
     return 75
   fi
-  printf '%s\n' "$*" > "$API_LOCK.info" 2>/dev/null || true
+  OP_LOCKED=1
+  # Последняя команда видна только root: umask 022 сделал бы файл общим
+  rm -f "$API_LOCK.info"
+  ( umask 077; printf '%s\n' "$*" > "$API_LOCK.info" ) 2>/dev/null || true
 }
 
 api_dispatch() {
   local cmd="${1:-help}"
   shift || true
   case "$cmd" in
-    version) { _kv version "$VERSION_SHOW"; _kv api:n "$API_VERSION"; _kv channel "$UPDATE_CHANNEL"
+    # secret_stdin — секреты принимаются через stdin («-», _api_secret): бот и панель смотрят сюда
+    version) { _kv version "$VERSION_SHOW"; _kv api:n "$API_VERSION"; _kv secret_stdin:b 1; _kv channel "$UPDATE_CHANNEL"
                _kv update "$(update_available || true)"; } | api_obj ;;
     status) _api_status ;;
     server) _api_server "$@" ;;
@@ -1744,8 +1780,19 @@ _api_job_prepare() {
   API_LOCK_WAIT=3600
 }
 
+# Команда для журнала, очереди и описания юнита: у разделов, где аргументом
+# бывает секрет (ссылка выхода, пароль прокси, ключ WARP+), — только два слова.
+_api_shown() {  # команда [аргументы]
+  case "$1 ${2:-}" in
+    "server params"*) echo "server params ${3:-}" ;;
+    clients*|client*|server*|module*|backup*|tunnels*|traffic*|entry*|cascade*|update*|antiscan*|vkblock*|\
+      rublock*|smtpblock*|rudirect*|uninstall*|amnezia*|dns*|country*|"xray sub"|"xray check") echo "$*" ;;
+    *) echo "$1${2:+ $2}" ;;
+  esac
+}
+
 api_main() {
-  local rc=0 envelope
+  local rc=0 envelope shown
   AUTO_MODE=1 API_MODE=1
   API_SELF=$(readlink -f "$0")
   API_JOBS="$STATE_DIR/jobs" API_LOCK="$STATE_DIR/api.lock"
@@ -1786,9 +1833,10 @@ api_main() {
       API_RO=1
       api_dispatch "${API_ARGS[@]}" || rc=$?
     else
-      _api_lock "${API_ARGS[*]}" || rc=$?
+      shown=$(_api_shown "${API_ARGS[@]}")
+      _api_lock "$shown" || rc=$?
       (( rc )) || { api_dispatch "${API_ARGS[@]}" || rc=$?; }
-      log_info "api: ${API_ARGS[*]} → $rc"
+      log_info "api: $shown → $rc"
     fi
   fi
   exec 1>&3 3>&- 4<&-

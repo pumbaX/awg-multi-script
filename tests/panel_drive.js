@@ -1879,6 +1879,20 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
     await page.waitForSelector("text=Клиентов");
     await shot("45-restore");
   });
+  await step("восстановление не запустилось (awg2 занят) — файл остаётся: «Назад» ведёт к нему, в «Бэкапах» — «Продолжить»", async () => {
+    await page.route(/api\/job$/, (r) => r.fulfill({ status: 200, contentType: "application/json",
+      body: JSON.stringify({ ok: false, rc: 75, error: "Идёт другая операция" }) }));
+    try {
+      await page.click("button:has-text('Восстановить')");
+      await page.waitForSelector(".jobhead .pill.bad");
+    } finally { await page.unroute(/api\/job$/); }
+    await page.click("button:has-text('Назад')");
+    await page.waitForSelector("[data-name=backup-inspect] >> text=Клиентов");
+    await page.evaluate(() => { location.hash = "/backup"; });
+    await page.waitForSelector("#app:not(.reloading) [data-name=backup-resume]");
+    await page.click("[data-name=backup-resume] .item");
+    await page.waitForSelector("[data-name=backup-inspect] >> text=Клиентов");
+  });
   await step("восстановление", async () => {
     await page.click("button:has-text('Восстановить')");
     await page.waitForSelector("h1:has-text('Восстановление из бэкапа') + .jobhead .pill.ok", { timeout: 90000 });
@@ -2495,6 +2509,59 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
     await page.click("button:has-text('Найти на сервере')");
     await page.waitForSelector(".card.empty, .item >> nth=0", { timeout: 60000 });
     await shot("55-proxy");
+  });
+  await step("прокси: awg2 занят — просто ошибка; «всё равно» — только когда не ответила сама проверка", async () => {
+    await nav("/bot/proxy", "input");
+    let rc = 75, sent = 0;
+    await page.route(/api\/call$/, (r) => {
+      if (!/"proxy","set"/.test(r.request().postData() || "")) return r.continue();
+      sent++;
+      return r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: false, rc,
+        error: rc === 5 ? "Через socks5://***@1.2.3.4:1 Telegram не отвечает — не сохраняю" : "Идёт другая операция" }) });
+    });
+    const asked = () => page.evaluate(() => window.__log.filter((l) => /^confirm:.*всё равно/s.test(l)).length);
+    try {
+      await page.evaluate(() => { window.__sc = Telegram.WebApp.showConfirm;
+        Telegram.WebApp.showConfirm = (t, cb) => { window.__log.push("confirm:" + t); cb(false); }; });
+      const was = await asked();
+      await page.fill("input", "socks5://u:p@1.2.3.4:1");
+      await expectAlert("Идёт другая операция", () => page.click("button:has-text('Сохранить')"));
+      if (await asked() !== was) throw new Error("занятый awg2 — а предложено сохранить без проверки");
+      rc = 5;
+      await expectAlert("не отвечает", () => page.click("button:has-text('Сохранить')"));
+      if (await asked() !== was + 1 || sent !== 2) throw new Error(`вопросов ${await asked() - was}, запросов ${sent}`);
+    } finally {
+      await page.evaluate(() => { Telegram.WebApp.showConfirm = window.__sc; });
+      await page.unroute(/api\/call$/);
+    }
+  });
+  await step("окно Telegram не открылось (уже открыто другое, старый клиент) — вопрос и ошибка своим листом", async () => {
+    await page.evaluate(() => {
+      const w = Telegram.WebApp;
+      window.__sc = w.showConfirm; window.__sa = w.showAlert;
+      w.showConfirm = w.showAlert = () => { throw new Error("WebAppPopupOpened"); };
+      window.__res = [];
+      confirmTg("Перезапустить awg0?").then((v) => window.__res.push(v));
+    });
+    await page.click("[data-name=confirm] button:has-text('Да')");
+    await page.evaluate(() => { confirmTg("Ещё раз?").then((v) => window.__res.push(v)); });
+    await page.click("[data-name=confirm] button:has-text('Отмена')");
+    await page.waitForFunction(() => JSON.stringify(window.__res) === "[true,false]");
+    await page.evaluate(() => { fail(new Error("что-то сломалось")); });
+    await page.waitForSelector(".sheet:has-text('что-то сломалось')");
+    await page.click(".sheet button:has-text('Закрыть')");
+    await page.evaluate(() => { Telegram.WebApp.showConfirm = window.__sc; Telegram.WebApp.showAlert = window.__sa; });
+  });
+  await step("бот перезапустился, а открыт уже другой экран — ввод в форме цел", async () => {
+    await nav("/bot", "[data-name=bot]");
+    await page.evaluate(() => { botRestarting("прежний", "Перезапуск", true, typeof stay === "function" ? stay() : null); });
+    await page.evaluate(() => { location.hash = "/tunnels/cascade/add"; });
+    await page.waitForSelector("h1:has-text('роброс'), #app input >> nth=0");
+    await page.waitForTimeout(500);
+    await page.locator("#app input").first().fill("9999");
+    await toastSeen("Бот снова на связи");
+    await page.waitForTimeout(800);
+    if (await page.locator("#app input").first().inputValue() !== "9999") throw new Error("введённое стёрто");
   });
   await step("Mini App: сертификат на IP", async () => {
     await nav("/bot/app", "text=Сервер панели");

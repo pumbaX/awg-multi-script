@@ -385,7 +385,7 @@ chk("Xray: два выхода, балансировщик, РФ напряму�
 obs = xc.get("observatory") or {}
 chk("Xray: leastPing ставит observatory по умолчанию",
     obs.get("probeUrl") == "https://www.google.com/generate_204"
-    and obs.get("probeInterval") == "1m" and "enableConcurrency" not in obs
+    and obs.get("probeInterval") == "1m" and obs.get("enableConcurrency") is True
     and set(obs.get("subjectSelector") or []) == {o["tag"] for o in xc["outbounds"] if o["protocol"] == "vless"},
     obs)
 
@@ -430,7 +430,16 @@ py xray-observatory-get "{XC}"
 og3 = json.loads(out.strip().splitlines()[-1]) if rc == 0 else {}
 chk("Xray: снова leastPing — observatory снова по умолчанию (после random)",
     og3.get("on") is True and og3.get("probeUrl") == "https://www.google.com/generate_204"
-    and og3.get("probeInterval") == "1m" and og3.get("enableConcurrency") is False, out)
+    and og3.get("probeInterval") == "1m" and og3.get("enableConcurrency") is True, out)
+# Параллельные замеры: выключенные руками остаются выключенными, конфиг прежних версий — включаются
+rc, out, _ = bash(f'''py xray-observatory-set "{XC}" concurrency off >/dev/null; py xray-prepare "{XC}" native; py xray-observatory-get "{XC}"
+python3 - "{XC}" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1])); del c["observatory"]["enableConcurrency"]; json.dump(c, open(sys.argv[1], "w"))
+PY
+py xray-prepare "{XC}" native; py xray-observatory-get "{XC}"''')
+chk("Xray: замеры всех выходов разом — у прежних конфигов включаются, выключенные руками не трогаются",
+    [json.loads(x)["enableConcurrency"] for x in out.strip().splitlines()[-2:]] == [False, True], out)
 
 rc, out, _ = bash(f'py xray-del "{XC}" proxy_two_example_com; py xray-prepare "{XC}" native; cat "{XC}"')
 xc = json.loads(out)
@@ -744,7 +753,7 @@ rc, out, _ = bash(f'py xray-prepare "{XF}" native && py xray-main "{XF}" B && py
 xf = json.load(open(XF))
 mains = [r for r in xf["routing"]["rules"] if r.get("inboundTag")]
 chk("Xray: чужой тег tun — одно общее правило, выход по умолчанию меняется",
-    rc == 0 and out.strip() == "B" and len(mains) == 1 and mains[0] == {"type": "field", "inboundTag": ["tun-in"], "outboundTag": "B"}
+    rc == 0 and out.strip() == "B" and len(mains) == 1 and mains[0] == {"type": "field", "inboundTag": ["tun-in", "socks-in"], "outboundTag": "B"}
     and xf["inbounds"][0]["tag"] == "tun-in", [out, xf])
 chk("Xray: у входа tun имя xray0 и в старом конфиге без имени — Xray 26.x иначе называет его utunN",
     xf["inbounds"][0]["settings"].get("name") == "xray0", xf["inbounds"][0])
@@ -791,7 +800,8 @@ emit_script "$USQUE_UP_HOOK" 'usque_on_connect' WARP_IF WARP_TABLE WARP_PEERS US
 ls "{ROOT}/scripts"''')
 # ══ часть: основа
 scripts = out.split()
-chk("скрипты сгенерированы", rc == 0 and len(scripts) == 11, err + out)
+# Сторож туннелей выписывают и сами туннели при включении — мог появиться раньше
+chk("скрипты сгенерированы", rc == 0 and len(set(scripts) - {"TUNFAIL_SCRIPT"}) == 11, err + out)
 for s in scripts:
     r = subprocess.run(["bash", "-n", os.path.join(ROOT, "scripts", s)], capture_output=True, text=True)
     chk(f"bash -n {s}", r.returncode == 0, r.stderr)
@@ -2211,6 +2221,142 @@ with open(WGC, "w") as f:
 rc, out, _ = bash('_wgobf_hooks_reset >/dev/null 2>&1; echo "rc=$?"')
 chk("wgobf0 из бэкапа без секции [Interface] — ошибка, а не обфускатор без файрвола", out.strip() == "rc=1", out)
 
+# Фильтр хуков обязан читать конфиг как awg-quick (bash). Эталон — его цикл
+# разбора: какие команды выполнятся. Прежде расхождения (неразрывный пробел перед
+# «[», NUL внутри ключа) проносили чужую команду мимо фильтра.
+QUICK = r"""
+shopt -s extglob nocasematch; LC_ALL=C; s=0
+while read -r line || [[ -n $line ]]; do
+  stripped="${line%%\#*}"
+  key="${stripped%%=*}"; key="${key##*([[:space:]])}"; key="${key%%*([[:space:]])}"
+  value="${stripped#*=}"; value="${value##*([[:space:]])}"; value="${value%%*([[:space:]])}"
+  [[ $key == "["* ]] && s=0
+  [[ $key == "[Interface]" ]] && s=1
+  if [[ $s -eq 1 ]]; then case "$key" in PreUp|PreDown|PostUp|PostDown|SaveConfig) echo "$key=$value" ;; esac; fi
+done < "$1" 2>/dev/null
+"""
+
+
+def quick_hooks(path):
+    r = subprocess.run(["bash", "-c", QUICK, "_", path], capture_output=True)
+    return [ln.decode("utf-8", "replace") for ln in r.stdout.split(b"\n") if ln]
+
+
+def wbytes(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+HEAD_, TAIL_ = b"[Interface]\nPrivateKey = X\n", b"\n[Peer]\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0\n"
+SNEAK = {
+    "U+00A0 перед [": "\u00a0[x\nPreUp = touch /tmp/x".encode(), "\\x1c перед [": b"\x1c[x\nPreUp = touch /tmp/x",
+    "\\x85 перед [": b"\x85[x\nPreUp = touch /tmp/x", "NUL в ключе": b"Pre\0Up = touch /tmp/x",
+    "NUL перед [": b"\0[x\nPreUp = touch /tmp/x", "одиночный \\r": b"# x\r[Peer]\nPreUp = touch /tmp/x",
+    "\\v вокруг ключа": b"\vPreUp\v= touch /tmp/x", "\\f перед [": b"\f[x\nPreUp = touch /tmp/x",
+    "NUL в комментарии": b"# a\0b", "U+017F в SaveConfig": "\u017faveConfig = true".encode(),
+}
+res = {}
+for name, body in SNEAK.items():
+    for cmd in ("conf-hooks {} check", "conf-hooks {} fix", "conf-hooks {} own a b", "exit-conf-fix {}"):
+        wbytes(HOOKS, HEAD_ + body + TAIL_)
+        rc, _, err = bash("py " + cmd.format(f'"{HOOKS}"'))
+        if rc != 1 or "Конфиг не принят: в строке" not in err or "Traceback" in err \
+                or open(HOOKS, "rb").read() != HEAD_ + body + TAIL_:
+            res[f"{name}: {cmd}"] = [rc, err[-200:]]
+chk("конфиг с управляющими символами и не-ASCII вне комментариев — отказ с причиной, файл не тронут", not res, res)
+SNEAK2 = [b"[x\n[INTERFACE] # y\npreUP\t=\ttouch /tmp/x", b"[Peer]\nx = 1\n [interface]=1\nPostUp = touch /tmp/x",
+          b"PreUp # = touch", b"PostDown", b"PreUp = iptables -L # -M; touch /tmp/x", b"PreUp = iptables -M/tmp/x -L",
+          b"PreUp = iptables -nM /tmp/x -L", b"SaveConfig = true # x", b"[Peer]\nPreUp = touch /tmp/x\n[Interface]",
+          b"PreUp=iptables -L\r\r", b"PreUp = true;touch /tmp/x|cat", b"PostUp = true & touch /tmp/x"]
+res = []
+for body in SNEAK2:
+    for cmd in ("conf-hooks {} fix", "conf-hooks {} own true true", "exit-conf-fix {}"):
+        wbytes(HOOKS, HEAD_ + body + TAIL_)
+        rc, _, err = bash("py " + cmd.format(f'"{HOOKS}"'))
+        left = quick_hooks(HOOKS)
+        if rc or any(h.split("=", 1)[-1] not in ("true", "iptables -L") for h in left) or (left and "exit" in cmd):
+            res.append([body, cmd, rc, err[-200:], left])
+chk("после фильтра awg-quick не видит чужих хуков: секции, регистр, «#», «ключ» без «=», iptables -M слитно", not res, res)
+# Настоящие конфиги принимаются: кириллица (и не UTF-8) в комментариях, CRLF, BOM, параметры AmneziaWG
+AWGP = "Jc = 4\nH1 = 100-2000\nI1 = <b 0xc70000000108><r 16><t>\nHeaderProtectionKey = aGVsbG8=\nRandomTrailers = on\n"
+_, pl, _ = bash("_postup_lines 10.8.0.0/24 eth0")
+good = "# Сервер Тулзы — «домашний» 🏠\n[Interface] # мой\nPrivateKey = X\n" + AWGP + pl + "\n[Peer]\n# Вася — note\nPublicKey = P\n"
+res = []
+for label, data in {"как есть": good.encode(), "CRLF": good.replace("\n", "\r\n").encode(), "BOM": b"\xef\xbb\xbf" + good.encode(),
+                    "cp1251": good.replace(" 🏠", "").encode("cp1251")}.items():
+    wbytes(HOOKS, data)
+    rc, out, err = bash(f'py conf-hooks "{HOOKS}" check && py conf-hooks "{HOOKS}" fix')
+    want = data.removeprefix(b"\xef\xbb\xbf").replace(b"\r", b"")
+    if rc or out or open(HOOKS, "rb").read() != want or len(quick_hooks(HOOKS)) != 2:
+        res.append([label, rc, out, err])
+    wbytes(HOOKS, data)
+    rc, out, err = bash(f'py exit-conf-fix "{HOOKS}"')
+    got = open(HOOKS, "rb").read()
+    if rc or b"Table = off" not in got or AWGP.encode() not in got or quick_hooks(HOOKS):
+        res.append([label, "exit", rc, err, got])
+chk("настоящие конфиги проходят: кириллица в комментариях, CRLF, BOM, cp1251, параметры AmneziaWG, хуки Тулзы", not res, res)
+wbytes(HOOKS, HEAD_ + SNEAK["NUL в ключе"] + TAIL_)
+r = api("exits", "add", "bad", stdin=open(HOOKS, encoding="utf-8").read())
+chk("api exits add: конфиг с NUL в ключе — понятный отказ, ноды нет",
+    r.get("ok") is False and "управляющий символ" in r.get("log", "")
+    and not os.path.exists(os.path.join(ROOT, "etc/amnezia/amneziawg/awg-exit-bad.conf")), r)
+
+
+# Бюджет цепочки I1-I5 — метка awg0.conf: в (( )) bash вычислил бы её как выражение
+rc, out, _ = bash(f"""CPS_BUDGET='a[$(touch "{TMP}/pwned_budget")]'; cps() {{ echo "budget=${{*: -1}}"; }}; gen_chain dns; echo "${{I_LINES[0]}}" """)
+chk("метка AWG_CPS_BUDGET из чужого бэкапа — не команда", re.search(r"budget=\d+", out)
+    and not os.path.exists(os.path.join(TMP, "pwned_budget")), out)
+
+
+# «|» в имени клиента сдвигал колонки, и кусок имени попадал в (( )) меню клиентов
+save = open(conf).read()
+with open(conf, "a") as f:
+    f.write(f'\n[Peer]\n# n|1|total|5|a[$(touch "{TMP}/pwned_name")]|0|\nPublicKey = NN\nAllowedIPs = 10.0.0.99/32\n')
+rc, out, _ = bash("clients_psv; traffic_rows; do_list_clients 2>&1")
+chk("«|» и подстановка команд в имени клиента из чужого бэкапа — не команда",
+    "n_1_total_5_a[" in out and "10.0.0.99" in out and not os.path.exists(os.path.join(TMP, "pwned_name")), out[-500:])
+with open(conf, "w") as f:
+    f.write(save)
+
+
+def tree():
+    out = {}
+    for d, _, files in os.walk(ROOT):
+        for f in files:
+            p = os.path.join(d, f)
+            if os.path.isfile(p) and not f.endswith((".log", ".lock")) and "__pycache__" not in p and "/py/" not in p:
+                out[os.path.relpath(p, ROOT)] = open(p, "rb").read()
+    return out
+
+
+# Отвергнутый бэкап не меняет ничего: прежде чужой awg0.conf уже лежал на месте
+# (и поднялся бы при перезагрузке), а awg0 был остановлен
+ok_conf = open(conf, "rb").read()
+WGS_OK = (b"PORT=40000\nWG_PORT=40001\nKEY=MainKeyMainKeyMainKey\nMASKING=STUN\nNET=10.77.1.0/24\nMTU=1380\n"
+          b"DNS=1.1.1.1\nENDPOINT=203.0.113.10\nSERVER_PUB=PUB=\n")
+WGC_OK = b"[Interface]\nPrivateKey = S\nAddress = 10.77.1.1/24\n"
+BADS = {
+    "awg0.conf": (ok_conf.replace(b"[Interface]\n", b"[Interface]\nPre\0Up = touch /tmp/x\n", 1), WGC_OK, WGS_OK, "awg0.conf"),
+    "awg0.conf без [Interface]": (b"\xc2\xa0[Interface]\nPrivateKey = X\n", WGC_OK, WGS_OK, "awg0.conf"),
+    "wgobf0.conf": (ok_conf, WGC_OK + "\u00a0[x\nPreUp = touch /tmp/x\n".encode(), WGS_OK, "wgobf0.conf"),
+    "имя клиента wgobf": (ok_conf, WGC_OK + b"[Peer]\n# client=../../etc/profile.d\n", WGS_OK, "имя клиента"),
+    "state обфускатора": (ok_conf, WGC_OK, WGS_OK.replace(b"PORT=40000", b"PORT=1|;1e touch /tmp/x #", 1), "верных значений: PORT"),
+}
+res = {}
+for label, (c1, c2, st_, why) in BADS.items():
+    bkd = os.path.join(TMP, "bk_bad")
+    shutil.rmtree(bkd, ignore_errors=True)
+    os.makedirs(os.path.join(bkd, "wgobf/etc"))
+    wbytes(os.path.join(bkd, "awg0.conf"), c1)
+    wbytes(os.path.join(bkd, "wgobf/wgobf0.conf"), c2)
+    wbytes(os.path.join(bkd, "wgobf/etc/state"), st_)
+    before = tree()
+    reset_calls()
+    rc, out, _ = bash(f"AUTO_MODE=1; _wgobf_prepare() {{ echo PREPARE; }}; backup_restore '{bkd}' wgobf 2>&1")
+    if rc != 1 or why not in out or "ничего не изменено" not in out or "PREPARE" in out or tree() != before or calls():
+        res[label] = [rc, out[-300:], calls()[-300:], [k for k in tree() if tree()[k] != before.get(k)]]
+chk("отвергнутый бэкап: awg0 не остановлен, ни один файл не изменён, названа причина", not res, res)
+
 # Подделанный бэкап: в awg0.conf — команды не из Тулзы, в архиве туннелей —
 # файл вне путей Тулзы, exit-нода с хуком, мусор в каскаде и tun2socks,
 # чужой toml dnscrypt-proxy; в каталоге WARP — «скрипт автозапуска».
@@ -2385,7 +2531,7 @@ rc, out, err = bash(f'py xray-restore-clean "{XRC}" && py xray-prepare "{XRC}" n
 xc = json.load(open(XRC))
 chk("Xray из бэкапа: правило своего tun с чужим тегом сохраняется (выход b), кривые записи — убраны без падения",
     rc == 0 and out.strip().splitlines()[-1] == "b" and "\x1b" not in out and "Traceback" not in err
-    and [r for r in xc["routing"]["rules"] if r.get("inboundTag")] == [{"inboundTag": ["tun-in"], "outboundTag": "b"}],
+    and [r for r in xc["routing"]["rules"] if r.get("inboundTag")] == [{"inboundTag": ["tun-in", "socks-in"], "outboundTag": "b"}],
     [out, err[-300:], xc["routing"]])
 chk("адрес tun2socks не по формату не восстановлен", not os.path.exists(os.path.join(ROOT, "etc/tun2socks/proxy.txt")))
 with open(os.path.join(ROOT, "etc/dnscrypt-proxy/dnscrypt-proxy.toml")) as f:
@@ -2458,6 +2604,21 @@ r = api("cert", "remove")
 chk("удаление: acme.sh забывает адрес, файлы и таймер убраны",
     r.get("ok") and not os.path.exists(CERT) and "--remove -d 203.0.113.10" in calls()
     and not os.path.exists(os.path.join(ROOT, "var/lib/awg2/cert")), [r, calls()[-300:]])
+# Порт 80 в UFW: правила — в файле, «порт комментарий»
+UFW_FAKE = (f'R="{TMP}/ufw.rules"; ufw_status_text() {{ echo "Status: active"; while read -r p c; do echo "$p   ALLOW   Anywhere   # $c"; '
+            'done < "$R"; }; ufw_allow() { echo "$1 $2" >> "$R"; }; ufw_delete_matching() { sed -i "/$1/d" "$R"; }; '
+            'export ACME_FAIL_MSG="Verify error: timeout"; ')
+rc, out, _ = bash(UFW_FAKE + ': > "$R"; cert_issue ip >/dev/null; echo "rc=$? [$(cat "$R")]"')
+chk("сертификат не выдан, прежнего нет — порт 80 в UFW снова закрыт", "rc=1 []" in out, out)
+rc, out, _ = bash(UFW_FAKE + 'echo "80/tcp moy-sayt" > "$R"; cert_issue ip >/dev/null; echo "[$(cat "$R")]"')
+chk("порт 80 открыл сам владелец — его правило не тронуто", "[80/tcp moy-sayt]" in out, out)
+rc, out, _ = bash(UFW_FAKE + 'mkdir -p "${CERT_STATE%/*}"; printf "kind=ip\nname=1.2.3.4\n" > "$CERT_STATE"; : > "$R"; cert_issue ip >/dev/null; '
+                  'echo "[$(cat "$R")]"; rm -f "$CERT_STATE"')
+chk("есть прежний сертификат Тулзы — порт 80 остаётся ему для продления", "[80/tcp awg2-cert]" in out, out)
+rc, out, _ = bash('sleep() { :; }; N=0; web_active() { N=$((N + 1)); (( N <= 2 )); }; web_restart; echo "rc=$?"; '
+                  'web_active() { true; }; web_restart; echo "rc=$?"')
+chk("веб-панель упала через секунду после старта — ошибка, а не «работает»",
+    "rc=1" in out.split("работает")[0] and out.strip().endswith("rc=0"), out)
 
 # Готовый сертификат сервера (порт 80 занят Caddy): тестовый CA и сертификат
 # на IP сервера в каталоге Caddy, рядом — самоподписанный и с чужим ключом
@@ -3239,10 +3400,11 @@ def selfcopy(build_letter, ver="v1.2.0"):
         f.write(f'#!/usr/bin/env bash\nVERSION="{ver}"\nBUILD="{build_letter}"\necho {ver}{build_letter}\n')
     return path
 
-def offer(self_path, target, auto=1):
+def offer(self_path, target, auto=1, cwd=None):
     code = (PRELUDE + f'SCRIPT_PATH="{target}"; VERSION=v1.2.0; BUILD=d; VERSION_SHOW=v1.2.0d; '
             f"AUTO_MODE={auto}; self_install_offer; echo rc=$?")
-    r = subprocess.run(["bash", "-c", code, self_path], input="", capture_output=True, text=True, env=ENV, timeout=60)
+    r = subprocess.run(["bash", "-c", code, self_path], input="", capture_output=True, text=True, env=ENV, timeout=60,
+                       cwd=cwd)
     return r.stdout + r.stderr
 
 new_d = selfcopy("d")
@@ -3251,6 +3413,10 @@ out = offer(new_d, target)
 chk("команды awg2 нет — копия из архива ставится в SCRIPT_PATH",
     os.path.exists(target) and open(target).read() == open(new_d).read() and "rc=0" in out, out)
 chk("установленная копия исполняемая", os.access(target, os.X_OK), oct(os.stat(target).st_mode))
+by_name = os.path.join(INST, "bin-by-name")
+out = offer(os.path.basename(new_d), by_name, cwd=INST)
+chk("«bash awg2.sh» из каталога архива (без ./) — тоже ставится, иначе бот не находит awg2",
+    os.path.exists(by_name) and open(by_name).read() == open(new_d).read(), out)
 out = offer(new_d, target)
 chk("та же копия — без вопросов", "rc=0" in out and "Установить" not in out, out)
 out = offer(target, target)
@@ -5606,7 +5772,7 @@ chk("сторож: третий провал — клиенты напрямую
     out.index("FAILOVER") < out.index("AUTOPILOT") < out.index("RECOVER") and "FAILOVER: клиенты идут напрямую" in out, out)
 rc, out, _ = bash(APRE + 'ip() { [[ "$1 $2" == "link del" ]] && echo "DEL"; return 0; }; warp_ping() { return 1; }; '
                   'warp_wg_bringup() { :; }; _warp_autopilot() { echo AUTOPILOT; }; tunnel_conflict() { :; }; '
-                  'rm -f "$WARP_HEALTH_RETRY"; warp_health_recover')
+                  'rm -f "$WARP_HEALTH_RETRY"; echo active > "$WARP_STATE"; warp_health_recover; rm -f "$WARP_STATE"')
 chk("попытка вернуть WARP: узел молчит — warp0 снят, автопилот ищет другой", "DEL" in out and "AUTOPILOT" in out, out)
 rc, out, _ = bash(WSPRE + '_warp_health_emit && cat "$WARP_HEALTH_SCRIPT"')
 chk("скрипт сторожа несёт автопилот и путь к awg2", "_warp_autopilot ()" in out and "SCRIPT_PATH=" in out

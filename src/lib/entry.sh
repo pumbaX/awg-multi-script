@@ -68,12 +68,12 @@ _entry_check_save() {  # имя адрес статус
   local f
   f=$(_entry_check_file)
   mkdir -p "$STATE_DIR" 2>/dev/null || return 0
-  { awk -F'\t' -v n="$1" '$1 != n' "$f" 2>/dev/null || true
+  { awk -F'\t' -v n="$1" '$1 != (n "")' "$f" 2>/dev/null || true
     printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$(date +%s)"; } > "$f.tmp" && mv -f "$f.tmp" "$f"
 }
 
 _entry_check_get() {  # имя адрес → «статус<TAB>время» последней проверки этого адреса
-  awk -F'\t' -v n="$1" -v a="$2" '$1 == n && $2 == a {print $3 "\t" $4; exit}' "$(_entry_check_file)" 2>/dev/null || true
+  awk -F'\t' -v n="$1" -v a="$2" '$1 == (n "") && $2 == a {print $3 "\t" $4; exit}' "$(_entry_check_file)" 2>/dev/null || true
 }
 
 # Строки py entry list + итог проверки и её время
@@ -113,7 +113,8 @@ _entry_rewritten_note() {
 # «имя» или пусто/direct — напрямую
 _entry_arg() { [[ "${1:-}" == direct ]] && echo "" || echo "${1:-}"; }
 
-entry_add() {  # имя хост:порт
+entry_add() { op_locked _entry_add "$@"; }
+_entry_add() {  # имя хост:порт
   server_exists || { err "Сервер не создан"; return 1; }
   _entry_py add "${1:-}" "${2:-}" || return 1
   ok "Точка входа «$1»: $(py entry "$SERVER_CONF" get "$1")"
@@ -122,7 +123,8 @@ entry_add() {  # имя хост:порт
   info "Вход клиенту — в его карточке («Вход»); всем новым — «По умолчанию»"
 }
 
-entry_set() {  # имя хост:порт — новый адрес входа; конфиги его клиентов переписываются
+entry_set() { op_locked _entry_set "$@"; }
+_entry_set() {  # имя хост:порт — новый адрес входа; конфиги его клиентов переписываются
   server_exists || { err "Сервер не создан"; return 1; }
   _entry_py set "${1:-}" "${2:-}" || return 1
   _entry_apply "$ENTRY_OUT"
@@ -132,7 +134,8 @@ entry_set() {  # имя хост:порт — новый адрес входа; 
   entry_check "$1" soft || true
 }
 
-entry_del() {  # имя — его клиенты переходят на «напрямую»
+entry_del() { op_locked _entry_del "$@"; }
+_entry_del() {  # имя — его клиенты переходят на «напрямую»
   server_exists || { err "Сервер не создан"; return 1; }
   _entry_py del "${1:-}" || return 1
   _entry_apply "$ENTRY_OUT"
@@ -143,7 +146,8 @@ entry_del() {  # имя — его клиенты переходят на «на
   _entry_rewritten_note
 }
 
-entry_default() {  # имя|direct — вход для новых клиентов
+entry_default() { op_locked _entry_default "$@"; }
+_entry_default() {  # имя|direct — вход для новых клиентов
   local e
   server_exists || { err "Сервер не создан"; return 1; }
   e=$(_entry_arg "${1:-}")
@@ -154,7 +158,8 @@ entry_default() {  # имя|direct — вход для новых клиенто
 
 entry_default_get() { py entry "$SERVER_CONF" list 2>/dev/null | awk -F'\t' '$4 == 1 {print $1; exit}'; }
 
-client_entry_set() {  # клиент имя|direct
+client_entry_set() { op_locked _client_entry_set "$@"; }
+_client_entry_set() {  # клиент имя|direct
   local e a
   server_exists || { err "Сервер не создан"; return 1; }
   e=$(_entry_arg "${2:-}")
@@ -169,7 +174,8 @@ client_entry_set() {  # клиент имя|direct
 }
 
 # Выбранные клиенты (через запятую) — на вход; их имена с новым адресом — в ENTRY_OUT
-entry_assign_clients() {  # имя|direct клиент,клиент...
+entry_assign_clients() { op_locked _entry_assign_clients "$@"; }
+_entry_assign_clients() {  # имя|direct клиент,клиент...
   local e n
   server_exists || { err "Сервер не создан"; return 1; }
   e=$(_entry_arg "${1:-}")
@@ -185,7 +191,8 @@ entry_assign_clients() {  # имя|direct клиент,клиент...
   _entry_rewritten_note
 }
 
-entry_assign_all() {  # имя|direct — все клиенты
+entry_assign_all() { op_locked _entry_assign_all "$@"; }
+_entry_assign_all() {  # имя|direct — все клиенты
   local e
   server_exists || { err "Сервер не создан"; return 1; }
   e=$(_entry_arg "${1:-}")

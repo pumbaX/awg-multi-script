@@ -243,6 +243,7 @@ rublock_enable() {
   fi
   systemctl enable "$RUBLOCK_UNIT" &>/dev/null || true
   systemctl enable --now "$RUBLOCK_TIMER" &>/dev/null || true
+  networkd_keep_rules
   log_info "РФ мимо VPN: включено"
   ok "РФ мимо VPN включено: $(rublock_summary)"
   [[ "$(server_country)" == RU ]] && warn "$(_rublock_home_text)"
@@ -260,6 +261,7 @@ rublock_disable() {
   exec 9>"$RUBLOCK_DIR/.lock"
   flock -w 20 9 && held=1
   rublock_down
+  fw_saved_forget "$RUBLOCK_TAG"
   (( held )) || _rublock_log "выключение: замок занят дольше 20 с — снято без него"
   exec 9>&-
   log_info "РФ мимо VPN: выключено"
@@ -332,20 +334,14 @@ do_rublock_menu() {
   done
 }
 
-# Таймер молчит дольше трёх часов (сброшен, заглох) — перезапустить
 rublock_watchdog() {
-  local age
   rublock_on || return 0
-  [[ -f "$RUBLOCK_DIR/heal" ]] || return 0
-  age=$(( $(date +%s) - $(stat -c %Y "$RUBLOCK_DIR/heal" 2>/dev/null || echo 0) ))
-  (( age < 10800 )) && return 0
-  touch "$RUBLOCK_DIR/heal"
-  timer_heal "$RUBLOCK_TIMER"
-  systemctl start --no-block "${RUBLOCK_TIMER%.timer}.service" &>/dev/null || true
+  blocklist_watchdog "$RUBLOCK_DIR/heal" "$RUBLOCK_CONF" "$RUBLOCK_UNIT" "$RUBLOCK_TIMER" _rublock_emit
 }
 
 rublock_remove() {
   remove_unit "$RUBLOCK_TIMER" "${RUBLOCK_TIMER%.timer}.service" "$RUBLOCK_UNIT"
   rublock_down
+  fw_saved_forget "$RUBLOCK_TAG"
   rm -rf "$RUBLOCK_DIR" "$RUBLOCK_SCRIPT" "$RUBLOCK_LOG"
 }

@@ -24,6 +24,7 @@ t2s_install_bin() {
   info "Скачиваю tun2socks..."
   gh_fetch "https://github.com/xjasonlyu/tun2socks/releases/latest/download/tun2socks-linux-$arch.zip" \
     "$tmp/t.zip" 500000 zip || { err "tun2socks не скачался ни напрямую, ни через зеркала"; return 1; }
+  gh_check_note tun2socks
   unzip -qo "$tmp/t.zip" -d "$tmp/x" || { err "Архив tun2socks не распаковался"; return 1; }
   # Имя бинаря в архиве меняется от релиза к релизу
   bin=$(find "$tmp/x" -type f -name 'tun2socks*' | head -1)
@@ -91,6 +92,8 @@ EOF
     return 1
   fi
   for i in $(seq 1 10); do grep -q "lookup $T2S_TABLE" <<< "$(ip rule show)" && break; sleep 0.5; done
+  tunnel_fallen_off tun2socks
+  _tunfail_units || true
   ok "tun2socks включён: все клиенты идут через $proxy"
 }
 

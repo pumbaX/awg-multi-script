@@ -33,7 +33,20 @@ log_info() { log_to INFO "$@"; }
 log_warn() { log_to WARN "$@"; }
 log_err()  { log_to ERROR "$@"; }
 
+# Журналы сторожей растут по строке в минуту, logrotate на маленьких серверах
+# бывает не всегда: больше 2 МБ — остаются последние 512 КБ. На месте, а не
+# новым файлом: usque держит свой журнал открытым на дописывание.
+logs_trim() {
+  local size f tail
+  while read -r size f; do
+    (( size > 2097152 )) || continue
+    tail=$(tail -c 524288 "$f" | tail -n +2 | tr -d '\0') && printf '%s\n' "$tail" > "$f"
+  done < <(stat -c '%s %n' "$WARP_HEALTH_LOG" "$USQUE_LOG" "$EXITS_HEALTH_LOG" "$TUNFAIL_LOG" "$DNS_HEALTH_LOG" 2>/dev/null)
+  return 0
+}
+
 log_init() {
+  logs_trim
   if ! { touch "$LOG_FILE" && chmod 600 "$LOG_FILE"; } 2>/dev/null; then
     LOG_FILE="/tmp/awg-manager.log"
     return 0

@@ -209,7 +209,7 @@ vkblock_enable() {
   local rc=0
   need_cmds ipset:ipset flock:util-linux || return 1
   _vkblock_set ON 1
-  _vkblock_emit || { err "Не удалось записать службу"; return 1; }
+  _vkblock_emit || { _vkblock_set ON 0; err "Не удалось записать службу"; return 1; }
   info "Скачиваю и проверяю список сетей VK..."
   "$VKBLOCK_SCRIPT" update || rc=$?
   if (( rc )); then
@@ -240,6 +240,7 @@ vkblock_disable() {
   exec 9>"$VKBLOCK_DIR/.lock"
   flock -w 20 9 && held=1
   vkblock_down
+  fw_saved_forget "$VKBLOCK_TAG"
   (( held )) || _vkblock_log "выключение: замок занят дольше 20 с — снято без него"
   exec 9>&-
   log_info "VK и Max мимо VPN: выключено"
@@ -313,20 +314,14 @@ do_vkblock_menu() {
   done
 }
 
-# Таймер молчит дольше трёх часов (сброшен, заглох) — перезапустить
 vkblock_watchdog() {
-  local age
   vkblock_on || return 0
-  [[ -f "$VKBLOCK_DIR/heal" ]] || return 0
-  age=$(( $(date +%s) - $(stat -c %Y "$VKBLOCK_DIR/heal" 2>/dev/null || echo 0) ))
-  (( age < 10800 )) && return 0
-  touch "$VKBLOCK_DIR/heal"
-  timer_heal "$VKBLOCK_TIMER"
-  systemctl start --no-block "${VKBLOCK_TIMER%.timer}.service" &>/dev/null || true
+  blocklist_watchdog "$VKBLOCK_DIR/heal" "$VKBLOCK_CONF" "$VKBLOCK_UNIT" "$VKBLOCK_TIMER" _vkblock_emit
 }
 
 vkblock_remove() {
   remove_unit "$VKBLOCK_TIMER" "${VKBLOCK_TIMER%.timer}.service" "$VKBLOCK_UNIT"
   vkblock_down
+  fw_saved_forget "$VKBLOCK_TAG"
   rm -rf "$VKBLOCK_DIR" "$VKBLOCK_SCRIPT" "$VKBLOCK_LOG"
 }

@@ -7,7 +7,9 @@
                       после перезапуска бота он доводит их до итога;
   restart_notice.json экран, который бот поправит, когда перезапустится
                       (смена прокси, перезапуск из меню);
-  admins.json         приглашённые админы (ведёт admins.py).
+  admins.json         приглашённые админы (ведёт admins.py);
+  ask_secret.json     у кого бот сейчас просит пароль или ключ: после
+                      перезапуска такое сообщение надо удалить, а не оставить.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
@@ -31,6 +34,7 @@ JOBS = STATE_DIR / "jobs.json"
 NOTICE = STATE_DIR / "restart_notice.json"
 SETTINGS = STATE_DIR / "settings.json"
 ICONS = STATE_DIR / "icons.json"
+SECRET = STATE_DIR / "ask_secret.json"
 
 MONITOR_TAG = "#ping"
 # Заметка и #ping клиента WG + обфускатора — под ключом «wgobf:имя»: имена у
@@ -100,7 +104,8 @@ def note(name: str) -> str:
     return notes().get(name, "")
 
 
-def set_note(name: str, text: str) -> None:
+def set_note(name: str, text: str) -> bool:
+    """False — не записалось (диск полон, нет прав): вызвавший говорит об этом человеку."""
     text = " ".join(text.split())[:NOTE_MAX]
 
     def change(data: dict) -> bool:
@@ -110,21 +115,21 @@ def set_note(name: str, text: str) -> None:
             data.pop(name, None)
         return True
 
-    _modify(NOTES, change)
+    return _modify(NOTES, change)
 
 
-def rename_note(old: str, new: str) -> None:
+def rename_note(old: str, new: str) -> bool:
     def change(data: dict) -> bool:
         if old not in data:
             return False
         data[new] = data.pop(old)
         return True
 
-    _modify(NOTES, change)
+    return _modify(NOTES, change)
 
 
-def drop_note(name: str) -> None:
-    _modify(NOTES, lambda data: data.pop(name, None) is not None)
+def drop_note(name: str) -> bool:
+    return _modify(NOTES, lambda data: data.pop(name, None) is not None)
 
 
 def monitored(name: str) -> bool:
@@ -136,7 +141,7 @@ def strip_tag(text: str) -> str:
     return " ".join(re.sub(re.escape(MONITOR_TAG), " ", text or "", flags=re.I).split())
 
 
-def set_monitored(name: str, on: bool) -> None:
+def set_monitored(name: str, on: bool) -> bool:
     """Мониторинг и текст заметки меняются атомарно относительно других процессов."""
     def change(data: dict) -> bool:
         base = strip_tag(str(data.get(name) or ""))
@@ -148,7 +153,7 @@ def set_monitored(name: str, on: bool) -> None:
             data.pop(name, None)
         return True
 
-    _modify(NOTES, change)
+    return _modify(NOTES, change)
 
 
 # ── Настройки экранов (сортировка списка клиентов) ────────
@@ -173,6 +178,27 @@ def notice_pop() -> dict:
     data = load(NOTICE)
     NOTICE.unlink(missing_ok=True)
     return data
+
+
+# ── Ждём пароль или ключ ──────────────────────────────────
+# Ожидание ввода живёт в памяти бота и после перезапуска пропадает, а человек
+# всё ещё видит «Пришли пароль». Отметка на диске — чтобы узнать такое сообщение.
+SECRET_TTL = 86400
+
+
+def secret_wait(uid: int, on: bool) -> bool:
+    """Поставить или снять отметку; итог — была ли она (не старше суток)."""
+    data = load(SECRET)
+    at = data.get(str(uid))
+    was = isinstance(at, (int, float)) and 0 <= time.time() - at < SECRET_TTL
+    if on:
+        data[str(uid)] = int(time.time())
+    elif at is None:
+        return False
+    else:
+        data.pop(str(uid))
+    save(SECRET, data)
+    return was
 
 
 # ── Незавершённые задачи ──────────────────────────────────

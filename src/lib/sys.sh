@@ -196,6 +196,23 @@ remove_unit() {
   systemctl daemon-reload 2>/dev/null || true
 }
 
+# Сторож блок-листа (антисканер, VK, РФ, порт 25): таймер молчит дольше трёх
+# часов (сброшен, заглох) или не запускался вовсе — включение оборвалось раньше
+# автозапуска, и после перезагрузки защиты не было бы. Служба и таймер — заново.
+# Включают прямо сейчас (настройки моложе 10 минут) — не мешать.
+blocklist_watchdog() {  # отметка_таймера настройки служба таймер функция_записи_служб
+  local now seen
+  now=$(date +%s)
+  seen=$(stat -c %Y "$1" 2>/dev/null || echo 0)
+  (( now - seen < 10800 )) && return 0
+  (( seen == 0 && now - $(stat -c %Y "$2" 2>/dev/null || echo 0) < 600 )) && return 0
+  touch "$1"
+  if (( seen == 0 )); then "$5" &>/dev/null || return 0; fi
+  systemctl enable "$3" "$4" &>/dev/null || true
+  timer_heal "$4"
+  systemctl start --no-block "${4%.timer}.service" &>/dev/null || true
+}
+
 # ── sysctl ────────────────────────────────────────────────
 # net.ipv4.ip_forward=1 сейчас и после перезагрузки. В Ubuntu 26.04 нет
 # /etc/sysctl.conf — пишем drop-in, но уважаем строку, если она уже там.
@@ -253,7 +270,22 @@ ipt_del_grep() {
   done < <(iptables-save -t "$t" 2>/dev/null | grep -E -- "^-A .*${re}" || true)
 }
 
-# То же для ip6tables; ip6tables нет — нечего и снимать.
+# Функция выключена — её правила убрать и из сохранённых iptables-persistent:
+# при загрузке набора ipset уже нет, и iptables-restore отверг бы файл целиком —
+# сервер стартовал бы вовсе без своих правил; а DNAT и DROP без набора воскресли бы.
+fw_saved_forget() {  # метка…
+  local f tag re=""
+  for tag in "$@"; do re+="${re:+|}$tag"; done
+  re="^(\\[[0-9:]+\\] )?-A .*--comment \"?($re)\"?( |\$)"
+  for f in "$FW_SAVED_DIR/rules.v4" "$FW_SAVED_DIR/rules.v6"; do
+    [[ -f "$f" ]] && grep -qE -- "$re" "$f" || continue
+    { grep -vE -- "$re" "$f" || true; } | write_file "$f" "$(stat -c %a "$f")" \
+      && log_info "сохранённые правила $f: убраны строки ($*)"
+  done
+  return 0
+}
+
+# ipt_del_tagged для ip6tables; ip6tables нет — нечего и снимать.
 ip6t_del_tagged() {
   local t="$1" re="--comment \"?${2}" rule
   command -v ip6tables &>/dev/null || return 0

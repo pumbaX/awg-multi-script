@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 import secrets
@@ -11,6 +12,7 @@ import string
 import time
 
 from aiogram import Bot, Router
+from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, Message
 
@@ -53,7 +55,7 @@ def usable(rows: list[dict]) -> tuple[list[dict], int]:
     сколько отсеяно. awg2 даёт только [A-Za-z0-9_-]{1,32}, но конфиг старого
     бота или правленный руками может нести любое имя: одно такое имя иначе
     валило весь список ошибкой «callback_data длиннее 64 байт»."""
-    good = [c for c in rows if not c.get("name") or NAME_RE.match(c["name"])]
+    good = [c for c in rows if not c.get("name") or NAME_RE.fullmatch(c["name"])]
     return good, len(rows) - len(good)
 
 
@@ -211,8 +213,12 @@ async def _export(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     if not r.ok or not isinstance(r.data, dict):
         await ui.render(cb, ui.fail(r, "Экспорт"), ui.kb(ui.back("cl")))
         return
-    await ui.chat_of(cb).answer_document(FSInputFile(r.data["file"]),
-                                         caption="📦 Все конфиги клиентов")
+    try:
+        await ui.chat_of(cb).answer_document(FSInputFile(r.data["file"]),
+                                             caption="📦 Все конфиги клиентов")
+    finally:
+        with contextlib.suppress(OSError):          # в архиве приватные ключи — на сервере не копим
+            os.unlink(r.data["file"])
 
 
 def expired_block(c: dict) -> bool:
@@ -373,7 +379,7 @@ def card_text(c: dict, route: dict, ents: list[dict] | None = None) -> str:
         f"Срок: {ui.fmt_expire(c.get('expires'))}",
         f"Мимикрия: {esc(c['mimicry']) if c.get('mimicry') not in (None, '', 'none') else 'без I1-I5'}"
         if not c.get("amnezia") else "",
-        f"Маршрут: {route_of(c, route)}",
+        f"Маршрут: {esc(route_of(c, route))}",
         entry_text(c, ents),
         ("🐳 Перенесён из Amnezia" + (f" («{esc(c['amnezia'])}»)" if c["amnezia"] != name else "")
          + " — конфиг есть только у самого клиента, в Тулзе его можно перевыпустить") if c.get("amnezia") else "",
@@ -383,7 +389,12 @@ def card_text(c: dict, route: dict, ents: list[dict] | None = None) -> str:
 
 
 async def card(target: ui.Target, name: str) -> None:
-    c, route, ents = await asyncio.gather(client(name), active_route(), entries.entries())
+    rows, route, ents = await asyncio.gather(clients(), active_route(), entries.entries())
+    if rows is None:                                # awg2 не ответил — это не «клиента нет»
+        await ui.render(target, "❌ Список клиентов не получен: awg2 не ответил. Попробуй ещё раз.",
+                        ui.kb(("🔄 Повторить", act.data("v", name)), ui.back("cl")))
+        return
+    c = next((x for x in rows if x["name"] == name), None)
     if c is None:
         await ui.render(target, f"Клиента <b>{esc(name)}</b> нет.", ui.kb(ui.back("cl")))
         return
@@ -433,7 +444,9 @@ async def _reissue_ok(cb: CallbackQuery, state: FSMContext, name: str) -> None:
     if not r.ok:
         await ui.render(cb, ui.fail(r, "Перевыпуск конфига"), ui.kb(ui.back(act.data("v", name))))
         return
-    await cb.answer(f"Новый конфиг: {name}")
+    # Прежний конфиг уже не действует — новый должен уйти, даже если ответ на нажатие не принят
+    with contextlib.suppress(TelegramAPIError):
+        await cb.answer(f"Новый конфиг: {name}")
     await send_config(cb.bot, ui.chat_of(cb).chat.id, name)  # type: ignore[arg-type]
     await card(cb, name)
 
@@ -442,9 +455,11 @@ async def _reissue_ok(cb: CallbackQuery, state: FSMContext, name: str) -> None:
 @act("ent")
 async def _entry(cb: CallbackQuery, state: FSMContext, name: str) -> None:
     c, ents = await asyncio.gather(client(name), entries.entries())
-    if c is None or ents is None:
-        await ui.render(cb, f"Клиента <b>{esc(name)}</b> нет." if c is None else "Точки входа не прочитаны.",
-                        ui.kb(ui.back(act.data("v", name))))
+    if c is None:
+        await card(cb, name)
+        return
+    if ents is None:
+        await ui.render(cb, "Точки входа не прочитаны.", ui.kb(ui.back(act.data("v", name))))
         return
     await ui.remember(state, "centry", [e["name"] for e in ents])
     cur = c.get("entry") or ""
@@ -491,7 +506,9 @@ async def _entry_set(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 @act("mon")
 async def _mon(cb: CallbackQuery, state: FSMContext, name: str) -> None:
     on = not store.monitored(name)
-    store.set_monitored(name, on)
+    if not store.set_monitored(name, on):
+        await cb.answer("❌ Не записалось — проверь место на диске сервера", show_alert=True)
+        return
     await cb.answer("🔔 Буду сообщать, когда клиент пропадёт и вернётся" if on else "🔕 Мониторинг выключен")
     await card(cb, name)
 
@@ -576,12 +593,12 @@ async def _dsel_go(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     shown = ", ".join(sel[:30]) + (f" и ещё {len(sel) - 30}" if len(sel) > 30 else "")
     await ui.confirm(cb, f"Удалить клиентов: <b>{len(sel)}</b>?\n{esc(shown)}\n\nИх конфиги перестанут работать. "
                          "Копия awg0.conf сохранится рядом с ним.",
-                     ("🗑 Да, удалить", act.data("dsok")), act.data("dsp", "0"))
+                     ("🗑 Да, удалить", act.data("dsok", await ui.stash(state, "del", sel))), act.data("dsp", "0"))
 
 
 @act("dsok")
-async def _dsel_ok(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    sel = (await state.get_data()).get("del_sel") or []
+async def _dsel_ok(cb: CallbackQuery, state: FSMContext, n: str) -> None:
+    sel = await ui.unstash(cb, state, "del", n)
     if not sel:
         await list_screen(cb)
         return
@@ -608,7 +625,7 @@ async def _ren(cb: CallbackQuery, state: FSMContext, name: str) -> None:
 @ask.on("cl_ren")
 async def _ren_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     new = ask.text_of(msg)
-    if not NAME_RE.match(new):
+    if not NAME_RE.fullmatch(new):
         await ask.retry(msg, state, ctx, "Имя: латиница, цифры, _ и -, до 32 символов")
         return
     r = await api.call("client", "rename", ctx["old"], new)
@@ -633,7 +650,9 @@ async def _note_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     text = "" if text == "-" else store.strip_tag(text)
     if store.monitored(name):
         text = f"{text[:store.NOTE_MAX - len(store.MONITOR_TAG) - 1]} {store.MONITOR_TAG}".strip()
-    store.set_note(name, text)
+    if not store.set_note(name, text):
+        await ask.retry(msg, state, ctx, "Заметка не записалась — проверь место на диске сервера")
+        return
     await card(msg, name)
 
 
@@ -1019,13 +1038,13 @@ async def _tun(cb: CallbackQuery, state: FSMContext, name: str) -> None:
         note = ("\nВыбор для одного клиента переводит маршруты в режим «выбранные клиенты»: "
                 "остальные остаются на общем выходе." if route.get("mode") != "peers" else "")
     elif kind == "xray" and len(route.get("tags") or []) >= 2:
-        # Свой выход клиенту: кнопка — номер выхода в списке (тег в 64 байта не всегда влезет).
+        # Свой выход клиенту: в кнопке — ui.tag_id(тег).
         # Серверы подписки — одной кнопкой «📡 название», выбор — на своём экране
         on, out = c.get("xray") is not False, c.get("xray_out") or ""
         names = route.get("names") or {}
         tags = route["tags"]
         buttons = [opt("По умолчанию", "on", on and not out)]
-        buttons += [opt(xray_label(route, t), f"x{i}", on and out == t) for i, t in enumerate(tags) if not SUB_RE.match(t)]
+        buttons += [opt(xray_label(route, t), ui.tag_id(t), on and out == t) for t in tags if not SUB_RE.match(t)]
         for s in _route_subs(route):
             cur = on and out.startswith(s["pfx"])
             buttons.append((("🔘 " if cur else "⚪️ ") + "📡 " + (s["name"] or "Подписка")
@@ -1069,8 +1088,9 @@ async def _route_sub(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     if sub is None:
         await _tun(cb, state, name)
         return
-    buttons = [(f"{'🔘' if on and out == t else '⚪️'} {xray_label(route, t)}", act.data("rt", f"xray|{name}|x{i}"))
-               for i, t in enumerate(tags) if t.startswith(sub["pfx"])]
+    buttons = [(f"{'🔘' if on and out == t else '⚪️'} {xray_label(route, t)}",
+                act.data("rt", f"xray|{name}|{ui.tag_id(t)}"))
+               for t in tags if t.startswith(sub["pfx"])]
     await ui.render(cb, f"<b>📡 {esc(sub['name'] or 'Подписка')}: сервер для {esc(name)}</b>\n"
                         "Клиент пойдёт через выбранный сервер подписки. «По умолчанию» и свои выходы — "
                         "на экране маршрута.",
@@ -1082,14 +1102,16 @@ async def _route_set(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     kind, name, value = (arg.split("|") + ["", "", ""])[:3]
     if kind == "exits":
         r = await api.call("exits", "client", name, value)
-    elif kind == "xray" and (value.startswith("x") or value == "on"):
+    elif kind == "xray" and value != "off":
         tags = (await active_route()).get("tags") or []
-        i = int(value[1:]) if value[1:].isdigit() else -1
-        if value != "on" and not 0 <= i < len(tags):
+        tag = "default" if value == "on" else next((t for t in tags if ui.tag_id(t) == value), "")
+        if not tag or (value != "on" and len(tags) < 2):
+            # Выхода уже нет — или кнопка прежней версии бота, с номером в списке
+            await cb.answer("Список выходов изменился — выбери заново", show_alert=True)
             await _tun(cb, state, name)
             return
         await cb.answer("Перенастраиваю Xray…")
-        r = await (api.call("xray", "client", name, tags[i] if value != "on" else "default") if len(tags) >= 2
+        r = await (api.call("xray", "client", name, tag) if len(tags) >= 2
                    else api.call("tunnels", "client", kind, name, value))
     else:
         r = await api.call("tunnels", "client", kind, name, value)
@@ -1128,7 +1150,7 @@ async def _add_rnd(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 @ask.on("cl_add")
 async def _add_name(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     name = ask.text_of(msg)
-    if not NAME_RE.match(name):
+    if not NAME_RE.fullmatch(name):
         await ask.retry(msg, state, ctx, "Имя: латиница, цифры, _ и -, до 32 символов")
         return
     if any(c["name"] == name for c in await clients() or []):
@@ -1277,7 +1299,7 @@ async def _bulk_names(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 async def _bulk_names_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     # Разделитель — запятая, пробел или перевод строки: «anna boris» — два имени, а не «annaboris»
     names = [n for n in re.split(r"[\s,]+", ask.text_of(msg)) if n]
-    if not names or not all(NAME_RE.match(n) for n in names):
+    if not names or not all(NAME_RE.fullmatch(n) for n in names):
         await ask.retry(msg, state, ctx, "Имена: латиница, цифры, _ и -, до 32 символов, через запятую или пробел")
         return
     await _bulk_expire_screen(msg, state, ",".join(names))

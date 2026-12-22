@@ -180,7 +180,8 @@ _speed_num() {  # → число или пусто; 1 — не распозна�
   echo "$v"
 }
 
-client_speed_set() {  # имя Мбит/с|off
+client_speed_set() { op_locked _client_speed_set "$@"; }
+_client_speed_set() {  # имя Мбит/с|off
   local name="$1" v
   client_exists "$name" || { err "Клиента $name нет"; return 1; }
   v=$(_speed_num "$2") || { err "Скорость: целое число Мбит/с от 1 до $SPEED_MAX или off"; return 1; }
@@ -198,7 +199,8 @@ client_speed_set() {  # имя Мбит/с|off
 
 # Что делать, когда лимит трафика исчерпан: block — блокировать (как было),
 # число — замедлять до стольких Мбит/с. Применяется сразу.
-client_limit_mode() {  # имя block|Мбит/с
+client_limit_mode() { op_locked _client_limit_mode "$@"; }
+_client_limit_mode() {  # имя block|Мбит/с
   local name="$1" v
   client_exists "$name" || { err "Клиента $name нет"; return 1; }
   if [[ "$2" == block ]]; then v=""

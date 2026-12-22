@@ -12,16 +12,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import re
 import time
 from typing import Any, Callable
 
-from aiogram.types import BufferedInputFile, FSInputFile
+from aiogram.types import BufferedInputFile
 from aiohttp import web
 
-from . import __version__, access, admins, alerts, api, icons, instlink, media, sentlog, share, store
+from . import __version__, access, admins, alerts, api, config, icons, instlink, media, sentlog, share, store
 from .sections import backup as bk
 from .sections import botself
 from .sections import clients as cls
@@ -45,6 +46,10 @@ NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 MAX_ARGS, MAX_ARG = 32, 4000       # правка всех параметров 3.1 — 23 аргумента
 TIMEOUT_MAX = 900
 UPLOAD_MAX = 20 * 1024 * 1024       # как у файлов, присланных боту
+# Тело JSON-запроса: конфиг и профиль — до 64 КБ, но кавычки, переводы строк и
+# кириллица в JSON занимают больше — с запасом
+BODY_MAX = 256 * 1024
+UPLOAD_SWEEP = 3600                 # раз в час — чистка загруженных бэкапов старше суток
 
 UserOf = Callable[[web.Request], dict]
 
@@ -91,14 +96,55 @@ def _conf_zip(data: dict, client: str) -> tuple[bytes, str]:
 _tasks: set[asyncio.Task] = set()       # отложенный перезапуск сервера панели
 
 
+def _clean(v: Any) -> bool:
+    """В строках запроса нет \\0 и половин суррогатных пар: их нельзя ни передать
+    awg2, ни записать в файл, а в общем пакете они сорвали бы и чужие вызовы."""
+    if isinstance(v, str):
+        return "\0" not in v and not any("\ud800" <= ch <= "\udfff" for ch in v)
+    if isinstance(v, dict):
+        return all(_clean(k) and _clean(x) for k, x in v.items())
+    return all(map(_clean, v)) if isinstance(v, list) else True
+
+
 async def _body(request: web.Request) -> dict:
     try:
         body = await request.json()
-    except ValueError:
+        ok = _clean(body)
+    except (ValueError, RecursionError):
         raise _bad("нужен JSON") from None
+    except web.HTTPRequestEntityTooLarge:
+        raise web.HTTPRequestEntityTooLarge(
+            BODY_MAX, request.content_length or 0, content_type="application/json",
+            text=json.dumps({"error": f"Слишком большой запрос — не больше {BODY_MAX // 1024} КБ"},
+                            ensure_ascii=False)) from None
     if not isinstance(body, dict):
         raise _bad("нужен JSON-объект")
+    if not ok:
+        raise _bad("В тексте недопустимые символы (файл не текстовый или повреждён)")
     return body
+
+
+def _not_saved() -> web.Response:
+    return web.json_response({"error": "Не записалось на диск сервера — проверь свободное место"}, status=503)
+
+
+def _read_export(path: str) -> bytes:
+    """Архив всех конфигов — прочитать и убрать: в нём приватные ключи, на сервере не копим."""
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+
+
+def _renamed(r: api.Result, saved: bool) -> web.Response:
+    """Ответ на переименование; не переехала заметка — клиент всё равно уже под новым именем."""
+    if not r.ok or saved:
+        return _result(r)
+    return web.json_response({"ok": True, "rc": r.rc, "data": r.data, "log": (r.log or "")[-8000:], "error": "",
+                              "warn": "Имя сменено, но заметка и мониторинг остались под прежним: "
+                                      "не записалось на диск сервера"})
 
 
 async def remember_tz(request: web.Request, uid: int) -> None:
@@ -114,7 +160,7 @@ async def remember_tz(request: web.Request, uid: int) -> None:
 
 def _name(body: dict, key: str = "name") -> str:
     name = str(body.get(key) or "")
-    if not NAME_RE.match(name):
+    if not NAME_RE.fullmatch(name):
         raise _bad("имя клиента: латиница, цифры, _ и -, до 32")
     return name
 
@@ -192,6 +238,18 @@ async def _timing_mw(request: web.Request, handler: Any) -> web.StreamResponse:
 def setup(app: web.Application, user_of: UserOf) -> None:
     """Маршруты панели. user_of(request) — пользователь или 401/403."""
     app.middlewares.append(_timing_mw)
+
+    async def sweeper(app_: web.Application):  # type: ignore[no-untyped-def]
+        async def loop() -> None:
+            while True:
+                await asyncio.to_thread(bk.sweep_uploads)
+                await asyncio.sleep(UPLOAD_SWEEP)
+        task = asyncio.create_task(loop(), name="uploads-sweep")
+        yield
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    app.cleanup_ctx.append(sweeper)
 
     def route(path: str):  # type: ignore[no-untyped-def]
         def deco(fn: Callable[[web.Request, dict, dict], Any]):  # type: ignore[no-untyped-def]
@@ -318,13 +376,11 @@ def setup(app: web.Application, user_of: UserOf) -> None:
         name, text = _name(body), store.strip_tag(str(body.get("text") or "").strip())[:store.NOTE_MAX]
         if store.monitored(name):
             text = f"{text[:store.NOTE_MAX - len(store.MONITOR_TAG) - 1]} {store.MONITOR_TAG}".strip()
-        store.set_note(name, text)
-        return web.json_response({"ok": True})
+        return web.json_response({"ok": True}) if store.set_note(name, text) else _not_saved()
 
     @route("/api/client/mon")
     async def _mon(request: web.Request, user: dict, body: dict) -> web.Response:
-        store.set_monitored(_name(body), bool(body.get("on")))
-        return web.json_response({"ok": True})
+        return web.json_response({"ok": True}) if store.set_monitored(_name(body), bool(body.get("on"))) else _not_saved()
 
     @route("/api/client/qr")
     async def _qr(request: web.Request, user: dict, body: dict) -> web.Response:
@@ -376,14 +432,12 @@ def setup(app: web.Application, user_of: UserOf) -> None:
     async def _rename(request: web.Request, user: dict, body: dict) -> web.Response:
         old, new = _name(body, "old"), _name(body, "new")
         r = await api.call("client", "rename", old, new)
-        if r.ok:
-            store.rename_note(old, new)
-        return _result(r)
+        return _renamed(r, not r.ok or store.rename_note(old, new))
 
     @route("/api/client/del")
     async def _del(request: web.Request, user: dict, body: dict) -> web.Response:
         names = body.get("names")
-        if not isinstance(names, list) or not names or not all(isinstance(n, str) and NAME_RE.match(n) for n in names):
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) and NAME_RE.fullmatch(n) for n in names):
             raise _bad("names — список имён")
         r = await (api.call("client", "del", names[0]) if len(names) == 1
                    else api.call("clients", "del", ",".join(names), timeout=600))
@@ -430,11 +484,14 @@ def setup(app: web.Application, user_of: UserOf) -> None:
             r = await api.call("clients", "export")
             if not r.ok or not isinstance(r.data, dict):
                 return _result(r)
-            await bot.send_document(uid, FSInputFile(r.data["file"]), caption="📦 Все конфиги клиентов")
+            path = str(r.data["file"])
+            data = await asyncio.to_thread(_read_export, path)
+            await bot.send_document(uid, BufferedInputFile(data, filename=os.path.basename(path)),
+                                    caption="📦 Все конфиги клиентов")
             return web.json_response({"ok": True})
         if what == "zip":
             names = body.get("names")
-            if not isinstance(names, list) or not all(isinstance(n, str) and NAME_RE.match(n) for n in names):
+            if not isinstance(names, list) or not all(isinstance(n, str) and NAME_RE.fullmatch(n) for n in names):
                 raise _bad("names — список имён")
             rows = await cls.clients() or []
             files = [c["file"] for c in rows if c["name"] in set(names) and c.get("file")]
@@ -483,11 +540,12 @@ def setup(app: web.Application, user_of: UserOf) -> None:
             r = await api.call("clients", "export")
             if not r.ok or not isinstance(r.data, dict):
                 return _result(r)
-            with open(r.data["file"], "rb") as f:
-                return _file(f.read(), os.path.basename(r.data["file"]), "application/zip")
+            path = str(r.data["file"])
+            return _file(await asyncio.to_thread(_read_export, path), os.path.basename(path),
+                         "application/zip" if path.endswith(".zip") else "application/gzip")
         if what == "zip":
             names = body.get("names")
-            if not isinstance(names, list) or not all(isinstance(n, str) and NAME_RE.match(n) for n in names):
+            if not isinstance(names, list) or not all(isinstance(n, str) and NAME_RE.fullmatch(n) for n in names):
                 raise _bad("names — список имён")
             rows = await cls.clients() or []
             files = [c["file"] for c in rows if c["name"] in set(names) and c.get("file")]
@@ -532,14 +590,12 @@ def setup(app: web.Application, user_of: UserOf) -> None:
     async def _wgobf_rename(request: web.Request, user: dict, body: dict) -> web.Response:
         old, new = _name(body, "old"), _name(body, "new")
         r = await api.call("wgobf", "rename", old, new)
-        if r.ok:
-            store.rename_note(store.WGOBF + old, store.WGOBF + new)
-        return _result(r)
+        return _renamed(r, not r.ok or store.rename_note(store.WGOBF + old, store.WGOBF + new))
 
     @route("/api/wgobf/mon")
     async def _wgobf_mon(request: web.Request, user: dict, body: dict) -> web.Response:
-        store.set_monitored(store.WGOBF + _name(body), bool(body.get("on")))
-        return web.json_response({"ok": True})
+        ok = store.set_monitored(store.WGOBF + _name(body), bool(body.get("on")))
+        return web.json_response({"ok": True}) if ok else _not_saved()
 
     # Одноразовая ссылка установки для AWG Manager (Keenetic): адрес — тот, по
     # которому открыта панель
@@ -569,6 +625,8 @@ def setup(app: web.Application, user_of: UserOf) -> None:
         owner = _is_owner(user)
         st = await api.data("bot", "status", default={}) or {}
         srv = webapp.SERVER
+        # Веб-панель — отдельный процесс: владельцев бота она знает только из его конфига
+        owners = access.owners() if request.app.get("bot") is not None else config.admin_ids()
         port = webapp.configured_port()
         if request.app.get("bot") is None:
             # Веб-панель: Mini App живёт в процессе бота — состояние по сертификату и службе
@@ -582,13 +640,13 @@ def setup(app: web.Application, user_of: UserOf) -> None:
             wa = {"running": srv.running, "url": srv.url, "error": srv.error, "port": port}
         d: dict[str, Any] = {
             "ok": True, "version": __version__, "owner": owner, "proxy": st.get("proxy") or "",
-            "active": st.get("active", True), "owners": len(access.owners()), "invited": len(admins.invited_ids()),
+            "active": st.get("active", True), "owners": len(owners), "invited": len(admins.invited_ids()),
             "icons": {"active": icons.active(), "pack": icons.pack(), "count": len(icons.mapping()),
                       "total": len(icons.TEMPLATE), "default": icons.DEFAULT_PACK},
             "webapp": wa,
         }
         if owner:
-            d["admins"] = {"owners": sorted(access.owners()), "pending": admins.pending_invites(),
+            d["admins"] = {"owners": sorted(owners), "pending": admins.pending_invites(),
                            "invited": [{"uid": a.uid, "username": a.username, "added_at": a.added_at}
                                        for a in admins.list_invited()]}
         return web.json_response(d)

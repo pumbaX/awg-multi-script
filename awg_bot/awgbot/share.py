@@ -111,7 +111,7 @@ def _load(now: float) -> dict[str, dict]:
         if not math.isfinite(exp) or exp <= now:
             continue
         name, pub = v.get("name"), v.get("pub")
-        if not isinstance(name, str) or not NAME_RE.match(name) or not isinstance(pub, str) or not pub:
+        if not isinstance(name, str) or not NAME_RE.fullmatch(name) or not isinstance(pub, str) or not pub:
             continue
         try:
             made = float(v.get("made") or 0)
@@ -131,7 +131,7 @@ def _load(now: float) -> dict[str, dict]:
 
 def create(name: str, pub: str, by: str, now: float | None = None) -> tuple[str, str, int]:
     """Новая ссылка → (токен, id для отзыва, истекает). Токен — только в ответе."""
-    if not NAME_RE.match(name) or not pub:
+    if not NAME_RE.fullmatch(name) or not pub:
         raise ValueError("нет такого клиента")
     now = time.time() if now is None else now
     token = secrets.token_urlsafe(24)
@@ -164,7 +164,7 @@ def revoke(rid: str) -> bool:
 
 
 def _lookup(token: str, count: bool = False) -> dict | None:
-    if not TOKEN_RE.match(token or ""):
+    if not TOKEN_RE.fullmatch(token or ""):
         return None
     key = _digest(token)
     with _Lock():
@@ -220,14 +220,26 @@ def _fail(ip: str) -> None:
         _fails.clear()
 
 
+class Unavailable(RuntimeError):
+    """awg2 не ответил: ссылка цела, но отдать конфиг сейчас нечем."""
+
+    def __init__(self) -> None:
+        super().__init__("Сервер сейчас не ответил — ссылка цела, попробуйте ещё раз через минуту")
+
+
 async def _client(rec: dict) -> tuple[str, str] | None:
-    """(имя, текст конфига) — если клиент тот же (ключ совпадает)."""
+    """(имя, текст конфига) — если клиент тот же (ключ совпадает); сбой awg2 —
+    Unavailable: это не «ссылка недействительна»."""
     r = await api.call("clients", "list")
-    rows = r.data if r.ok and isinstance(r.data, list) else []
+    if not r.ok:
+        raise Unavailable()
+    rows = r.data if isinstance(r.data, list) else []
     if not any(c.get("name") == rec["name"] and c.get("pub") == rec["pub"] for c in rows):
         return None
     r = await api.call("client", "conf", rec["name"])
-    if not r.ok or not isinstance(r.data, dict) or not r.data.get("text"):
+    if not r.ok:
+        raise Unavailable()
+    if not isinstance(r.data, dict) or not r.data.get("text"):
         return None
     return rec["name"], str(r.data["text"])
 
@@ -266,7 +278,7 @@ pre { white-space: pre-wrap; word-break: break-all; font: 12px/1.4 ui-monospace,
 [hidden] { display: none !important; }
 form { margin: 0; }
 </style></head>
-<body><main data-exp="{exp}">
+<body><main data-left="{sec}">
 {top}
 <h1>Конфиг AmneziaWG</h1>
 <div class="muted" id="left">{left}</div>
@@ -307,24 +319,30 @@ TOP = (f'<div class="top">'
        f'<a class="don" href="{ui.SUPPORT_URL}" target="_blank" rel="noopener noreferrer">💙 Поддержать</a></div>')
 
 JS = r"""(function () {
-  var main = document.querySelector("main"), exp = +main.getAttribute("data-exp") * 1000;
+  var main = document.querySelector("main");
+  // Остаток считает сервер: часы устройства могут спешить или отставать на минуты
+  var end = Date.now() + main.getAttribute("data-left") * 1000;
   var token = location.pathname.split("/")[2] || "", left = document.getElementById("left");
   var errBox = document.getElementById("err"), text = "";
   function err(m) { errBox.textContent = m; errBox.hidden = false; }
   function tick() {
-    var s = Math.max(0, Math.round((exp - Date.now()) / 1000));
+    var s = Math.max(0, Math.round((end - Date.now()) / 1000));
     left.textContent = s ? "Ссылка действует ещё " + Math.floor(s / 60) + ":" + ("0" + s % 60).slice(-2) : "Срок ссылки истёк";
-    if (!s) { document.querySelectorAll("button").forEach(function (b) { b.disabled = true; }); return; }
+    // Показанный конфиг уже на странице — «Скопировать» работает и после срока; сервер больше ничего не отдаст
+    if (!s) { document.querySelectorAll("button:not(#copy)").forEach(function (b) { b.disabled = true; }); return; }
     setTimeout(tick, 1000);
   }
   tick();
   document.getElementById("show").onclick = function () {
     var b = this; b.disabled = true;
     fetch("/s/" + token + "/data", { method: "POST", credentials: "omit", headers: { "Content-Type": "application/json" }, body: "{}" })
-      .then(function (r) { if (!r.ok) throw new Error(r.status >= 500 ? "Ошибка хранилища ссылок на сервере" :
-        r.status === 429 ? "Слишком много попыток — подождите" : "Ссылка недействительна или истекла"); return r.json(); })
+      .then(function (r) {
+        if (r.status >= 500) return r.json().catch(function () { return {}; }).then(function (d) {
+          throw new Error(d.error || "Сервер сейчас не ответил — попробуйте ещё раз"); });
+        if (!r.ok) throw new Error(r.status === 429 ? "Слишком много попыток — подождите" : "Ссылка недействительна или истекла");
+        return r.json(); })
       .then(function (d) {
-        text = d.text; document.getElementById("text").textContent = d.text;
+        errBox.hidden = true; text = d.text; document.getElementById("text").textContent = d.text;
         document.getElementById("fname").textContent = d.file;
         if (d.qr) document.getElementById("qr").src = "data:image/png;base64," + d.qr;
         else { document.getElementById("qrwrap").hidden = true; document.getElementById("noqr").hidden = false; }
@@ -337,8 +355,10 @@ JS = r"""(function () {
     if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(text).then(done, fallback); } else fallback();
     function fallback() {
       var t = document.createElement("textarea"); t.value = text; document.body.appendChild(t); t.select();
-      try { document.execCommand("copy"); done(); } catch (e) { err("Не скопировалось — выделите текст ниже вручную"); }
+      var ok = false;
+      try { ok = document.execCommand("copy"); } catch (e) { /* ниже — вручную */ }
       t.remove();
+      if (ok) done(); else err("Не скопировалось — выделите текст конфига выше и скопируйте вручную");
     }
   };
 })();
@@ -373,7 +393,7 @@ async def page(request: web.Request) -> web.Response:
     # Форма «Скачать» — обычный POST: при no-referrer браузер шлёт её с Origin: null,
     # и веб-панель отвечает 403 «чужой сайт». same-origin — Origin свой; на чужие
     # адреса (Telegram, «Поддержать») ни Referer, ни ссылка по-прежнему не уходят
-    return _resp(PAGE.replace("{top}", TOP).replace("{exp}", str(int(rec["exp"]))).replace("{token}", token)
+    return _resp(PAGE.replace("{top}", TOP).replace("{sec}", str(left)).replace("{token}", token)
                  .replace("{left}", f"Ссылка действует ещё {left // 60}:{left % 60:02d}"),
                  extra={"Referrer-Policy": "same-origin"})
 
@@ -387,7 +407,10 @@ async def _payload(request: web.Request) -> tuple[str, str] | web.Response:
         rec = _lookup(token, count=True)
     except PersistenceError as e:
         return _resp(json.dumps({"error": str(e)}), 503, "application/json")
-    got = await _client(rec) if rec else None
+    try:
+        got = await _client(rec) if rec else None
+    except Unavailable as e:                   # не вина получателя — попытка в счёт адреса не идёт
+        return _resp(json.dumps({"error": str(e)}), 503, "application/json")
     if got is None:
         _fail(ip)
         return _resp('{"error": "ссылка недействительна"}', 404, "application/json")

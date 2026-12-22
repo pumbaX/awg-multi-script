@@ -40,7 +40,10 @@ async def show(cb: CallbackQuery, state: FSMContext, arg: str = "") -> None:
     names = [("warp", "WARP", "warp"), ("xray", "Xray", "xr"), ("tun2socks", "tun2socks", "t2s"),
              ("exits", "Exit-ноды WG", "ex"), ("dns", "Шифр. DNS", "dns")]
     n = d.get("cascade", 0)
-    lines = [f"{ui.state_icon(d.get(k, 'none'))} {label} — {ui.state_word(d.get(k, 'none'))}" for k, label, _ in names]
+    down = {k for k in ("warp", "xray") if d.get(f"{k}_failed") and d.get(k) != "up"}     # включён, но лежит
+    icon = {k: "🔴" if k in down else ui.state_icon(d.get(k, "none")) for k, _, _ in names}
+    lines = [f"{icon[k]} {label} — {'включён, не работает' if k in down else ui.state_word(d.get(k, 'none'))}"
+             for k, label, _ in names]
     lines.insert(4, f"{'🟢' if n else '▫️'} Каскад портов — {'правил: ' + str(n) if n else 'правил нет'}")
     lines.append(f"{'🟢' if d.get('rudirect') else '▫️'} РФ напрямую — "
                  + ("сайты России мимо туннеля" if d.get("rudirect") else "выключено"))
@@ -52,7 +55,7 @@ async def show(cb: CallbackQuery, state: FSMContext, arg: str = "") -> None:
             + (f"\nСейчас: <b>{esc(d['active'])}</b>" if d.get("active") else "")
             + "\n\n" + "\n".join(lines)
             + "\n\n<i>🚨 Всё напрямую — аварийно выключить туннели, настройки сохранятся</i>")
-    buttons = [(f"{ui.state_icon(d.get(k, 'none'))} {label}", to) for k, label, to in names]
+    buttons = [(f"{icon[k]} {label}", to) for k, label, to in names]
     buttons.insert(4, (f"{'🟢' if n else '▫️'} Каскад", "cas"))
     buttons += [("🇷🇺 РФ напрямую", "rud"), (f"{'🔴' if held else '🪂'} Если упал", "tf")]
     await ui.render(cb, text, ui.kb(buttons, ("🚨 Всё напрямую", tun.data("panic")), ui.back()))
@@ -141,7 +144,7 @@ async def warp_screen(cb: CallbackQuery, state: FSMContext, arg: str = "") -> No
                     + "\n<i>" + "\n".join(hints) + "</i>", ui.kb(
         ("📦 Переустановить" if conf else "📦 Установить", warp.data("install")),
         ("▶️ Включить", warp.data("up")) if conf and not d.get("up") else None,
-        ("⏹ Выключить", warp.data("down")) if d.get("up") else None,
+        ("⏹ Выключить", warp.data("down")) if d.get("up") or d.get("enabled") else None,
         ("👥 Клиенты", tc.data("", "warp")) if conf else None,
         (f"{'✅' if d.get('health') else '⬜️'} Health-check",
          warp.data("health", "off" if d.get("health") else "on")) if conf else None,
@@ -343,10 +346,12 @@ async def xray_screen(cb: CallbackQuery, state: FSMContext, arg: str = "") -> No
         return
     d = r.data
     inst, up, tags = d.get("installed"), d.get("up"), d.get("tags") or []
+    on = up or d.get("enabled")             # включён, но лежит — выключить и перезапустить всё равно можно
     text = "<b>🛰 Xray</b>\n" + ui.pre(r.log, 1500, tail=False)
     if d.get("fail") == "notraffic":
         text += ("\n⚠️ <b>Через выход трафик не идёт</b> — проверь ссылку: 🩺 Диагностика покажет, какой выход "
-                 "не отвечает. Ссылка устарела — ➕ добавь новую, старую ➖ удали, затем 🔄 перезапусти Xray.\n")
+                 "не отвечает. Ссылка устарела — ➕ добавь новую, старую ➖ удали, затем 🔄 перезапусти Xray. "
+                 "Не нужен — ⏹ Выключить.\n")
     if inst:
         text += ("\n<i>➕ Добавить выход — ссылкой vless://, vmess://, trojan://, ss://, hysteria2://\n"
                  "📡 Подписка — серверы по адресу подписки провайдера, обновляются сами\n"
@@ -361,9 +366,9 @@ async def xray_screen(cb: CallbackQuery, state: FSMContext, arg: str = "") -> No
         ("🩺 Пинг выходов", xr.data("chk")) if tags else None,
         ("⚖️ Балансировщик", xr.data("bal")) if len(tags) > 1 else None,
         ("🔭 Проверка выходов", xr.data("obs")) if (d.get("balancer") or "") in ("leastPing", "leastLoad") else None,
-        ("▶️ Включить", xr.data("up")) if inst and tags and not up else None,
-        ("⏹ Выключить", xr.data("down")) if up else None,
-        ("🔄 Перезапустить", xr.data("restart")) if up else None,
+        ("▶️ Включить", xr.data("up")) if inst and tags and not on else None,
+        ("⏹ Выключить", xr.data("down")) if on else None,
+        ("🔄 Перезапустить", xr.data("restart")) if on else None,
         ("👥 Клиенты", tc.data("", "xray")) if inst else None,
         (f"{'✅' if d.get('ru') else '⬜️'} РФ напрямую", xr.data("ru", "off" if d.get("ru") else "on")) if inst else None,
         ("🩺 Диагностика", xr.data("diag")) if inst else None,
@@ -413,14 +418,17 @@ async def _xr_del_ask(cb: CallbackQuery, state: FSMContext, idx: str) -> None:
     if not tag:
         await _xr_del(cb, state, "")
         return
-    await ui.confirm(cb, f"Удалить выход Xray <b>{esc(tag)}</b>?", ("🗑 Удалить", xr.data("delok", idx)), xr.data("del"))
+    await ui.confirm(cb, f"Удалить выход Xray <b>{esc(tag)}</b>?",
+                     ("🗑 Удалить", xr.data("delok", await ui.stash(state, "xrdel", tag))), xr.data("del"))
 
 
 @xr("delok")
-async def _xr_del_ok(cb: CallbackQuery, state: FSMContext, idx: str) -> None:
-    tag = await ui.recall(state, "xtags", idx)
+async def _xr_del_ok(cb: CallbackQuery, state: FSMContext, n: str) -> None:
+    tag = await ui.unstash(cb, state, "xrdel", n)
     if tag:
         await quick(cb, f"Удаление выхода {tag}", "xr", "xray", "del", tag)
+    else:
+        await _xr_del(cb, state, "")
 
 
 @xr("bal")

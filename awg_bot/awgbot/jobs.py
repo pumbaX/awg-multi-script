@@ -19,7 +19,7 @@ from typing import Any, Awaitable, Callable
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
-from aiogram.types import InlineKeyboardMarkup
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup
 
 from . import api, progress, store, ui
 
@@ -36,7 +36,18 @@ Done = Callable[[Bot, int, dict[str, Any]], Awaitable[None]]
 _tasks: set[asyncio.Task] = set()
 
 
-def _spawn(coro: Awaitable[None]) -> None:
+# Идущие задачи (команда → её номер, "" — запускается): второе нажатие той же
+# кнопки не запускает вторую такую же
+_active: dict[int, str] = {}
+
+
+def _release(key: int | None, job_id: str) -> None:
+    """Задача кончилась; ту же команду могли уже запустить снова — её не трогаем."""
+    if key is not None and _active.get(key) == job_id:
+        del _active[key]
+
+
+def spawn(coro: Awaitable[None]) -> None:
     task = asyncio.ensure_future(coro)
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
@@ -55,25 +66,50 @@ async def start(target: ui.Target, title: str, *args: Any, stdin: str | bytes | 
                 ok_buttons: list[ui.Button] | None = None) -> None:
     """Запускает задачу и сразу возвращается; журнал обновляется в фоне.
     ok_buttons — кнопки итога при успехе (над «Назад»)."""
-    r = await api.job_start(*args, stdin=stdin)
-    if not r.ok or not isinstance(r.data, dict):
-        await ui.render(target, ui.fail(r, title), ui.kb(ui.back(back_to)))
+    key = hash((tuple(str(a) for a in args), stdin))
+    if key in _active:
+        text = "Эта задача уже идёт — дождись итога"
+        if isinstance(target, CallbackQuery):
+            await target.answer(text, show_alert=True)
+        else:
+            await ui.render(target, f"⏳ {text}", ui.kb(ui.back(back_to)))
         return
-    job_id = r.data["id"]
-    cancel = r.data.get("cancel") is True
-    text = f"⏳ <b>{ui.esc(title)}</b>\n<i>запускаю…</i>"
-    msg = await ui.render(target, text)
-    if msg is None:
-        chat = ui.chat_of(target)
-        msg = await ui.show_new(chat.bot, chat.chat.id, text)  # type: ignore[arg-type]
-    ui.busy.add((msg.chat.id, msg.message_id))
-    ok_buttons = [list(b) for b in ok_buttons or []]
-    bar = progress.kind(args)
-    store.job_add(job_id, {"chat": msg.chat.id, "msg": msg.message_id, "title": title,
-                           "back": back_to, "started": int(time.time()), "ok_buttons": ok_buttons, "bar": bar,
-                           "cancel": cancel})
-    _spawn(_follow(msg.bot, job_id, msg.chat.id, msg.message_id, title, back_to, done,
-                   ok_buttons=ok_buttons, bar=bar, cancel=cancel))
+    _active[key] = job_id = ""
+    following = False
+    try:
+        r = await api.job_start(*args, stdin=stdin)
+        if not r.ok or not isinstance(r.data, dict):
+            await ui.render(target, ui.fail(r, title), ui.kb(ui.back(back_to)))
+            return
+        job_id = _active[key] = r.data["id"]
+        cancel = r.data.get("cancel") is True
+        ok_buttons = [list(b) for b in ok_buttons or []]
+        bar = progress.kind(args)
+        # Задача уже идёт — запомнить её сразу: сеть может пропасть и до первого
+        # экрана. Номер сообщения пока известен только у нажатия (0 — итог новым)
+        chat, bot = ui.chat_of(target), target.bot
+        chat_id, msg_id = chat.chat.id, chat.message_id if isinstance(target, CallbackQuery) else 0
+        info = {"chat": chat_id, "msg": msg_id, "title": title, "back": back_to, "started": int(time.time()),
+                "ok_buttons": ok_buttons, "bar": bar, "cancel": cancel}
+        store.job_add(job_id, info)
+        text = f"⏳ <b>{ui.esc(title)}</b>\n<i>запускаю…</i>"
+        try:
+            msg = await ui.render(target, text)
+            if msg is None:
+                msg = await ui.show_new(bot, chat_id, text)  # type: ignore[arg-type]
+            if msg.message_id != msg_id:
+                msg_id = msg.message_id
+                store.job_add(job_id, {**info, "msg": msg_id})
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("экран задачи %s не показан (%s) — слежу дальше", job_id, e)
+        if msg_id:
+            ui.busy.add((chat_id, msg_id))
+        spawn(_follow(bot, job_id, chat_id, msg_id, title, back_to, done,  # type: ignore[arg-type]
+                      ok_buttons=ok_buttons, bar=bar, cancel=cancel, key=key))
+        following = True
+    finally:
+        if not following:
+            _release(key, job_id)
 
 
 def resume(bot: Bot) -> int:
@@ -81,10 +117,10 @@ def resume(bot: Bot) -> int:
     pending = store.jobs()
     for job_id, info in pending.items():
         try:
-            _spawn(_follow(bot, job_id, int(info["chat"]), int(info["msg"]),
-                           str(info.get("title") or "Задача"), str(info.get("back") or "main"), None,
-                           int(info.get("started") or time.time()), info.get("ok_buttons") or [],
-                           str(info.get("bar") or ""), info.get("cancel") is True))
+            spawn(_follow(bot, job_id, int(info["chat"]), int(info["msg"]),
+                          str(info.get("title") or "Задача"), str(info.get("back") or "main"), None,
+                          int(info.get("started") or time.time()), info.get("ok_buttons") or [],
+                          str(info.get("bar") or ""), info.get("cancel") is True))
         except (KeyError, TypeError, ValueError):
             store.job_done(job_id)
     return len(pending)
@@ -92,7 +128,9 @@ def resume(bot: Bot) -> int:
 
 async def _edit(bot: Bot, chat_id: int, msg_id: int, text: str,
                 markup: InlineKeyboardMarkup | None = None) -> bool:
-    """Правка сообщения задачи. False — сообщения больше нет."""
+    """Правка сообщения задачи. False — сообщения больше нет (или не было)."""
+    if not msg_id:
+        return False
     for _ in range(3):
         try:
             await bot.edit_message_text(ui.fit(ui.clip(text), markup), chat_id=chat_id, message_id=msg_id,
@@ -135,23 +173,25 @@ async def _deliver(bot: Bot, chat_id: int, msg_id: int, body: str, markup: Inlin
 
 async def _follow(bot: Bot, job_id: str, chat_id: int, msg_id: int, title: str, back_to: str,
                   done: Done | None, started: int | None = None, ok_buttons: list | None = None,
-                  bar: str = "", cancel: bool = False) -> None:
+                  bar: str = "", cancel: bool = False, key: int | None = None) -> None:
     """Слежение за задачей. Любая неожиданная ошибка (сеть, админ заблокировал
     бота…) не должна молча убить задачу в фоне: экран чата снимается с ui.busy,
     а сама задача остаётся в jobs.json — resume() после перезапуска доследит её
     и доставит итог (awg2 хранит задачу три дня, дальше она станет «lost»)."""
     try:
-        await _follow_inner(bot, job_id, chat_id, msg_id, title, back_to, done, started, ok_buttons, bar, cancel)
+        await _follow_inner(bot, job_id, chat_id, msg_id, title, back_to, done, started, ok_buttons, bar, cancel, key)
     except asyncio.CancelledError:
         raise
     except Exception:                                          # noqa: BLE001
         log.exception("слежение за задачей %s прервано — доследим после перезапуска", job_id)
         ui.busy.discard((chat_id, msg_id))
+    finally:
+        _release(key, job_id)
 
 
 async def _follow_inner(bot: Bot, job_id: str, chat_id: int, msg_id: int, title: str, back_to: str,
                         done: Done | None, started: int | None, ok_buttons: list | None, bar: str = "",
-                        cancel: bool = False) -> None:
+                        cancel: bool = False, key: int | None = None) -> None:
     started = started or int(time.time())
     stop_kb = ui.kb(("✖️ Отменить", f"diag:jstop:{job_id}")) if cancel else None
     offset, text, shown, last_edit, errors, pct = 0, "", "", 0.0, 0, 0.0
@@ -184,6 +224,7 @@ async def _follow_inner(bot: Bot, job_id: str, chat_id: int, msg_id: int, title:
             continue
 
         ui.busy.discard((chat_id, msg_id))
+        _release(key, job_id)           # закончилась — запустить снова можно, не дожидаясь доставки итога
         if st.get("state") == "lost":
             body = (f"⚠️ {head}\nЗадача прервана: awg2 остановлен или сервер перезагружен.\n"
                     + ui.pre(_tail(text, 15), 2500))

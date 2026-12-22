@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-ffffff?style=flat-square&labelColor=000000)](https://opensource.org/licenses/MIT)
 [![Platform](https://img.shields.io/badge/Ubuntu%2024%20%2F%20Debian%2012%2B-E95420?style=flat-square&logo=ubuntu&logoColor=white)](https://ubuntu.com/)
 [![Protocol](https://img.shields.io/badge/AWG-2.0%20%2F%203.1-00d4ff?style=flat-square)](#)
-[![Version](https://img.shields.io/badge/version-v1.3.2-ff6b00?style=flat-square)](#)
+[![Version](https://img.shields.io/badge/version-v1.3.3-ff6b00?style=flat-square)](#)
 [![Installs](https://img.shields.io/github/downloads/genaRijoff/awg-multi-script/stats/total?label=%D1%83%D1%81%D1%82%D0%B0%D0%BD%D0%BE%D0%B2%D0%BA%D0%B8&color=2ea44f&style=flat-square)](#счётчик-установок)
 
 <br>
@@ -958,6 +958,6 @@ python3 tests/test_kernel_routing.py  # маршруты туннелей на �
 
 *Сообщество [AWG-Toolza](https://t.me/awgToolza)*
 
-**AWG Toolza v1.3.2** · MIT License
+**AWG Toolza v1.3.3** · MIT License
 
 </div>

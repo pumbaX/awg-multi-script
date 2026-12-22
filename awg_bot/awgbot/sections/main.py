@@ -7,7 +7,7 @@ from aiogram.filters import CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
-from .. import access, admins, api, ui, webapp
+from .. import access, admins, api, store, ui, webapp
 from ..ui import esc
 
 router = Router()
@@ -157,6 +157,7 @@ async def cmd_start(msg: Message, state: FSMContext, command: CommandObject) -> 
                          "Владелец сервера может добавить его в ADMIN_ID или прислать приглашение.")
         return
     await state.clear()
+    store.secret_wait(msg.chat.id, False)
     if webapp.SERVER.running and msg.bot:
         # Приглашённый недавно админ тоже получает панель в «Меню»
         await webapp.SERVER.menu_for(msg.bot, user.id)
