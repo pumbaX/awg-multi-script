@@ -1723,7 +1723,10 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
       await page.waitForSelector(`${T} .kpills button.on[data-days="${n}"]`);
       await page.waitForSelector(T + " .chart");
     };
-    await nav("/", T + " .chart");
+    // Перезагрузка, а не возврат с другого экрана: там сперва стоит прежний обзор, а в свежем
+    // график может опоздать — между ними его нет вовсе. nav дождётся свежего, остаётся график
+    const home = async () => { await nav("/", T); await page.waitForSelector(T + " .chart"); };
+    await home();
     if (await page.locator(T + " .kpills button").count() !== 5) throw new Error("периодов не пять");
     if (await page.getAttribute(T + " .kpills button.on", "data-days") !== "14") throw new Error("по умолчанию не 14 дней");
     const t14 = await total();
@@ -1742,8 +1745,7 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
     await page.waitForFunction((s) => document.querySelectorAll(s + " .chart .hit").length === 13, T);
     if (await page.locator(T + " [data-name=since]").count()) throw new Error("три месяца заполнены, а пометка есть");
     await shot("01e-traffic-3m");
-    await nav("/clients", "[data-name]");
-    await nav("/", T + " .chart");
+    await home();
     if (await page.getAttribute(T + " .kpills button.on", "data-days") !== "91") throw new Error("период не запомнился");
     await pick(7);
     await page.waitForFunction((s) => document.querySelectorAll(s + " .chart .hit").length === 7, T);
