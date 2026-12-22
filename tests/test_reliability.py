@@ -425,6 +425,7 @@ def installer(tag, sysctl_active=True, pip_ok=True, venv_ok=True, start_ok=True,
     write(b + "/i.sh", re.sub(r'(?m)^(DEST|CONF|STATE|UNIT|AWG2)=.*$', lambda m: {
         "DEST": f'DEST="{dest}"', "CONF": f'CONF="{b}/bot.conf"', "STATE": f'STATE="{b}/state"',
         "UNIT": f'UNIT="{b}/awg-bot.service"', "AWG2": 'AWG2="/bin/true"'}[m.group(1)], read(INST)).replace("sleep 3", "sleep 0")
+          .replace("(( EUID == 0 ))", "(( 1 ))")      # CI идёт не от root
           .replace("\nSWAPPED=1\n", "\nSWAPPED=1\n" + ("mv $DEST/run.py $OLD/run.py; kill -TERM $$\n" if kill else "")), 0o755)
     write(dest + "/awgbot/old.py", "старый\n")
     write(dest + "/run.py", "старый\n")

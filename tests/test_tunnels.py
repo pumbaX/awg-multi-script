@@ -68,8 +68,9 @@ CONF = os.path.join(ROOT, "etc/amnezia/amneziawg/awg0.conf")
 with open(os.path.join(ROOT, "etc/wireguard/warp0.conf"), "w") as f:
     f.write("[Interface]\nPrivateKey = a\nAddress = 172.16.0.2/32\nMTU = 1280\n[Peer]\nPublicKey = b\nEndpoint = 162.159.192.1:2408\n")
 fake_xray()
-# Удаление юнита — и из автозапуска; ждать в тестах нечего
-PRE = ('remove_unit() { systemctl disable --now "$@"; }; sleep() { :; }; iface_egress_ip() { echo 1.2.3.4; }; '
+# Удаление юнита — и из автозапуска; ждать в тестах нечего. Каталог WARP — в
+# песочнице: настоящий /etc/wireguard без root не создать (CI идёт не от root)
+PRE = ('_warp_deps() { mkdir -p "$(dirname "$WARP_CONF")"; }; remove_unit() { systemctl disable --now "$@"; }; sleep() { :; }; iface_egress_ip() { echo 1.2.3.4; }; '
        'g() { ip route get 8.8.8.8 from "${1:-10.23.45.2}" iif awg0 2>&1; }; auto_backup() { :; }; ')
 ID = "0378c8eb-6544-478e-837d-c3599ef8e73d"
 XR = ('py xray-default "$XRAY_CONF"; for h in de nl; do xray_add_link '
