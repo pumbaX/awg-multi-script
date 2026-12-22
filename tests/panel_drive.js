@@ -2186,6 +2186,8 @@ const noGl = () => {
     await page.waitForSelector(".chlog b >> text=Новое");
     await page.waitForSelector(".chlog code >> text=сборка");
     await page.waitForSelector(".chlog li >> text=со второй строкой");
+    await page.waitForSelector(".chlog h4 >> text=Туннели");
+    if (/#|---/.test(await page.textContent(".chlog"))) throw new Error("в списке изменений видна разметка: " + await page.textContent(".chlog"));
     if (await page.locator(".chlog-v >> text=v1.1.1").count()) throw new Error("в списке изменений — уже установленная версия");
     await shot("48-update-available");
   });
@@ -2966,7 +2968,10 @@ const noGl = () => {
     if (o.mid) await o.mid();
     await page.mouse.up();
   };
-  const mid = async (sel) => { const b = await page.locator(sel).first().boundingBox(); return [b.x + b.width / 2, b.y + b.height / 2, b]; };
+  // Панель могла перерисоваться прямо в момент замера — рамки нет, берём ещё раз
+  const mid = async (sel) => { let b = null;
+    for (let i = 0; i < 20 && !b; i++) { b = await page.locator(sel).first().boundingBox(); if (!b) await page.waitForTimeout(50); }
+    return [b.x + b.width / 2, b.y + b.height / 2, b]; };
   // Лист доехал: три замера подряд одинаковы
   const still = async (sel) => { let was = null, n = 0;
     for (let i = 0; i < 80 && n < 3; i++) { const b = JSON.stringify(await page.locator(sel).boundingBox()); n = b === was ? n + 1 : 0; was = b; await page.waitForTimeout(40); } };
@@ -3051,6 +3056,49 @@ const noGl = () => {
       }
       if (!round) throw new Error("круга нет: тема сменилась рывком");
     } finally { await p.close().catch(() => {}); }
+  });
+  await step("телефон: точка на углу флага, «Тема» листается мимо ползунков, действия сервера помещаются", async () => {
+    const c = await browser.newContext({ viewport: { width: 360, height: 780 }, hasTouch: true, isMobile: true, ignoreHTTPSErrors: true });
+    try {
+      await c.addInitScript(noGl);
+      await c.route(/telegram\.org/, (r) => r.abort());
+      await c.addInitScript(({ initData, theme }) => {
+        const noop = () => {};
+        window.Telegram = { WebApp: { initData, colorScheme: theme, ready: noop, expand: noop, onEvent: noop, close: noop,
+          BackButton: { show: noop, hide: noop, onClick: noop }, HapticFeedback: { notificationOccurred: noop },
+          showConfirm: (t, cb) => cb(false), showAlert: noop } };
+      }, { initData, theme });
+      const p = await c.newPage(), cdp = await c.newCDPSession(p);
+      const touch = (type, x, y) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
+      await p.goto(base + "#/", { waitUntil: "domcontentloaded" });
+      await p.waitForSelector(".top .cflag .pulse");
+      for (const z of [75, 100]) {
+        const d = await p.evaluate((z) => { LOOK.zoom = z; applyLook();
+          const f = document.querySelector(".top .fbox").firstChild.getBoundingClientRect(), e = document.querySelector(".top .cflag .pulse").getBoundingClientRect();
+          return [e.left + e.width / 2 - f.right, e.top + e.height / 2 - f.bottom]; }, z);
+        if (d.some((v) => Math.abs(v) > 1.5)) throw new Error(`масштаб ${z}: точка не на углу флага, мимо на ${d}`);
+      }
+      await p.evaluate(() => { LOOK.zoom = 75; applyLook(true); });
+      await p.click(".top button[aria-label='Тема']");
+      const sel = ".drawer.on input[aria-label='Масштаб']";
+      await p.waitForSelector(sel);
+      await p.waitForTimeout(700);
+      const swipe = async (dx, dy) => {
+        const [x, y] = await p.$eval(sel, (e) => { e.scrollIntoView({ block: "center" }); const r = e.getBoundingClientRect(); return [r.left + r.width * 0.6, r.top + r.height / 2]; });
+        await touch("touchStart", x, y);
+        for (let i = 1; i <= 12; i++) { await touch("touchMove", x + dx * i / 12, y + dy * i / 12); await p.waitForTimeout(16); }
+        await touch("touchEnd"); await p.waitForTimeout(400);
+        return p.evaluate((q) => [LOOK.zoom, +document.querySelector(q).value], sel);
+      };
+      for (const dy of [140, -140]) { const v = await swipe(2, dy); if (v.join() !== "75,75") throw new Error("панель листали, а масштаб сменился: " + v); }
+      const v = await swipe(40, 3);
+      if (v[0] < 80 || v[0] !== v[1]) throw new Error("ползунок не идёт за пальцем вбок: " + v);
+      await p.evaluate(() => { LOOK.zoom = 100; applyLook(true); go("/server"); });
+      await p.waitForSelector(".ecard[data-name=awg0] .acts button");
+      const a = await p.$eval(".ecard[data-name=awg0] .acts", (e) => e.scrollWidth - e.clientWidth);
+      if (a > 0) throw new Error(`действия сервера шире карточки на ${a}px`);
+      if (/(^|\s)none(\s|$)/.test(await p.innerText("#app"))) throw new Error("на экране сервера «none»");
+    } finally { await c.close().catch(() => {}); }
   });
   await step("плавность: «Уменьшить движение» в системе — переходы и листы без движения", async () => {
     await page.emulateMedia({ reducedMotion: "reduce" });

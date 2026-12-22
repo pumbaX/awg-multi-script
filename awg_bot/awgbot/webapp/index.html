@@ -161,7 +161,9 @@
         border-radius: 3px; border: 1px solid var(--line2); font: 700 10px/1 var(--mono); color: var(--text); }
   .cc svg { width: 15px; height: 15px; }
   .cflag .cc { border: 0; min-width: 0; padding: 0; }
-  .cflag .pulse { position: absolute; right: 5px; bottom: 5px; box-shadow: 0 0 0 2px var(--panel); }
+  /* Точка — на углу самого флага, а не кнопки: кнопка под палец бывает шире */
+  .fbox { position: relative; display: block; flex: none; }
+  .cflag .pulse { position: absolute; right: -4px; bottom: -4px; box-shadow: 0 0 0 2px var(--panel); }
   .pulse { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; animation: pulse 2s infinite; }
   .pulse.bad { background: var(--red); animation: none; }
   .pulse.off { background: var(--dim); animation: none; }
@@ -400,6 +402,10 @@
   .ecard .acts button.bad { color: var(--red); }
   /* Запертое действие (вход не прошёл проверку): видно, но серое — по нажатию объясняет */
   .ecard .acts button.locked, .chips button.locked { opacity: .45; }
+  /* Четыре действия и больше в узкой карточке — значок над словом: в строку они не помещаются */
+  @container (max-width: 390px) {
+    .ecard .acts button:first-child:nth-last-child(n+4), .ecard .acts button:first-child:nth-last-child(n+4) ~ button { flex-direction: column; gap: 3px; font-size: 12px; padding: 8px 2px; }
+  }
   @container (max-width: 290px) { .ecard .acts svg.i { display: none; } }
 
   /* Сводка: крупные цифры, подпись сверху, без карточек — разделены линиями */
@@ -471,7 +477,8 @@
                             padding: 10px 12px; width: 100%; outline: none; min-height: 42px; display: block; }
   textarea { min-height: 96px; resize: vertical; font-family: var(--mono); font-size: 12.5px; }
   input:focus, textarea:focus, select:focus { border-color: var(--acc); box-shadow: 0 0 0 3px var(--acc-soft); }
-  input[type=range] { padding: 0; min-height: 30px; border: 0; background: none; box-shadow: none; accent-color: var(--acc); }
+  input[type=range] { padding: 0; min-height: 30px; border: 0; background: none; box-shadow: none; accent-color: var(--acc); touch-action: pan-y; }
+  ::placeholder { color: var(--dim); opacity: 1; }
   label { display: block; color: var(--muted); font-size: 12.5px; font-weight: 600; margin: 14px 2px 6px; }
   .row { display: flex; gap: 8px; align-items: center; }
   .row button { min-width: 48px; }
@@ -802,6 +809,7 @@
   .chlog-v { font: 700 12.5px var(--mono); color: var(--acc); margin: 14px 0 3px; padding-left: 12px; border-left: 2px solid var(--acc); }
   .chlog-v:first-child { margin-top: 0; }
   .chlog-v span { color: var(--muted); font-weight: 400; }
+  .chlog h4 { margin: 14px 0 4px; font-size: 13.5px; }
   .chlog ul { margin: 4px 0; padding-left: 18px; }
   .chlog li { margin: 4px 0; }
   .chlog p { margin: 6px 0; }
@@ -855,7 +863,7 @@
     /* Флаг без рамки — уже: название с версией и BETA не перекрывается */
     /* --zm — масштаб меньше 100 %: под пальцем кнопка остаётся 32px */
     .cflag { min-width: 32px; min-width: calc(32px / var(--zm, 1)); height: 32px; height: calc(32px / var(--zm, 1)); padding: 0 3px; border-color: transparent; background: none; }
-    .cflag .pulse { right: -1px; bottom: 4px; box-shadow: 0 0 0 2px var(--bg); }
+    .cflag .pulse { box-shadow: 0 0 0 2px var(--bg); }
     .lock { flex-shrink: 0; }
     #app { padding: 18px 14px calc(104px + 0px); padding: 18px 14px calc(104px + env(safe-area-inset-bottom)); }
     h1 { font-size: 25px; margin-bottom: 14px; }
@@ -1214,11 +1222,11 @@
     transition: --st .9s ease; }
   .fx[data-theme="light"] { --rim: rgba(255, 255, 255, .95); --rim2: rgba(255, 255, 255, .7); --lens: rgba(20, 30, 25, .075);
     --lift: 0 1px 2px rgba(60, 50, 30, .08), 0 12px 30px -10px rgba(60, 50, 30, .28); --stk: 15%;
-    --glass: color-mix(in srgb, var(--panel) 72%, transparent); }
+    --glass: color-mix(in srgb, var(--panel) 72%, transparent); --glass2: color-mix(in srgb, var(--bg2) 96%, transparent); }
   /* Читаемость: мелкие подписи и цветной текст — не ниже 4,5:1 */
   .fx[data-theme="light"][data-skin="toolza"] { --dim: #60656e; --muted: #5d626c; --acc: #0a7d4e; --ok: #3f760b; --amber: #955800; --cyan: #0a7080; --red: #bf2a2a; }
   .fx[data-theme="dark"][data-skin="toolza"] { --dim: #8490a8; }
-  .fx[data-theme="light"][data-skin="cards"] { --dim: #5f6d84; --ok: #08695e; --amber: #a34d02; --cyan: #0a7080; --red: #bd2f36; }
+  .fx[data-theme="light"][data-skin="cards"] { --dim: #586579; --ok: #08695e; --amber: #a34d02; --cyan: #0a7080; --red: #bd2f36; }
   .fx[data-theme="dark"][data-skin="cards"] { --dim: #8695ae; }
   .fx[data-theme="light"][data-skin="cards"] .kchip.acc { color: color-mix(in srgb, var(--acc) 88%, #000); }
   .fx[data-theme="dark"][data-skin="cards"] .kchip.acc { color: color-mix(in srgb, var(--acc) 80%, #fff); }
@@ -1393,11 +1401,11 @@
 
   /* Непрозрачность, контраст, покой — по настройкам системы */
   @media (prefers-reduced-transparency: reduce) {
-    .fx { --glass: var(--panel); --glass2: var(--bg2); }
+    .fx, .fx[data-theme="light"] { --glass: var(--panel); --glass2: var(--bg2); }
     .fx .tabbar, .fx .more, .fx .sheet, .fx .bar, .fx .pal .w, .fx .toast, .fx .top::before { backdrop-filter: none; -webkit-backdrop-filter: none; }
   }
   @media (prefers-contrast: more) {
-    .fx { --glass: var(--panel); --glass2: var(--bg2); }
+    .fx, .fx[data-theme="light"] { --glass: var(--panel); --glass2: var(--bg2); }
     .fx .tabbar, .fx .more, .fx .sheet, .fx .bar, .fx .pal .w { box-shadow: 0 0 0 1.5px var(--text); }
   }
   @media (prefers-reduced-motion: reduce) {

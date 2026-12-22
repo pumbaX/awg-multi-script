@@ -562,14 +562,22 @@ function lookPanel() {
   closeMore(); closePal();
   const slider = (k, label, min, max, v, unit, cls = "") => {
     const val = h("b", {}, v + unit);
-    const inp = h("input", { type: "range", min, max, value: v, class: cls || null, "aria-label": label, oninput: () => {
+    // Палец листает панель и задевает ползунок — браузер сразу ставит значение под палец. Ждём, куда он
+    // пойдёт: вбок или нажали и отпустили — меняем, панель поехала (pointercancel) — возвращаем прежнее
+    let hold = null;
+    const settle = () => { if (hold) { hold = null; set(); } };
+    const inp = h("input", { type: "range", min, max, value: v, class: cls || null, "aria-label": label, oninput: () => { if (!hold) set(); },
+      onpointerdown: (ev) => { hold = ev.pointerType === "touch" ? { x: ev.clientX, y: ev.clientY, v: inp.value } : null; },
+      onpointermove: (ev) => { if (hold && Math.abs(ev.clientX - hold.x) > Math.max(6, Math.abs(ev.clientY - hold.y))) settle(); },
+      onpointerup: settle, onpointercancel: () => { if (hold) { inp.value = hold.v; hold = null; } } });
+    const set = () => {
       LOOK[k] = +inp.value;
       if (k === "sat" && LOOK.hue == null) LOOK.hue = 156;
       if (k === "tint" && LOOK.bgHue == null) LOOK.bgHue = 220;
       val.textContent = inp.value + unit;
       if (k === "hue") sw.querySelectorAll(".swt").forEach((b) => b.classList.toggle("on", +b.dataset.h === LOOK.hue));
       applyLook(true);
-    } });
+    };
     return h("label", { class: "sl" }, h("span", {}, label), val, inp);
   };
   let sw = null;
@@ -1327,7 +1335,7 @@ function drawTop() {
   // Страна и состояние awg0 — и в подписи для чтения с экрана: точка состояния цветом ничего не говорит
   const tip = ["О сервере", cc ? countryName(cc) : null, srvState(st)].filter(Boolean).join(" · ");
   const flag = app && S.status ? h("button", { class: "cflag", "aria-label": tip, title: tip, onclick: (ev) => serverInfo(ev.currentTarget) },
-  flagEl(cc, 24) || h("span", { class: "cc" }, cc || icon("globe")), h("i", { class: "pulse " + srvPulse(st) })) : null;
+  h("span", { class: "fbox" }, flagEl(cc, 24) || h("span", { class: "cc" }, cc || icon("globe")), h("i", { class: "pulse " + srvPulse(st) }))) : null;
   const upd = hasUpd();
   // «Карточки» на телефоне и в узком окне: знак и версия «таблеткой», справа — значки
   // без рамок и меню-«бутерброд» (нижней панели разделов нет)
@@ -4142,7 +4150,7 @@ route(/^\/server$/, async (ctx) => {
       [String(d.clients || 0), "Клиентов", "конфигов на сервере", () => go("/clients")],
       [String(d.port), "UDP-порт", d.domain ? "домен " + d.domain : "IP в конфигах"],
       [d.net || "—", "Подсеть", "адреса клиентов"],
-      [(d.mimicry || "none"), "Мимикрия", d.mimicry_domain || (d.mimicry && d.mimicry !== "none" ? "пакеты I1-I5" : "без I1-I5")],
+      [d.mimicry && d.mimicry !== "none" ? d.mimicry : "нет", "Мимикрия", d.mimicry_domain || (d.mimicry && d.mimicry !== "none" ? "пакеты I1-I5" : "без I1-I5")],
     ]) : null,
     // Сервер Amnezia на этом VPS: перенос лучше создания — клиенты остаются со своими конфигами
     !d.exists && amz && amz.container && !amz.migrated ? ecard({ name: "Найден сервер Amnezia", attrs: { "data-name": "amnezia" },
@@ -6283,8 +6291,8 @@ function updateBot(ctx) {
       btn("🔄 Открыть панель заново", () => location.reload(), "btn-primary btn-block")]);
 }
 
-// Список изменений из CHANGELOG.md канала: **жирный**, `код`, пункты «- »,
-// остальное — абзацы. Только DOM-узлы — текст из GitHub не идёт в innerHTML
+// Список изменений из CHANGELOG.md канала: «### подзаголовок», **жирный**, `код`,
+// пункты «- », остальное — абзацы. Только DOM-узлы — текст из GitHub не идёт в innerHTML
 function mdInline(text) {
   return text.split(/(\*\*[^*]+\*\*|`[^`]+`)/).filter(Boolean).map((t) =>
     (t.length > 4 && t.startsWith("**") && t.endsWith("**") ? h("b", {}, t.slice(2, -2))
@@ -6294,7 +6302,8 @@ function mdBlocks(md) {
   const blocks = [];
   for (const raw of (md || "").split("\n")) {
     const line = raw.trim(), last = blocks[blocks.length - 1], li = raw.match(/^[-•]\s+(.*)$/);
-    if (!line) blocks.push(["gap"]);
+    if (!line || /^-{3,}$/.test(line)) blocks.push(["gap"]);
+    else if (/^#{1,6}\s/.test(line)) blocks.push(["h", line.replace(/^#+\s+/, "")]);
     else if (li) blocks.push(["li", li[1].trim()]);
     else if (last && last[0] === "li" && /^\s/.test(raw)) last[1] += " " + line;
     else if (last && last[0] === "p") last[1] += " " + line;
@@ -6309,6 +6318,7 @@ function mdBlocks(md) {
     } else {
       ul = null;
       if (kind === "p") out.push(h("p", {}, mdInline(text)));
+      if (kind === "h") out.push(h("h4", {}, mdInline(text)));
     }
   }
   return out;
