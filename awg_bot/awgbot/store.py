@@ -104,7 +104,8 @@ def note(name: str) -> str:
     return notes().get(name, "")
 
 
-def set_note(name: str, text: str) -> None:
+def set_note(name: str, text: str) -> bool:
+    """False — не записалось (диск полон, нет прав): вызвавший говорит об этом человеку."""
     text = " ".join(text.split())[:NOTE_MAX]
 
     def change(data: dict) -> bool:
@@ -114,21 +115,21 @@ def set_note(name: str, text: str) -> None:
             data.pop(name, None)
         return True
 
-    _modify(NOTES, change)
+    return _modify(NOTES, change)
 
 
-def rename_note(old: str, new: str) -> None:
+def rename_note(old: str, new: str) -> bool:
     def change(data: dict) -> bool:
         if old not in data:
             return False
         data[new] = data.pop(old)
         return True
 
-    _modify(NOTES, change)
+    return _modify(NOTES, change)
 
 
-def drop_note(name: str) -> None:
-    _modify(NOTES, lambda data: data.pop(name, None) is not None)
+def drop_note(name: str) -> bool:
+    return _modify(NOTES, lambda data: data.pop(name, None) is not None)
 
 
 def monitored(name: str) -> bool:
@@ -140,7 +141,7 @@ def strip_tag(text: str) -> str:
     return " ".join(re.sub(re.escape(MONITOR_TAG), " ", text or "", flags=re.I).split())
 
 
-def set_monitored(name: str, on: bool) -> None:
+def set_monitored(name: str, on: bool) -> bool:
     """Мониторинг и текст заметки меняются атомарно относительно других процессов."""
     def change(data: dict) -> bool:
         base = strip_tag(str(data.get(name) or ""))
@@ -152,7 +153,7 @@ def set_monitored(name: str, on: bool) -> None:
             data.pop(name, None)
         return True
 
-    _modify(NOTES, change)
+    return _modify(NOTES, change)
 
 
 # ── Настройки экранов (сортировка списка клиентов) ────────

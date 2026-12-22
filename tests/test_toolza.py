@@ -2594,6 +2594,21 @@ r = api("cert", "remove")
 chk("удаление: acme.sh забывает адрес, файлы и таймер убраны",
     r.get("ok") and not os.path.exists(CERT) and "--remove -d 203.0.113.10" in calls()
     and not os.path.exists(os.path.join(ROOT, "var/lib/awg2/cert")), [r, calls()[-300:]])
+# Порт 80 в UFW: правила — в файле, «порт комментарий»
+UFW_FAKE = (f'R="{TMP}/ufw.rules"; ufw_status_text() {{ echo "Status: active"; while read -r p c; do echo "$p   ALLOW   Anywhere   # $c"; '
+            'done < "$R"; }; ufw_allow() { echo "$1 $2" >> "$R"; }; ufw_delete_matching() { sed -i "/$1/d" "$R"; }; '
+            'export ACME_FAIL_MSG="Verify error: timeout"; ')
+rc, out, _ = bash(UFW_FAKE + ': > "$R"; cert_issue ip >/dev/null; echo "rc=$? [$(cat "$R")]"')
+chk("сертификат не выдан, прежнего нет — порт 80 в UFW снова закрыт", "rc=1 []" in out, out)
+rc, out, _ = bash(UFW_FAKE + 'echo "80/tcp moy-sayt" > "$R"; cert_issue ip >/dev/null; echo "[$(cat "$R")]"')
+chk("порт 80 открыл сам владелец — его правило не тронуто", "[80/tcp moy-sayt]" in out, out)
+rc, out, _ = bash(UFW_FAKE + 'mkdir -p "${CERT_STATE%/*}"; printf "kind=ip\nname=1.2.3.4\n" > "$CERT_STATE"; : > "$R"; cert_issue ip >/dev/null; '
+                  'echo "[$(cat "$R")]"; rm -f "$CERT_STATE"')
+chk("есть прежний сертификат Тулзы — порт 80 остаётся ему для продления", "[80/tcp awg2-cert]" in out, out)
+rc, out, _ = bash('sleep() { :; }; N=0; web_active() { N=$((N + 1)); (( N <= 2 )); }; web_restart; echo "rc=$?"; '
+                  'web_active() { true; }; web_restart; echo "rc=$?"')
+chk("веб-панель упала через секунду после старта — ошибка, а не «работает»",
+    "rc=1" in out.split("работает")[0] and out.strip().endswith("rc=0"), out)
 
 # Готовый сертификат сервера (порт 80 занят Caddy): тестовый CA и сертификат
 # на IP сервера в каталоге Caddy, рядом — самоподписанный и с чужим ключом

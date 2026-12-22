@@ -146,7 +146,7 @@ class MiniApp:
             self.ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
             self.ctx.load_cert_chain(CERT_FULL, CERT_KEY)
             self._mtime = CERT_FULL.stat().st_mtime
-            app = web.Application(client_max_size=64 * 1024)
+            app = web.Application(client_max_size=panel.BODY_MAX)
             app["bot"] = bot
             app.on_response_prepare.append(self._headers)
             app.router.add_get("/", self._index)

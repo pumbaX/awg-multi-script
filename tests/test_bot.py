@@ -2410,6 +2410,89 @@ async def run():
             cd = r.headers.get("Content-Disposition", "")
         chk("файл — alice.conf, вложением", r.status == 200 and cd == 'attachment; filename="alice.conf"'
             and body_ == sd.get("text"), [r.status, cd])
+        # awg2 не ответил — ссылка цела: 503 и без счёта неверных попыток
+        async def dead_call(*args, **kw):
+            return botapi.Result(False, 124, error="awg2 не ответил")
+
+        real_call_s, botapi.call = botapi.call, dead_call
+        shmod._fails.clear()
+        try:
+            async with http.post(base + f"/s/{tok}/data", json={}) as r:
+                sd2 = await r.json(content_type=None)
+        finally:
+            botapi.call = real_call_s
+        async with http.post(base + f"/s/{tok}/data", json={}) as r2:
+            chk("ссылка: сбой awg2 — 503 «попробуйте ещё раз», в счёт адреса не идёт; потом работает",
+                r.status == 503 and "ещё раз" in sd2.get("error", "") and not shmod._fails and r2.status == 200,
+                [r.status, sd2, shmod._fails, r2.status])
+        from awgbot import instlink as inmod
+        itok = inmod.create("clus", "CPUB=", "test")[0]
+        try:
+            answers = {}
+
+            async def inst_call(*args, **kw):
+                return answers[args[1]]
+            botapi.call = inst_call
+            got = []
+            for rows in ([{"name": "clus", "pub": "CPUB="}], []):
+                answers.update(bundle=botapi.Result(False, 1, error="x"), clients=botapi.Result(True, data=rows))
+                shmod._fails.clear()
+                async with http.get(base + f"/api/install/{itok}/package.tar.gz") as r:
+                    got.append((r.status, bool(shmod._fails), inmod._peek(itok) is not None))
+        finally:
+            botapi.call = real_call_s
+            shmod._fails.clear()
+        chk("ссылка установки: сбой awg2 — 503, ссылка не потрачена; клиента нет — недействительна",
+            got == [(503, False, True), (404, True, True)], got)
+        chk("страница ссылки: остаток — от сервера, в секундах", re.search(r'data-left="(29\d|300)"', page) is not None, page[-900:])
+        chk("имя и ссылка с переводом строки не проходят", shmod._lookup(tok + "\n") is None
+            and inmod._peek(itok + "\n") is None and not shmod.NAME_RE.fullmatch("alice\n"))
+        # Секрет — в stdin, если awg2 это умеет; прежнему awg2 — аргументом
+        seen_run, real_run = [], botapi._run
+        ver = {"api": 1}
+
+        async def fake_run(*args, stdin=None, **kw):
+            if args == ("version",):
+                return botapi.Result(True, data=dict(ver))
+            seen_run.append((args, stdin))
+            return botapi.Result(True)
+        botapi._run, was_flag, botapi._secret_stdin = fake_run, botapi._secret_stdin, False
+        try:
+            await botapi.call("warp", "license", "k-k-k")
+            ver["secret_stdin"] = True
+            await botapi.call("warp", "license", "k-k-k")
+            await botapi.call("bot", "proxy", "set", "http://u:p@h:1", "force")
+            await botapi.call("xray", "add", "vless://x")
+            await botapi.call("bot", "proxy", "get")
+        finally:
+            botapi._run, botapi._secret_stdin = real_run, was_flag
+        chk("секреты — через stdin, прежнему awg2 — по-старому", seen_run == [
+            (("warp", "license", "k-k-k"), None), (("warp", "license", "-"), "k-k-k\n"),
+            (("bot", "proxy", "set", "-", "force"), "http://u:p@h:1\n"), (("xray", "add", "-"), "vless://x\n"),
+            (("bot", "proxy", "get"), None)], seen_run)
+        r = await botapi.direct("status", "a\0b")
+        chk("\\0 в аргументе — ошибка вызова, а не исключение", not r.ok and "недопустимые" in r.error, r)
+        # Прокси в боте: «Сохранить всё равно» — только когда не прошла сама проверка
+        from awgbot.sections import botself as bsmod
+        got = []
+        for rc_ in (75, 5):
+            async def px_call(*args, _rc=rc_, **kw):
+                return botapi.Result(False, _rc, error="причина")
+            botapi.call = px_call
+            try:
+                await press("botm:penter")
+                _, buttons = screen(await say("http://1.2.3.4:1"))
+            finally:
+                botapi.call = real_call_s
+            got.append(any(dd.startswith("botm:pforce") for _, dd in buttons))
+        chk("бот, прокси: awg2 занят — без «Сохранить», проверка не прошла — с ним", got == [False, True] and bsmod, [got, buttons])
+        # Загруженные бэкапы старше суток убираются и без новой загрузки
+        from awgbot.sections import backup as bkmod
+        old_up, new_up = bkmod.save_upload(b"old"), bkmod.save_upload(b"new")
+        os.utime(old_up, (time.time() - 90000,) * 2)
+        bkmod.sweep_uploads()
+        chk("загруженный бэкап старше суток удалён, свежий на месте", not old_up.exists() and new_up.exists(), [old_up, new_up])
+        new_up.unlink()
         async with http.get(base + "/s.js") as r:
             chk("скрипт страницы ссылки отдаётся", r.status == 200 and "Скопировать" in await r.text(), r.status)
         async with http.get(base + "/s/" + "A" * 32) as r:

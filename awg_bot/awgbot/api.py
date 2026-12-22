@@ -148,8 +148,35 @@ async def call(*args: Any, stdin: str | bytes | None = None, timeout: float = DE
     return r
 
 
+# Секрет в аргументе виден всем в списке процессов, пока awg2 работает: пароль
+# прокси, ключ Warp+, ссылка выхода Xray. Вместо него — «-», а сам он первой
+# строкой stdin. Ключ — слова команды, секрет — сразу после них.
+SECRET_ARGS = (("bot", "proxy", "set"), ("warp", "license"), ("xray", "add"))
+_secret_stdin = False               # awg2 умеет «-» (поле secret_stdin в version); True — до перезапуска бота
+
+
+async def _hide_secret(args: tuple) -> tuple[tuple, str | None]:
+    """(аргументы, stdin): секрет — в stdin, если установленный awg2 это умеет
+    (прежний сохранил бы «-» как значение — ему по-старому, аргументом)."""
+    global _secret_stdin
+    words = next((w for w in SECRET_ARGS if tuple(str(a) for a in args[:len(w)]) == w), None)
+    if words is None or len(args) <= len(words):
+        return args, None
+    n, value = len(words), str(args[len(words)])
+    if value == "-" or not value.strip() or "\n" in value:
+        return args, None
+    if not _secret_stdin:
+        r = await _run("version", batch=False)
+        _secret_stdin = r.ok and isinstance(r.data, dict) and r.data.get("secret_stdin") is True
+    if not _secret_stdin:
+        return args, None
+    return (*args[:n], "-", *args[n + 1:]), value + "\n"
+
+
 async def _call(args: tuple, stdin: str | bytes | None, timeout: float, env: dict[str, str] | None,
                 fresh: bool, how: list) -> Result:
+    if stdin is None:
+        args, stdin = await _hide_secret(args)
     key = tuple(str(a) for a in args)
     if stdin is not None or env or fresh or not _cacheable(key) or CACHE_TTL <= 0:
         if _writes(key):
@@ -286,8 +313,8 @@ async def _batch_run_inner(items: list) -> None:
 async def _run_proc(args: tuple, stdin: str | bytes | None, timeout: float,
                     env: dict[str, str] | None) -> Result:
     argv = [AWG2, "api", *(str(a) for a in args)]
-    data = stdin.encode() if isinstance(stdin, str) else stdin
     try:
+        data = stdin.encode() if isinstance(stdin, str) else stdin
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.PIPE if data is not None else asyncio.subprocess.DEVNULL,
@@ -297,6 +324,8 @@ async def _run_proc(args: tuple, stdin: str | bytes | None, timeout: float,
         return Result(False, 127, error=f"awg2 не найден ({AWG2}) — установи AWG Toolza")
     except OSError as e:
         return Result(False, 126, error=f"awg2 не запускается: {e}")
+    except ValueError:                  # \0 или половина суррогатной пары: такое ни в аргумент, ни в stdin
+        return Result(False, 2, error="В запросе недопустимые символы")
     try:
         out, err = await asyncio.wait_for(proc.communicate(data), timeout)
     except asyncio.TimeoutError:

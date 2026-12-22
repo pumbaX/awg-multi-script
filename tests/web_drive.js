@@ -159,6 +159,118 @@ const say = (ok, label) => console.log(`${ok ? "OK" : "FAIL"} ${label}`);
       await page.keyboard.press("Enter");
       await page.waitForURL(/#\/client\/alice$/);
     });
+    // Ответ сервера с задержкой: уйти с экрана раньше, чем он придёт
+    const slow = async (re, ms, fn) => {
+      let hits = 0;
+      await page.route(re, async (r) => { hits++; await new Promise((ok) => setTimeout(ok, ms)); await r.continue(); });
+      try { await fn(); if (!hits) throw new Error("запроса не было: " + re); } finally { await page.unroute(re); }
+    };
+    const settled = (re) => page.waitForResponse((r) => re.test(r.url()));
+    await step("обзор обновился сам — поиск и «Ещё» остаются открытыми, набранное на месте", async () => {
+      await page.goto(u + "#/");
+      await page.waitForSelector(".kpis .kpi");
+      await page.keyboard.press("Control+k");
+      await page.keyboard.type("ali");
+      await page.evaluate(() => render());
+      await page.waitForTimeout(300);
+      if (!await page.locator(".pal.on").count() || await page.inputValue("#palq") !== "ali") throw new Error("поиск закрылся или стёрт");
+      await page.keyboard.press("Escape");
+      if (name === "ПК") return;                                  // «Ещё» — только у нижней панели
+      await page.evaluate(() => { toggleMore(); render(); });
+      await page.waitForTimeout(300);
+      if (!await page.evaluate(() => moreEl.classList.contains("on"))) throw new Error("«Ещё» закрылось");
+      // Другой экран по-прежнему закрывает
+      await page.evaluate(() => { location.hash = "/clients"; });
+      await page.waitForFunction(() => !moreEl.classList.contains("on"));
+    });
+    await step("заметка сохраняется, а человек уже нажал «Назад» — остаётся на карточке, второй раз не уводит", async () => {
+      await page.goto(u + "#/clients");
+      await page.waitForSelector("[data-name=alice]");
+      await page.goto(u + "#/client/alice");
+      await page.goto(u + "#/client/alice/note");
+      await page.waitForSelector("textarea[maxlength='190']");
+      await slow(/api\/client\/note$/, 1200, async () => {
+        await page.fill("textarea[maxlength='190']", "ноутбук 2");
+        const done = settled(/api\/client\/note$/);
+        await page.click("button:has-text('Сохранить')");
+        await page.goBack();
+        await page.waitForURL(/#\/client\/alice$/);
+        await done;
+        await page.waitForSelector(".toast:has-text('Заметка сохранена')");
+        await page.waitForTimeout(700);
+        if (!/#\/client\/alice$/.test(page.url())) throw new Error("увело на " + page.url().split("#")[1]);
+        await page.waitForSelector("text=ноутбук 2");           // карточка обновилась
+      });
+    });
+    await step("долгое действие закончилось на другом экране — ввод в форме цел, экран не меняется", async () => {
+      await page.goto(u + "#/server");
+      await page.waitForSelector("h1:has-text('Сервер')");
+      await slow(/api\/call$/, 1200, async () => {
+        await page.evaluate(() => { quick(null, "awg0 перезапущен", ["server", "restart"]); });
+        await page.goto(u + "#/add");
+        await page.waitForSelector("#app input[placeholder=anna_phone]");
+        await page.fill("#app input[placeholder=anna_phone]", "ivan_phone");
+        await page.waitForSelector(".toast:has-text('✅')");
+        await page.waitForTimeout(700);
+        if (await page.inputValue("#app input[placeholder=anna_phone]") !== "ivan_phone") throw new Error("имя стёрто");
+      });
+      // Создание клиента: ушли — на его QR не перебрасывает
+      await slow(/api\/client\/add$/, 1200, async () => {
+        await page.fill("#app input[placeholder=anna_phone]", name === "ПК" ? "awaypc" : "awayph");
+        await page.click("button:has-text('Создать')");
+        await page.goto(u + "#/diag");
+        await page.waitForSelector(".toast:has-text('Клиент создан')");
+        await page.waitForTimeout(700);
+        if (!/#\/diag$/.test(page.url())) throw new Error("перебросило на " + page.url().split("#")[1]);
+      });
+    });
+    await step("ответ 200 с оборванным телом — ошибка, а не «сохранено»", async () => {
+      await page.goto(u + "#/client/alice/note");
+      await page.waitForSelector("textarea[maxlength='190']");
+      await page.route(/api\/client\/note$/, (r) => r.fulfill({ status: 200, contentType: "application/json", body: '{"ok":' }));
+      try {
+        await page.click("button:has-text('Сохранить')");
+        await page.waitForSelector(".sheet:has-text('оборван')");
+        if (!/\/note$/.test(page.url())) throw new Error("экран закрылся");
+        await page.keyboard.press("Escape");
+      } finally { await page.unroute(/api\/client\/note$/); }
+    });
+    await step("браузер не дал скопировать — текст для ручного копирования, а не «Скопировано»", async () => {
+      await page.evaluate(() => {
+        window.__ec = document.execCommand;
+        document.execCommand = () => false;
+        Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: () => Promise.reject(new Error("нет")) } });
+        document.querySelectorAll(".toast").forEach((t) => t.remove());
+        copy("строка 1\n  строка 2");
+      });
+      await page.waitForSelector("[data-name=copy-hand] textarea");
+      const v = await page.inputValue("[data-name=copy-hand] textarea");
+      if (v !== "строка 1\n  строка 2" || await page.locator(".toast").count()) throw new Error("текст: " + JSON.stringify(v));
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => { document.execCommand = window.__ec; delete navigator.clipboard; });
+    });
+    await step("срок ссылки на конфиг — по остатку от сервера, а не по часам устройства; показанный конфиг копируется и после срока", async () => {
+      // Часы устройства спешат на 10 минут
+      const skew = () => { const now = Date.now.bind(Date); window.__skew = 600000; Date.now = () => now() + window.__skew; };
+      await page.goto(u + "#/client/alice/qr");
+      await page.waitForSelector("button:has-text('Ссылка на 5 минут')");
+      await page.evaluate(skew);
+      await page.click("button:has-text('Ссылка на 5 минут')");
+      await page.waitForSelector("[data-name=share] >> text=/действует ещё (5:00|4:5)/");
+      const link = await page.inputValue("[data-name=share] input");
+      const p2 = await ctx.newPage();
+      try {
+        await p2.addInitScript(skew);
+        await p2.goto(link);
+        await p2.waitForSelector("#left:text-matches('ещё (5:00|4:[345])')");
+        await p2.click("#show");
+        await p2.waitForSelector("#text:has-text('PrivateKey')");
+        await p2.evaluate(() => { window.__skew += 400000; });
+        await p2.waitForSelector("#left:has-text('истёк')");
+        if (await p2.locator("#copy").isDisabled()) throw new Error("«Скопировать» погасла вместе со сроком");
+      } finally { await p2.close(); }
+      await page.reload({ waitUntil: "domcontentloaded" });
+    });
     await step(name === "ПК" ? "клиенты на ПК — таблицей, карточка клиента — панелью справа" : "клиенты на телефоне — карточками", async () => {
       await page.goto(u + "#/clients");
       await page.waitForSelector(name === "ПК" ? ".ctable tbody tr[data-name=alice]" : ".ecard[data-name=alice]");

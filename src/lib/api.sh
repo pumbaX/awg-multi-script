@@ -74,6 +74,9 @@ _api_wants_stdin() {
     # С номером подписки (xray sub 2 set) — те же слова на одно дальше
     "xray sub") local w=("${@:3}"); [[ "${w[0]:-}" =~ ^[1-9]$ ]] && w=("${w[@]:1}")
                 [[ "${w[0]:-}" == set || "${w[0]:-}" == skip || "${w[0]:-} ${w[1]:-}" == "app custom" ]] ;;
+    # Секреты «-»: значение — первой строкой stdin (_api_secret)
+    "warp license"|"xray add") [[ "${3:-}" == - ]] ;;
+    "bot proxy") [[ "${3:-} ${4:-}" == "set -" ]] ;;
     *) return 1 ;;
   esac
 }
@@ -81,6 +84,16 @@ _api_stdin() {
   (( API_STDIN_READ )) && return 0
   API_STDIN_READ=1
   [[ -t 4 ]] || cat <&4 > "$API_IN"
+}
+# Секрет команды → REPLY: аргументом (как раньше) или, если он «-», — первой
+# строкой stdin: аргументы видны всем в списке процессов, пока awg2 работает
+_api_secret() {
+  REPLY="${1:-}"
+  [[ "$REPLY" == - ]] || return 0
+  REPLY=""
+  _api_stdin
+  IFS= read -r REPLY < "$API_IN" || true
+  REPLY="${REPLY%$'\r'}"
 }
 
 # «up» — работает, «off» — настроен и выключен, «none» — не настроен.
@@ -671,9 +684,10 @@ _api_warp() {
         *) _api_usage "warp health on|off" ;;
       esac ;;
     license)
-      [[ -n "${1:-}" ]] || { _api_usage "warp license КЛЮЧ"; return; }
+      _api_secret "${1:-}"
+      [[ -n "$REPLY" ]] || { _api_usage "warp license КЛЮЧ|- (- — ключ через stdin)"; return; }
       [[ "$be" == wg ]] || { err "Warp+ — только для бэкенда wg"; return 1; }
-      warp_license_set "$1" ;;
+      warp_license_set "$REPLY" ;;
     import)
       [[ "$be" == wg ]] || { err "Импорт профиля — только для бэкенда wg"; return 1; }
       _api_stdin
@@ -728,8 +742,9 @@ _api_xray() {
       { _kv up:b "$up"; _kv ok:b "$ok"; _kv why "$why"; } | api_obj ;;
     install) xray_install update ;;
     add)
-      [[ -n "${1:-}" ]] || { _api_usage "xray add ССЫЛКА"; return; }
-      xray_add_link "$1" ;;
+      _api_secret "${1:-}"
+      [[ -n "$REPLY" ]] || { _api_usage "xray add ССЫЛКА|- (- — ссылка через stdin)"; return; }
+      xray_add_link "$REPLY" ;;
     del)
       [[ -n "${1:-}" ]] || { _api_usage "xray del ТЕГ"; return; }
       xray_del_tag "$1" ;;
@@ -1200,8 +1215,9 @@ _api_bot() {
             printf '%s\t%s\t%s\n' "${line%%|*}" "${line#*|}" "$([[ "$line" == *"НЕ отвечает" ]] && echo 0 || echo 1)"
           done < <(_bot_proxy_candidates) | api_rows url label ok:b ;;
         set)
-          [[ -n "${2:-}" ]] || { _api_usage "bot proxy set URL [force]"; return; }
-          bot_proxy_set "$2" "${3:-}" ;;
+          _api_secret "${2:-}"
+          [[ -n "$REPLY" ]] || { _api_usage "bot proxy set URL|- [force] (- — адрес через stdin)"; return; }
+          bot_proxy_set "$REPLY" "${3:-}" ;;
         clear) bot_proxy_set "" ;;
         *) _api_usage "bot proxy get|check|candidates|set URL [force]|clear" ;;
       esac ;;
@@ -1451,7 +1467,7 @@ _api_job_start() {
   if _api_wants_stdin "$@"; then _api_stdin; cp "$API_IN" "$dir/stdin"; fi
   : > "$dir/log"
   unit=$(_api_job_unit "$id")
-  { _kv id "$id"; _kv cmd "$*"; _kv started:n "$(date +%s)"; _kv unit "$unit"
+  { _kv id "$id"; _kv cmd "$(_api_shown "$@")"; _kv started:n "$(date +%s)"; _kv unit "$unit"
     _kv cancel:b "$(_b _api_job_cancellable "$@")"; } | py json-kv > "$dir/meta.json"
   [[ -n "${AWG2_UPDATE_CHANNEL:-}" ]] && envs+=("--setenv=AWG2_UPDATE_CHANNEL=$AWG2_UPDATE_CHANNEL")
   if command -v systemd-run &>/dev/null \
@@ -1464,7 +1480,7 @@ _api_job_start() {
     echo "$!" > "$dir/pid"
   fi
   { _kv id "$id"; _kv unit "$unit"; _kv cancel:b "$(_b _api_job_cancellable "$@")"; } | api_obj
-  ok "Задача $id: $*"
+  ok "Задача $id: $(_api_shown "$@")"
 }
 
 # Задачи, которые можно прервать без вреда: поиск и диагностика ничего не
@@ -1704,7 +1720,8 @@ api_dispatch() {
   local cmd="${1:-help}"
   shift || true
   case "$cmd" in
-    version) { _kv version "$VERSION_SHOW"; _kv api:n "$API_VERSION"; _kv channel "$UPDATE_CHANNEL"
+    # secret_stdin — секреты принимаются через stdin («-», _api_secret): бот и панель смотрят сюда
+    version) { _kv version "$VERSION_SHOW"; _kv api:n "$API_VERSION"; _kv secret_stdin:b 1; _kv channel "$UPDATE_CHANNEL"
                _kv update "$(update_available || true)"; } | api_obj ;;
     status) _api_status ;;
     server) _api_server "$@" ;;

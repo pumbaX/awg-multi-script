@@ -244,7 +244,7 @@ async def _install_name(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 @ask.on("wo_iname")
 async def _install_name_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     v = ask.text_of(msg)
-    if not NAME_RE.match(v):
+    if not NAME_RE.fullmatch(v):
         await ask.retry(msg, state, ctx, "Имя: латиница, цифры, _ и -, до 32 символов")
         return
     o = dict((await state.get_data()).get("wgobf") or {}, client=v)
@@ -277,7 +277,7 @@ async def _add(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 @ask.on("wo_add")
 async def _add_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     name = ask.text_of(msg)
-    if not NAME_RE.match(name):
+    if not NAME_RE.fullmatch(name):
         await ask.retry(msg, state, ctx, "Имя: латиница, цифры, _ и -, до 32 символов")
         return
     r = await api.call("wgobf", "add", name)
@@ -355,7 +355,7 @@ async def _ren(cb: CallbackQuery, state: FSMContext, name: str) -> None:
 @ask.on("wo_ren")
 async def _ren_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     new = ask.text_of(msg)
-    if not NAME_RE.match(new):
+    if not NAME_RE.fullmatch(new):
         await ask.retry(msg, state, ctx, "Имя: латиница, цифры, _ и -, до 32 символов")
         return
     r = await api.call("wgobf", "rename", ctx["old"], new)
@@ -369,11 +369,13 @@ async def _ren_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
 
 @act("mon")
 async def _mon(cb: CallbackQuery, state: FSMContext, name: str) -> None:
-    if not NAME_RE.match(name):
+    if not NAME_RE.fullmatch(name):
         await cb.answer("Кнопка устарела — открой клиента заново", show_alert=True)
         return
     on = not store.monitored(store.WGOBF + name)
-    store.set_monitored(store.WGOBF + name, on)
+    if not store.set_monitored(store.WGOBF + name, on):
+        await cb.answer("❌ Не записалось — проверь место на диске сервера", show_alert=True)
+        return
     await cb.answer("🔔 Мониторинг включён" if on else "🔕 Мониторинг выключен")
     await _view(cb, state, name)
 
@@ -421,7 +423,7 @@ async def _restart(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 @act("rt")
 async def _rt(cb: CallbackQuery, state: FSMContext, who: str) -> None:
     back_to = "wo" if who == "*" else act.data("v", who)
-    if who != "*" and not NAME_RE.match(who):
+    if who != "*" and not NAME_RE.fullmatch(who):
         await cb.answer("Кнопка устарела — открой раздел заново", show_alert=True)
         return
     d = await api.data("wgobf", "status", default={}) or {}
@@ -451,7 +453,7 @@ async def _rt(cb: CallbackQuery, state: FSMContext, who: str) -> None:
 async def _rs(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     who, _, code = arg.partition("|")
     route = next((r for c, r, _ in route_options(await api.data("wgobf", "status", default={}) or {}) if c == code), None)
-    if route is None or (who != "*" and not NAME_RE.match(who)):
+    if route is None or (who != "*" and not NAME_RE.fullmatch(who)):
         await _rt(cb, state, who)            # выходы поменялись — экран заново
         return
     if route.startswith("xray"):
@@ -501,7 +503,7 @@ async def _tun_start(cb: CallbackQuery, kind: str, mode: str, back: str) -> None
 @act("ton")
 async def _ton(cb: CallbackQuery, state: FSMContext, who: str) -> None:
     back = act.data("rt", who)
-    if who != "*" and not NAME_RE.match(who):
+    if who != "*" and not NAME_RE.fullmatch(who):
         await cb.answer("Кнопка устарела — открой раздел заново", show_alert=True)
         return
     kind = await _route_kind(who)
@@ -523,7 +525,7 @@ async def _ton(cb: CallbackQuery, state: FSMContext, who: str) -> None:
 @act("tsw")
 async def _tsw(cb: CallbackQuery, state: FSMContext, who: str) -> None:
     back = act.data("rt", who)
-    kind = await _route_kind(who) if who == "*" or NAME_RE.match(who) else ""
+    kind = await _route_kind(who) if who == "*" or NAME_RE.fullmatch(who) else ""
     if not kind:
         await _rt(cb, state, who)
         return
@@ -638,7 +640,7 @@ async def _preset_add(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 @ask.on("wo_pname")
 async def _preset_add_name(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     name = ask.text_of(msg)
-    if not PRESET_RE.match(name) or name in ("main", "all"):
+    if not PRESET_RE.fullmatch(name) or name in ("main", "all"):
         await ask.retry(msg, state, ctx, "Имя: латиница, цифры и _, до 16; main и all заняты")
         return
     d = await _status()
@@ -655,7 +657,7 @@ async def _preset_add_name(msg: Message, state: FSMContext, ctx: ask.Ctx) -> Non
 @act("pam")
 async def _preset_add_go(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     name, _, mask = arg.partition("|")
-    if not PRESET_RE.match(name) or mask not in MASKS:
+    if not PRESET_RE.fullmatch(name) or mask not in MASKS:
         await cb.answer("Кнопка устарела — открой профили заново", show_alert=True)
         return
     await jobs.start(cb, f"Профиль {name}", "wgobf", "preset", "add", name, f"masking={mask}",
@@ -665,7 +667,7 @@ async def _preset_add_go(cb: CallbackQuery, state: FSMContext, arg: str) -> None
 @act("pm")
 async def _preset_mask(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     name, _, mask = arg.partition("|")
-    if not (name == "main" or PRESET_RE.match(name)) or mask not in MASKS:
+    if not (name == "main" or PRESET_RE.fullmatch(name)) or mask not in MASKS:
         await cb.answer("Кнопка устарела — открой профиль заново", show_alert=True)
         return
     # MEDIA впервые — сборка обфускатора Phobos: задачей, с журналом
@@ -679,7 +681,7 @@ _NUM_ASK = {"pd": ("dummy", "max-dummy: 0-1024 байт (по умолчанию
 
 
 async def _num_ask(cb: CallbackQuery, state: FSMContext, name: str, code: str) -> None:
-    if not (name == "main" or PRESET_RE.match(name)):
+    if not (name == "main" or PRESET_RE.fullmatch(name)):
         await cb.answer("Кнопка устарела — открой профиль заново", show_alert=True)
         return
     field, prompt = _NUM_ASK[code]
@@ -758,7 +760,7 @@ async def _preset_del_ok(cb: CallbackQuery, state: FSMContext, name: str) -> Non
 # Профиль клиента: кнопка — номер профиля в списке (имя профиля и клиента в 64 байта не всегда влезут)
 @act("cp")
 async def _client_preset(cb: CallbackQuery, state: FSMContext, name: str) -> None:
-    if not NAME_RE.match(name):
+    if not NAME_RE.fullmatch(name):
         await cb.answer("Кнопка устарела — открой клиента заново", show_alert=True)
         return
     d = await _status()
@@ -781,7 +783,7 @@ async def _client_preset(cb: CallbackQuery, state: FSMContext, name: str) -> Non
 async def _client_preset_set(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     name, _, idx = arg.partition("|")
     ps = [p for p in (await _status()).get("presets") or [] if isinstance(p, dict)]
-    if not NAME_RE.match(name) or not idx.isdigit() or int(idx) >= len(ps):
+    if not NAME_RE.fullmatch(name) or not idx.isdigit() or int(idx) >= len(ps):
         await cb.answer("Кнопка устарела — открой клиента заново", show_alert=True)
         return
     preset = ps[int(idx)]["name"]

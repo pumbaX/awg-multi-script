@@ -177,10 +177,13 @@ async def _apply_proxy(target: ui.Target, state: FSMContext, url: str, force: bo
         return
     # Адрес для «сохранить всё равно» — только в памяти бота: в callback_data
     # ему не место (там может быть пароль)
-    n = await ui.stash(state, "proxy", url)
+    # «Всё равно» — только когда не прошла сама проверка (rc 5; у прежнего awg2 — текстом): занятый
+    # awg2 или неверный адрес о прокси ничего не говорят
+    dead = not force and (r.rc == 5 or "Telegram не отвечает" in r.message)
+    n = await ui.stash(state, "proxy", url) if dead else ""
     await ui.render(target, ui.fail(r, "Прокси")
-                    + ("" if force else "\n\n<i>⚠️ Сохранить — записать адрес, хоть проверка и не прошла</i>"),
-                    ui.kb(("⚠️ Сохранить", act.data("pforce", n)) if not force else None,
+                    + ("" if not dead else "\n\n<i>⚠️ Сохранить — записать адрес, хоть проверка и не прошла</i>"),
+                    ui.kb(("⚠️ Сохранить", act.data("pforce", n)) if dead else None,
                           ui.back(act.data("proxy"))))
 
 

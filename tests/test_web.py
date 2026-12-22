@@ -196,6 +196,46 @@ try:
     st, d = c.api("api/download", {"what": "conf", "name": "../../etc/passwd"})
     chk("имя клиента с путём — отказ", st == 400, [st, d])
 
+    # Архив всех конфигов — с приватными ключами: отдан — на сервере не остаётся
+    st, hd, data = c.req(BASE + "api/download", {"what": "export"})
+    left = [f for _, _, fs in os.walk(ROOT) for f in fs if f.startswith("awg_clients_")]
+    chk("архив всех конфигов: скачан, копии на сервере не осталось", st == 200 and len(data) > 100
+        and "awg_clients_" in hd.get("Content-Disposition", "") and not left, [st, hd, left])
+
+    print("Кривые и большие запросы")
+    text = "[Interface]\nPrivateKey = x\n" + "# note\n" * 9000
+    st, d = c.api("api/call", {"args": ["log", "manager", "1"], "stdin": text})
+    chk("конфиг около 64 КБ (в JSON больше) — принимается", len(text) <= 64 * 1024 and len(json.dumps(text)) > 64 * 1024
+        and st == 200 and d.get("ok") is True, [len(text), st, d])
+    st, d = c.api("api/call", {"args": ["status"], "stdin": "x" * 300 * 1024})
+    chk("слишком большой запрос — 413 с понятным текстом, а не голый код", st == 413 and "КБ" in d.get("error", ""), [st, d])
+    bad = [c.api("api/call", {"args": ["status", s]})[0] for s in ("a\0b", "\ud800")]
+    bad += [c.api("api/call", {"args": ["status"], "stdin": "a\0b"})[0], c.api("api/client/note", {"name": "alice", "text": "\udfff"})[0],
+            c.api("api/client/add", {"name": "nulls", "expire": "+1d\0"})[0], c.api("api/login", {"user": "\ud800", "password": "x"})[0]]
+    chk("\\0 и половина суррогатной пары — 400, не 500", bad == [400] * 6, bad)
+    st = [c.api("api/client/note", {"name": "alice\n", "text": "мусор"})[0], c.api("api/client/mon", {"name": "alice\n", "on": True})[0],
+          c.api("api/client/del", {"names": ["alice\n"]})[0]]
+    notes = open(os.path.join(ROOT, "..", "botstate", "notes.json")).read()
+    chk("имя с переводом строки — отказ, в заметки не попадает", st == [400] * 3 and "мусор" not in notes, [st, notes])
+    # Диск полон или нет прав: замок заметок не открыть
+    lock = os.path.join(ROOT, "..", "botstate", "notes.json.lock")
+    os.replace(lock, lock + ".was")
+    os.mkdir(lock)
+    st = [c.api("api/client/note", {"name": "alice", "text": "новая"}), c.api("api/client/mon", {"name": "alice", "on": True}),
+          c.api("api/wgobf/mon", {"name": "ob1", "on": True})]
+    os.rmdir(lock)
+    os.replace(lock + ".was", lock)
+    chk("заметка и мониторинг не записались — ошибка, а не «сохранено»",
+        all(s == 503 and "диск" in d.get("error", "") for s, d in st) and c.api("api/client/note", {"name": "alice", "text": "ноутбук"})[0] == 200, st)
+    # Бот установлен рядом: владельцы — из его конфига, процесс панели их сам не загружает
+    bconf = os.path.join(ROOT, "..", "no-bot.conf")
+    zero = c.api("api/bot/info")[1]
+    open(bconf, "w").write("BOT_TOKEN=1:A\nADMIN_ID=222, 111\n")
+    st, d = c.api("api/bot/info")
+    os.remove(bconf)
+    chk("раздел «Бот» в веб-панели: владельцы из конфига бота; бота нет — 0",
+        zero.get("owners") == 0 and d.get("owners") == 2 and (d.get("admins") or {}).get("owners") == [111, 222], [zero, d])
+
     print("Ссылка на конфиг")
     st, d = c.api("api/client/share", {"name": "alice"})
     surl = d.get("url") or ""

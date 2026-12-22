@@ -102,6 +102,7 @@ function perfNote(path, body, ms, st) {
   PERF.req.unshift(rec); PERF.req.length = Math.min(PERF.req.length, 40);
   if (PERF.cur) { PERF.cur.calls++; PERF.cur.awg = Math.max(PERF.cur.awg, ...awg.map((a) => a[1]), 0); }
 }
+const CUT_REPLY = "Ответ сервера оборван — действие могло завершиться, проверь результат";
 async function post(path, body = {}, bg = false, ms = 0) {
   const t0 = performance.now();
   const headers = WEB ? { "Content-Type": "application/json" }
@@ -110,7 +111,7 @@ async function post(path, body = {}, bg = false, ms = 0) {
   const wait = ms || postWait(path, body);
   const ac = window.AbortController ? new AbortController() : null;
   const timer = ac ? setTimeout(() => ac.abort(), wait) : 0;
-  let r, d;
+  let r, d, cut = false;
   try {
     r = await fetch(url(path), {
       method: "POST",
@@ -119,7 +120,8 @@ async function post(path, body = {}, bg = false, ms = 0) {
       body: JSON.stringify(body),
       signal: ac ? ac.signal : undefined,
     });
-    d = await r.json().catch(() => ({}));
+    // Ответ 200, а тело оборвалось — это не «готово»: итог неизвестен
+    d = await r.json().catch(() => { cut = r.ok; return {}; });
     try { perfNote(path, body, performance.now() - t0, r.headers.get("Server-Timing")); } catch (_) { /* замер не мешает работе */ }
   } catch (e) {
     // «Failed to fetch» / «Load failed» — это обрыв связи, так и пишем
@@ -127,6 +129,7 @@ async function post(path, body = {}, bg = false, ms = 0) {
       : "Нет связи с сервером");
   } finally { clearTimeout(timer); }
   if (ac && ac.signal.aborted) throw new Error(`Сервер не ответил за ${Math.round(wait / 1000)} с — действие могло завершиться на сервере`);
+  if (cut) throw new Error(CUT_REPLY);
   if (WEB && r.status === 401 && d.login) { showLogin(); const e = new Error("Нужен вход"); e.login = true; throw e; }
   if (!r.ok || d.ok === false) {
     const e = new Error(d.error || `HTTP ${r.status}`);
@@ -1169,7 +1172,7 @@ function drawNav() {
   h("span", { class: "mi" }, icon(ic), p === "/update" && hasUpd() ? h("i", { class: "badge" }) : null), t))));
 }
 // Нажали раздел, который уже открыт: адрес тот же, hashchange не будет — обновить экран
-function sameTab(ev, p) { if (curPath() === p) { ev.preventDefault(); render(); } }
+function sameTab(ev, p) { if (curPath() === p) { ev.preventDefault(); closeMore(); render(); } }
 function moreGo(p) {
   closeMore();
   if (p === "look") lookPanel();
@@ -1302,11 +1305,28 @@ function fail(e) {
   // Без Telegram (веб-панель) — тем же листом, что и длинная ошибка, а не окном браузера
   if (!tg || !tg.showAlert) return logSheet("❌ " + e.message, tail || false);
   // Длинная ошибка с хвостом журнала — листом снизу, целиком
-  if (text.length <= POPUP_MAX) tg.showAlert(text); else logSheet("❌ " + (e.message || "Ошибка").slice(0, 80), text);
+  if (text.length <= POPUP_MAX) {
+    try { tg.showAlert(text); return; } catch (_) { /* окно уже открыто или клиент старый — листом */ }
+  }
+  logSheet("❌ " + (e.message || "Ошибка").slice(0, 80), text);
 }
 function confirmTg(text) {
-  text = popupText(text);
-  return new Promise((ok) => (tg && tg.showConfirm ? tg.showConfirm(text, ok) : ok(window.confirm(text))));
+  return new Promise((ok) => {
+    if (!tg || !tg.showConfirm) return ok(window.confirm(popupText(text)));
+    // Telegram бросает исключение, когда другое его окно ещё открыто или клиент старый:
+    // без своего листа кнопка молча не делала бы ничего
+    try { tg.showConfirm(popupText(text), ok); } catch (_) { confirmSheet(text).then(ok); }
+  });
+}
+function confirmSheet(text) {
+  return new Promise((done) => {
+    let close = null;
+    const box = h("div", { class: "sheet", "data-name": "confirm" }, h("h3", {}, "Подтверди действие"),
+      h("div", { style: "white-space:pre-line;margin:0 4px 12px" }, text),
+      h("button", { class: "btn-primary", onclick: () => { done(true); close(); } }, "Да"),
+      h("button", { class: "muted", onclick: () => close() }, "Отмена"));
+    close = sheetOpen(box, () => done(false));
+  });
 }
 // Окно поверх страницы (лист, палитра, карточка справа, «Тема»): фокус —
 // внутрь, Tab не уходит на страницу под ним, закрыли — фокус обратно к кнопке,
@@ -1365,17 +1385,34 @@ function sheet(title, options) {
     close = sheetOpen(box, () => done(null));
   });
 }
-// Кнопка на время действия гаснет; ошибка — всплывающим окном
+// Кнопка на время действия гаснет; ошибка — всплывающим окном. fn(here): here() —
+// человек всё ещё на экране, с которого начал (stay): переходы и перерисовка — только тогда
 async function busy(btn, fn) {
+  const here = stay();
   if (btn) btn.disabled = true;
-  try { return await fn(); } catch (e) { fail(e); } finally { if (btn) btn.disabled = false; }
+  try { return await fn(here); } catch (e) { fail(e); } finally { if (btn) btn.disabled = false; }
 }
 async function copy(text) {
+  let ok = true;
   try { await navigator.clipboard.writeText(text); } catch (_) {
     const ta = h("textarea", {}, text);
-    document.body.append(ta); ta.select(); document.execCommand("copy"); ta.remove();
+    document.body.append(ta); ta.select();
+    try { ok = document.execCommand("copy"); } catch (_e) { ok = false; }
+    ta.remove();
   }
+  if (!ok) return copyByHand(text);
   haptic(); toast("Скопировано");
+}
+// Браузер не дал скопировать — текст на экране, уже выделенный
+function copyByHand(text) {
+  let close = null;
+  haptic("error");
+  const ta = h("textarea", { readonly: "", style: "min-height:140px", "aria-label": "Текст для копирования" }, text);
+  const box = h("div", { class: "sheet", "data-name": "copy-hand" }, h("h3", {}, "Скопировать не вышло"),
+    h("div", { class: "muted small", style: "margin:0 4px 8px" }, "Браузер не дал доступ к буферу обмена — скопируй выделенный текст сам."),
+    ta, h("button", { onclick: () => close() }, "Закрыть"));
+  close = sheetOpen(box);
+  ta.focus(); ta.select();
 }
 
 // ── Роутер: #/путь, «Назад» — кнопка Telegram ──────────────
@@ -1389,6 +1426,16 @@ const go = (path) => { if (curPath() === path) render(); else location.hash = pa
 const replace = (path) => { location.replace("#" + path); };
 const back = () => (history.length > 1 ? history.back() : go("/"));
 const CLIENT_SUB = /^\/client\//;
+// Номер посещения экрана: растёт, когда открыт другой экран, но не когда обновлён
+// тот же. here = stay() до запроса; после ответа here() — человек всё ещё на том же
+// экране. Иначе перерисовка стёрла бы ввод на новом, а «Назад» увело бы с него
+let visit = 0;
+const stay = () => { const v = visit, p = curPath(); return () => v === visit && p === curPath(); };
+// Сохранено — шаг назад; человек уже сам вернулся на экран path — обновить его
+function backTo(here, path) { if (here()) back(); else if (curPath() === path) render(); }
+// Переименовано — на карточку с новым именем; ушли с экрана — только если на
+// экране осталась карточка (или её подэкран) со старым именем
+function renamedTo(here, was, now) { if (here()) backWith(() => now); else if ((curPath() + "/").indexOf(was + "/") === 0) replace(now); }
 
 function openDrawer(path) {
   const sub = /^\/client\/[^/]+\/./.test(path), name = decodeURIComponent((path.match(/^\/client\/([^/]+)/) || [])[1] || "");
@@ -1521,9 +1568,9 @@ async function render() {
     if (to && to !== path) return replace(to);
   }
   // Другой экран — листы и панели прежнего закрываются (выбор в них уже ни к чему)
-  if (path !== shownPath) closeOverlays();
+  // Тот же экран обновился сам (свежие данные обзора) — поиск и «Ещё» остаются открытыми
+  if (path !== shownPath) { visit++; closeOverlays(); closePal(); closeMore(); }
   shownPath = path;
-  closePal(); closeMore();
   if (tg && tg.BackButton) tg.BackButton[path === "/" ? "hide" : "show"]();
   drawNav();
   const toDrawer = railOn() && CLIENT_SUB.test(path);
@@ -1675,6 +1722,7 @@ function jobReached(stages, text) {
 // Ушли с экрана — задача на сервере идёт дальше: опрос продолжается без
 // отрисовки, итог — подсказкой. Пока идёт — «Назад» (уйти, не прерывая) и у
 // поиска и диагностики «Отменить» (awg2 прерывает только их, cancel в ответе старта).
+// Возвращает: удалась ли задача; undefined — итог не известен (нет связи, вход).
 async function runJob(ctx, title, args, done, opts = {}) {
   const started = Date.now(), name = plainTitle(title);
   const state = pill("идёт", "accent");
@@ -1717,7 +1765,7 @@ async function runJob(ctx, title, args, done, opts = {}) {
     finish(false, "ошибка"); time.textContent = e.message;
     log.textContent = (e.log || "").trim() || "задача не запустилась";
     haptic("error"); foot.replaceChildren(backBtn(false));
-    return;
+    return false;
   }
   runFoot();
   let offset = 0, text = "", lostAt = 0;
@@ -1771,7 +1819,7 @@ async function runJob(ctx, title, args, done, opts = {}) {
     if (!live) {
       haptic(ok ? "success" : stopped ? "warning" : "error");
       toast(ok ? `✅ ${name}: готово` : stopped ? `✖️ ${name}: отменено` : `❌ ${name}: ошибка — журнал: Диагностика → Журналы`, 6000);
-      return;
+      return ok;
     }
     finish(ok, ok ? "готово" : stopped ? "отменено" : "ошибка", st.data && st.data.version);
     if (!ok) time.textContent = stopped ? "Отменено — ничего не изменилось"
@@ -1779,7 +1827,7 @@ async function runJob(ctx, title, args, done, opts = {}) {
     haptic(ok ? "success" : stopped ? "warning" : "error");
     foot.replaceChildren(...[].concat(ok && done ? done(st.data) : [], backBtn(ok)).flat(Infinity)
       .filter((n) => n != null && n !== false));
-    return;
+    return ok;
   }
 }
 
@@ -1792,12 +1840,12 @@ function outcome(log, fallback) {
   return lines.slice(-3).join("\n") || fallback;
 }
 // Быстрое действие: итог — подсказкой, ошибка — окном с журналом, затем
-// экран перерисовывается (then(r) — вместо перерисовки)
+// экран перерисовывается (then(r) — вместо перерисовки), если с него не ушли
 function quick(btn, title, args, then = render, timeout = 600) {
-  return busy(btn, async () => {
+  return busy(btn, async (here) => {
     const r = await callR(args, { timeout });
     haptic(); toast("✅ " + outcome(r.log, title), 3500);
-    then(r);
+    if (here()) then(r);
   });
 }
 async function quickAsk(btn, question, title, args, then) {
@@ -1830,12 +1878,12 @@ function logSheet(title, text) {
     h("button", { onclick: () => close() }, "Закрыть"));
   close = sheetOpen(box);
 }
-// Переключатель строкой: onToggle(новое) — промис; ошибка оставляет как было
+// Переключатель строкой: onToggle(новое, here) — промис; ошибка оставляет как было
 function switchRow(title, sub, on, onToggle) {
   const sw = h("div", { class: "switch" + (on ? " on" : "") });
-  return h("div", { class: "card item", onclick: () => busy(null, async () => {
+  return h("div", { class: "card item", onclick: () => busy(null, async (here) => {
     const next = !sw.classList.contains("on");
-    await onToggle(next);
+    await onToggle(next, here);
     sw.classList.toggle("on", next);
     haptic();
   }) }, h("div", { class: "main" }, h("div", { class: "title wrap" }, title), sub ? h("div", { class: "sub wrap" }, sub) : null), sw);
@@ -2102,18 +2150,21 @@ const wgobfOnBtn = (ctx, route, d, all) => {
 // Выход выбран: туннель маршрута выключен — включить его отсюда же. Одновременно
 // работает только один туннель: другой — спросить и выключить (как на экране «Туннели»)
 async function wgobfRouteGo(ctx, b, who, v, d) {
-  const k = wgobfSplit(v)[0], all = who === "all";
+  const k = wgobfSplit(v)[0], all = who === "all", here = stay();
   const ok = await busy(b, async () => {
     if (v.indexOf("xray") === 0 && d.xray === "up") toast("Перенастраиваю Xray…", 4000);
     await callR(["wgobf", "route", who, v]);
     haptic(); toast(`${all ? "Клиенты обфускатора" : "Выход " + who}: ${wgobfRouteLabel(v)}`); return true;
   });
-  if (!ok || !WG_TUN[k] || d[k] !== "off") return ok && render();
+  if (!ok || !here()) return;            // ушли с экрана — спрашивать и обновлять уже нечего
+  if (!WG_TUN[k] || d[k] !== "off") return render();
   return wgobfTunnelOn(ctx, b, k, all);
 }
 async function wgobfTunnelOn(ctx, b, k, all) {
+  const here = stay();
   const [t, e] = await Promise.all([call("tunnels", "status").catch(() => null),
     k === "exits" ? call("exits", "status").catch(() => null) : null]);
+  if (!here()) return;
   const other = Object.keys(TUN_DOWN).filter((x) => x !== k && (t || {})[x] === "up");
   const name = TUN_NAME[k], was = other.map((x) => TUN_NAME[x]).join(", ");
   // Exit-ноды — в их режиме, как на экране «Туннели»: «все» уводит и клиентов AWG
@@ -2121,12 +2172,12 @@ async function wgobfTunnelOn(ctx, b, k, all) {
   const now = `${name} ${k === "exits" ? "выключены" : "выключен"} — ${all ? "клиенты пока идут" : "клиент пока идёт"} напрямую.`
     + (k === "exits" && mode === "all" ? " Режим exit-нод «все клиенты»: через них пойдут и клиенты AWG." : "");
   if (!await confirmTg(other.length ? `${now} Сейчас работает ${was}, а одновременно — только один туннель. Выключить ${was} `
-    + `и включить ${name}? Кто идёт через ${was}, пойдёт напрямую, пока его не включат.` : `${now} Включить ${name}?`)) return render();
-  if (!await busy(b, async () => { for (const x of other) await callR(TUN_DOWN[x]); return true; })) return render();
+    + `и включить ${name}? Кто идёт через ${was}, пойдёт напрямую, пока его не включат.` : `${now} Включить ${name}?`)) return here() && render();
+  if (!await busy(b, async () => { for (const x of other) await callR(TUN_DOWN[x]); return true; })) return here() && render();
   if (k !== "exits") return runJob(ctx, "Включение " + name, [k, "up"]);
   return busy(b, async () => {
     const r = await callR(["exits", "up", mode]);
-    haptic(); toast("✅ " + outcome(r.log, "Exit-ноды включены"), 3500); render();
+    haptic(); toast("✅ " + outcome(r.log, "Exit-ноды включены"), 3500); if (here()) render();
   });
 }
 
@@ -2842,7 +2893,7 @@ async function removeClients(btn, names, after) {
   const list = names.slice(0, 5).join(", ") + (names.length > 5 ? ` и ещё ${names.length - 5}` : "");
   if (!await confirmTg(names.length === 1 ? `Удалить клиента ${names[0]}? Его конфиг перестанет работать.`
     : `Удалить клиентов: ${names.length}?\n${list}\n\nИх конфиги перестанут работать.`)) return;
-  await busy(btn, async () => {
+  await busy(btn, async (here) => {
     const r = await post("/api/client/del", { names });
     // Сервер отвечает именами, которые удалил на самом деле
     const gone = Array.isArray(r && r.data) ? r.data.filter((n) => names.includes(n)) : names;
@@ -2850,7 +2901,7 @@ async function removeClients(btn, names, after) {
     if (gone.length === names.length) toast(names.length === 1 ? `Удалён: ${names[0]}` : `Удалено: ${names.length}`);
     else if (!gone.length) toast("Не удалось удалить: " + list, 4000);
     else toast(`Удалено ${gone.length} из ${names.length}; остались: ${names.filter((n) => !gone.includes(n)).join(", ")}`, 5000);
-    after();
+    after(here);
   });
 }
 
@@ -3203,7 +3254,12 @@ const CLIENTS_RE = route(/^\/clients$/, async (ctx) => {
         h("button", { onclick: () => { const all = rows.every((c) => S.select.has(c.name));
           rows.forEach((c) => (all ? S.select.delete(c.name) : S.select.add(c.name))); draw(); } }, "Все"),
         h("button", { class: "btn-danger", disabled: !picked.length || null,
-          onclick: (ev) => removeClients(ev.currentTarget, picked, () => { S.select = null; render(); }) },
+          onclick: (ev) => removeClients(ev.currentTarget, picked, (here) => {
+            S.select = null;
+            if (here()) return render();
+            // Поверх списка открыли карточку (ПК) — список за ней обновить, саму её не трогая
+            if (S.listRedraw) loadClients().then(() => S.listRedraw && S.listRedraw()).catch(() => {});
+          }) },
         icon("trash-2"), `Удалить ${picked.length || ""}`),
         h("button", { onclick: () => { S.select = null; draw(); } }, "Отмена"));
     } else {
@@ -3237,10 +3293,10 @@ route(/^\/client\/([^/]+)$/, async (ctx, name) => {
       h("div", { class: "chips rchips" }, ents.map((e) => h("button", {
         class: e.name === cur ? "on" : !entryUsable(e) ? "locked" : null, "data-v": e.name,
         title: entryUsable(e) ? e.addr : ENTRY_LOCKED,
-        onclick: (ev) => (e.name === cur ? null : !entryUsable(e) ? fail(new Error(ENTRY_LOCKED)) : busy(ev.currentTarget, async () => {
+        onclick: (ev) => (e.name === cur ? null : !entryUsable(e) ? fail(new Error(ENTRY_LOCKED)) : busy(ev.currentTarget, async (here) => {
           await call("client", "entry", name, e.name || "direct");
           haptic(); toast(`Вход ${name}: ${e.name || "напрямую"} — отправь клиенту новый конфиг или QR`, 4500);
-          S.clients = null; render();
+          if (here()) { S.clients = null; render(); }
         })) }, e.name || "Напрямую"))),
       h("div", { class: "muted small" }, "Endpoint в конфиге: ", h("span", { class: "mono" }, at ? at.addr : "—"), " · ",
         linkTo("Точки входа →", "/server/entries"))));
@@ -3253,9 +3309,9 @@ route(/^\/client\/([^/]+)$/, async (ctx, name) => {
       { label: "📅 До даты…", value: "date" }]);
     if (!v) return;
     if (v === "date") return go(`/client/${enc}/date`);
-    await busy(btn, async () => {
+    await busy(btn, async (here) => {
       await (v === "none" ? call("client", "unexpire", name) : call("client", "expire", name, v));
-      haptic(); toast("Срок обновлён"); render();
+      haptic(); toast("Срок обновлён"); if (here()) render();
     });
   }
   async function setLimit(btn) {
@@ -3265,9 +3321,9 @@ route(/^\/client\/([^/]+)$/, async (ctx, name) => {
       ...(c.limit ? [{ label: "🔄 Обнулить счётчик", value: "reset" }, { label: "♾ Снять лимит", value: "off" }] : [])]);
     if (!v) return;
     if (v === "custom") return go(`/client/${enc}/limit`);
-    await busy(btn, async () => {
+    await busy(btn, async (here) => {
       await (v === "reset" ? call("client", "limit-reset", name) : call("client", "limit", name, v, "month"));
-      haptic(); toast(v === "off" ? "Лимит снят" : v === "reset" ? "Счётчик обнулён" : "Лимит установлен"); render();
+      haptic(); toast(v === "off" ? "Лимит снят" : v === "reset" ? "Счётчик обнулён" : "Лимит установлен"); if (here()) render();
     });
   }
   async function setSpeed(btn) {
@@ -3277,9 +3333,9 @@ route(/^\/client\/([^/]+)$/, async (ctx, name) => {
       ...(c.speed ? [{ label: "♾ Без ограничения", value: "off" }] : [])]);
     if (!v) return;
     if (v === "custom") return go(`/client/${enc}/speed`);
-    await busy(btn, async () => {
+    await busy(btn, async (here) => {
       await call("client", "speed", name, v);
-      haptic(); toast(v === "off" ? "Скорость без ограничения" : `Скорость ${v} Мбит/с`); render();
+      haptic(); toast(v === "off" ? "Скорость без ограничения" : `Скорость ${v} Мбит/с`); if (here()) render();
     });
   }
   const area = (a, ...el) => h("div", { class: "a-" + a }, el);
@@ -3429,9 +3485,11 @@ function shareBox(name) {
     haptic();
     const left = h("span", {}), field = h("input", { readonly: "", value: d.url, "aria-label": "Ссылка на конфиг" });
     field.onfocus = () => field.select();
+    // Остаток — от ответа сервера, а не по часам устройства: они могут спешить или отставать
+    const end = Date.now() + (d.ttl || 0) * 1000;
     const tick = () => {
       if (!box.isConnected) return clearInterval(timer);
-      const s = Math.max(0, Math.round(d.exp - Date.now() / 1000));
+      const s = Math.max(0, Math.round((end - Date.now()) / 1000));
       left.textContent = s ? `действует ещё ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : "срок истёк";
       if (!s) { clearInterval(timer); idle(); }
     };
@@ -3459,12 +3517,13 @@ function shareBox(name) {
 route(/^\/client\/([^/]+)\/rename$/, async (ctx, name) => {
   const input = h("input", { value: name, maxlength: 32, autocapitalize: "off", autocomplete: "off" });
   ctx.put(title("✏️ Новое имя"), h("label", {}, "Латиница, цифры, _ и -, до 32"), input,
-    enterTo(h("button", { class: "btn-primary btn-block", onclick: (ev) => busy(ev.currentTarget, async () => {
+    enterTo(h("button", { class: "btn-primary btn-block", onclick: (ev) => busy(ev.currentTarget, async (here) => {
       const v = input.value.trim();
       if (!/^[A-Za-z0-9_-]{1,32}$/.test(v)) throw new Error("Имя: латиница, цифры, _ и -, до 32 символов");
-      if (v !== name) await post("/api/client/rename", { old: name, new: v });
+      const r = v !== name ? await post("/api/client/rename", { old: name, new: v }) : {};
+      if (r.warn) toast("⚠️ " + r.warn, 6000);
       // Карточка со старым именем в истории заменяется новой: «Назад» не ведёт на «Клиента bob нет»
-      haptic(); backWith(() => "/client/" + encodeURIComponent(v));
+      haptic(); renamedTo(here, `/client/${encodeURIComponent(name)}`, `/client/${encodeURIComponent(v)}`);
     }) }, "Сохранить"), input));
   input.focus();
 });
@@ -3474,8 +3533,9 @@ route(/^\/client\/([^/]+)\/note$/, async (ctx, name) => {
   const c = byName(name) || {};
   const ta = h("textarea", { maxlength: 190 }, c.note || "");
   ctx.put(title("📝 Заметка · " + name), h("label", {}, "До 190 символов; пусто — удалить" + (WEB ? " · Ctrl+Enter — сохранить" : "")), ta,
-    enterTo(h("button", { class: "btn-primary btn-block", onclick: (ev) => busy(ev.currentTarget, async () => {
-      await post("/api/client/note", { name, text: ta.value.trim() }); haptic(); back();
+    enterTo(h("button", { class: "btn-primary btn-block", onclick: (ev) => busy(ev.currentTarget, async (here) => {
+      await post("/api/client/note", { name, text: ta.value.trim() });
+      haptic(); toast("Заметка сохранена"); backTo(here, `/client/${encodeURIComponent(name)}`);
     }) }, "Сохранить"), ta));
   ta.focus();
 });
@@ -3514,11 +3574,11 @@ route(/^\/client\/([^/]+)\/limit$/, async (ctx, name) => {
     badMeta(c, "limit_slow") ? hint("Метка режима повреждена: сейчас при исчерпании — блокировка. Выбери режим заново.") : null,
     hint("«Блокировать» — клиент отключается, как истёкший; «замедлять» — остаётся на связи на малой скорости. "
       + "«В месяц» — счётчик обнуляется 1-го числа, и всё снимается само; «всего» — считается с этой минуты, без сброса."),
-    enterTo(h("button", { class: "btn-primary btn-block", onclick: (ev) => busy(ev.currentTarget, async () => {
+    enterTo(h("button", { class: "btn-primary btn-block", onclick: (ev) => busy(ev.currentTarget, async (here) => {
       const v = input.value.trim().replace(/\s+/g, "").toUpperCase().replace("ГБ", "G").replace("МБ", "M").replace("ТБ", "T").replace("КБ", "K");
       // Как parse_size в awg2: 50G, 50GB, 50GiB, 500M; число без буквы — гигабайты
       if (!/^\d{1,7}([.,]\d{1,3})?([KMGT](I?B)?)?$/.test(v)) throw new Error("Размер: например 50G или 500M");
-      await call("client", "limit", name, v, period); haptic(); toast("Лимит установлен"); back();
+      await call("client", "limit", name, v, period); haptic(); toast("Лимит установлен"); backTo(here, `/client/${encodeURIComponent(name)}`);
     }) }, "Сохранить"), input));
   input.focus();
 });
@@ -3527,8 +3587,8 @@ route(/^\/client\/([^/]+)\/speed$/, async (ctx, name) => {
   await loadClients();
   const c = byName(name) || {};
   const input = h("input", { placeholder: "20", inputmode: "numeric", value: c.speed ? String(c.speed) : "", autocomplete: "off" });
-  const save = (v) => call("client", "speed", name, v).then(() => {
-    haptic(); toast(v === "off" ? "Скорость без ограничения" : `Скорость ${v} Мбит/с`); back();
+  const save = (here, v) => call("client", "speed", name, v).then(() => {
+    haptic(); toast(v === "off" ? "Скорость без ограничения" : `Скорость ${v} Мбит/с`); backTo(here, `/client/${encodeURIComponent(name)}`);
   });
   ctx.put(title("🚀 Скорость · " + name),
     h("label", {}, "Мбит/с — одна цифра на скачивание и отдачу"), input,
@@ -3536,12 +3596,12 @@ route(/^\/client\/([^/]+)\/speed$/, async (ctx, name) => {
       onclick: () => { input.value = String(n); input.focus(); } }, `${n}`))),
     hint("Действует при любом маршруте — напрямую, WARP, Xray, exit-ноды. Если один конфиг стоит на нескольких "
       + "устройствах, они делят скорость. Исчерпал лимит трафика с «замедлять» — действует меньшая из двух."),
-    enterTo(h("button", { class: "btn-primary btn-block", onclick: (ev) => busy(ev.currentTarget, async () => {
+    enterTo(h("button", { class: "btn-primary btn-block", onclick: (ev) => busy(ev.currentTarget, async (here) => {
       const v = input.value.trim();
       if (!/^\d{1,5}$/.test(v) || +v < 1 || +v > 10000) throw new Error("Скорость: целое число Мбит/с от 1 до 10000");
-      await save(String(+v));
+      await save(here, String(+v));
     }) }, "Сохранить"), input),
-    c.speed ? h("button", { class: "btn-block", onclick: (ev) => busy(ev.currentTarget, () => save("off")) }, "♾ Без ограничения") : null);
+    c.speed ? h("button", { class: "btn-block", onclick: (ev) => busy(ev.currentTarget, (here) => save(here, "off")) }, "♾ Без ограничения") : null);
   input.focus();
 });
 
@@ -3550,10 +3610,10 @@ route(/^\/client\/([^/]+)\/date$/, async (ctx, name) => {
   def.setMinutes(def.getMinutes() - def.getTimezoneOffset());
   const input = h("input", { type: "datetime-local", value: def.toISOString().slice(0, 16) });
   ctx.put(title("📅 Срок · " + name), h("label", {}, "Клиент заблокируется в это время (время этого устройства)"), input,
-    enterTo(h("button", { class: "btn-primary btn-block", onclick: (ev) => busy(ev.currentTarget, async () => {
+    enterTo(h("button", { class: "btn-primary btn-block", onclick: (ev) => busy(ev.currentTarget, async (here) => {
       const ts = Math.floor(new Date(input.value).getTime() / 1000);
       if (!ts || ts < Date.now() / 1000 + 60) throw new Error("Нужна дата в будущем");
-      await call("client", "expire", name, ts); haptic(); toast("Срок обновлён"); back();
+      await call("client", "expire", name, ts); haptic(); toast("Срок обновлён"); backTo(here, `/client/${encodeURIComponent(name)}`);
     }) }, "Сохранить"), input));
 });
 
@@ -3599,12 +3659,12 @@ route(/^\/client\/([^/]+)\/mimicry$/, async (ctx, name) => {
     try {
       if (!await confirmTg(`Сменить мимикрию ${name}? Старый конфиг перестанет подключаться — понадобится новый (QR или файл).`)) return;
       box.classList.add("reloading");
-      await busy(null, async () => {
+      await busy(null, async (here) => {
         toast("Генерирую мимикрию…", 4000);
         const r = await call("client", "mimicry", name, spec) || {};
         const n = Number(r.packets) || 0;
         haptic(); toast(`Мимикрия обновлена${n ? (n === 1 ? ": только I1" : `: I1-I${n}`) : ""} — старый конфиг больше не подключится`, 3500);
-        replace(`/client/${encodeURIComponent(name)}/qr`);
+        if (here()) replace(`/client/${encodeURIComponent(name)}/qr`);
       });
     } finally { running = false; box.classList.remove("reloading"); }
   }));
@@ -3656,13 +3716,13 @@ route(/^\/add$/, async (ctx) => {
       box.append(...await mimicryPicker((s) => { spec = s; mimLabel.textContent = "Мимикрия: " + (s === "server" ? "как у сервера" : s === "none" ? "без I1-I5" : s); close(); }));
       if (ctx.live()) close = sheetOpen(box);
     } }, "🎭 Выбрать мимикрию")) : null,
-    enterTo(h("button", { class: "btn-primary btn-block", onclick: (ev) => busy(ev.currentTarget, async () => {
+    enterTo(h("button", { class: "btn-primary btn-block", onclick: (ev) => busy(ev.currentTarget, async (here) => {
       const v = name.value.trim() || free();
       if (!/^[A-Za-z0-9_-]{1,32}$/.test(v)) throw new Error("Имя: латиница, цифры, _ и -, до 32 символов");
       if (taken.has(v)) throw new Error(`Имя ${v} уже занято`);
       await post("/api/client/add", { name: v, expire: exp.value(), mimicry: spec });
       haptic(); toast("Клиент создан");
-      replace(`/client/${encodeURIComponent(v)}/qr`);
+      if (here()) replace(`/client/${encodeURIComponent(v)}/qr`);
     }) }, "Создать"), name));
   if (WEB) name.focus();          // в Telegram клавиатура закрыла бы срок и «Создать», а имя необязательно
 });
@@ -4144,10 +4204,10 @@ route(/^\/server\/params$/, async (ctx) => {
       oninput: () => { cur[k] = inp.value.replace(/\s+/g, ""); recheck(); } });
     return h("div", { class: "pf" }, h("label", {}, h("b", {}, label), " ", h("span", {}, sub)), inp);
   };
-  applyBtn.onclick = () => busy(applyBtn, async () => {
+  applyBtn.onclick = () => busy(applyBtn, async (here) => {
     await check();
     const r = last || {};
-    if ((r.errors || []).length || !(r.changed || []).length) return;
+    if (!here() || (r.errors || []).length || !(r.changed || []).length) return;
     const breaking = r.breaking || [];
     // Главное — сразу после списка: длинный текст в Telegram режется с середины (предупреждения)
     const text = [`Меняются: ${r.changed.join(", ")}.`,
@@ -4157,11 +4217,14 @@ route(/^\/server\/params$/, async (ctx) => {
       "Перед записью — авто-бэкап; не поднимется awg0 — вернутся прежние. Применить?"].join("\n");
     if (!await confirmTg(text)) return;
     const res = await callR(["server", "params", "set", "force", ...edits()]);
-    haptic(); toast("✅ Параметры AWG обновлены", 3000);
-    if ((res.data || {}).breaking && res.data.breaking.length && d.clients) {
+    const resend = !!((res.data || {}).breaking && res.data.breaking.length && d.clients);
+    haptic(); toast("✅ Параметры AWG обновлены" + (resend && !here() ? " — клиентам нужны новые конфиги" : ""), resend ? 6000 : 3000);
+    if (!here()) return;
+    if (resend) {
       const pick = await sheet("Клиентам нужны новые конфиги", [{ label: TO("📦 Все конфиги архивом в чат", "📦 Скачать все конфиги архивом"), value: "zip" },
         { label: "👥 К клиентам", value: "cl" }]);
       if (pick === "zip") await busy(null, () => deliver({ what: "export" }, "Архив всех конфигов — в чате с ботом"));
+      if (!here()) return;
       if (pick === "cl") return go("/clients");
     }
     render();
@@ -4432,9 +4495,9 @@ async function tunnelsCards(ctx) {
     warp: () => runJob(ctx, "Включение WARP", ["warp", "up"]),
     xray: () => runJob(ctx, "Включение Xray", ["xray", "up"]),
     tun2socks: () => runJob(ctx, "Включение tun2socks", ["t2s", "up", T.proxy]),
-    exits: (b) => busy(b, async () => {
+    exits: (b) => busy(b, async (here) => {
       const res = await callR(["exits", "up", E.mode === "peers" ? "peers" : "all"]);
-      haptic(); toast("✅ " + outcome(res.log, "Exit-ноды включены"), 3500); render();
+      haptic(); toast("✅ " + outcome(res.log, "Exit-ноды включены"), 3500); if (here()) render();
     }),
   };
   const trafficKv = (rx, tx) => (view === "grid" ? [["Принято с запуска", "↓ " + fmtBytes(rx)], ["Отдано с запуска", "↑ " + fmtBytes(tx)]] : []);
@@ -4666,12 +4729,12 @@ route(/^\/tunnels\/warp$/, async (ctx) => {
   }
   ctx.put(title("☁️ WARP"), logCard(r.log),
     conf ? switchRow("🩺 Health-check", "WARP не отвечает — клиенты напрямую, а WARP он вернёт сам", d.health,
-      async (on) => { await call("warp", "health", on ? "on" : "off"); if (!on && d.autopilot) render(); }) : null,
+      async (on, here) => { await call("warp", "health", on ? "on" : "off"); if (!on && d.autopilot && here()) render(); }) : null,
     // Автопилот живёт в health-check: включение тянет его за собой, выключение health-check гасит автопилот
     wg && conf ? h("div", { "data-name": "warp-autopilot" }, switchRow("🛩 Автопилот",
       "WARP замолчал — клиенты напрямую, а он ищет другой узел" + (d.country ? ` в стране ${countryName(d.country)}` : "")
         + " и возвращает WARP. Включает и health-check", d.autopilot,
-      async (on) => { await call("warp", "autopilot", on ? "on" : "off"); if (on && !d.health) render(); })) : null,
+      async (on, here) => { await call("warp", "autopilot", on ? "on" : "off"); if (on && !d.health && here()) render(); })) : null,
     h("div", { class: "actions" },
       conf && !d.up ? btn("▶️ Включить", () => runJob(ctx, "Включение WARP", ["warp", "up"]), "btn-primary") : null,
       d.up ? btn("⏹ Выключить", (b) => quickAsk(b, tunnelDown("WARP"), "WARP выключен", ["warp", "down"])) : null,
@@ -4712,9 +4775,9 @@ route(/^\/tunnels\/warp\/import$/, async (ctx) => {
     btn("📥 Импортировать", (b) => {
       const text = ta.value.trim();
       if (!text.includes("PrivateKey") || !text.includes("PublicKey")) return fail(new Error("Это не похоже на wgcf-profile.conf"));
-      return busy(b, async () => {
+      return busy(b, async (here) => {
         const r = await callR(["warp", "import"], { stdin: text + "\n" });
-        haptic(); toast("✅ " + outcome(r.log, "Профиль импортирован"), 3500); back();
+        haptic(); toast("✅ " + outcome(r.log, "Профиль импортирован"), 3500); if (here()) back();
       });
     }, "btn-primary btn-block"));
 });
@@ -5027,8 +5090,8 @@ route(/^\/tunnels\/xray\/sub\/([1-9])$/, async (ctx, id) => {
     await runJob(ctx, appTitle, ["xray", "sub", id, "app", "custom"], null, Object.assign({ stdin: v + "\n" }, here));
   }, "btn-primary btn-block");
   const hdrBox = h("div");
-  const nameSave = btn("✏️ Сохранить название", (b) => busy(b, async () => {
-    await call("xray", "sub", id, "name", nameIn.value.trim()); haptic(); toast("Название сохранено"); replace(`/tunnels/xray/sub/${id}`);
+  const nameSave = btn("✏️ Сохранить название", (b) => busy(b, async (at) => {
+    await call("xray", "sub", id, "name", nameIn.value.trim()); haptic(); toast("Название сохранено"); if (at()) replace(`/tunnels/xray/sub/${id}`);
   }));
   // Подписка не задана: приложение только запоминается — сразу, на этом же экране
   // (без задачи и ухода с экрана: введённый адрес остаётся в поле)
@@ -5108,8 +5171,8 @@ route(/^\/tunnels\/xray\/sub\/([1-9])$/, async (ctx, id) => {
       h("div", { style: "margin-top:8px" }, srvSave)] : null,
     s.set ? [h("h2", {}, "Обновление"),
       h("div", { class: "chips", "data-name": "xray-sub-every" }, SUB_EVERY.map(([k, l]) => h("button", {
-        class: "chip" + ((s.every_set || "auto") === k ? " on" : ""), onclick: (ev) => busy(ev.currentTarget, async () => {
-          await call("xray", "sub", id, "every", k); haptic(); toast("Обновление: " + l); render(); }) }, l))),
+        class: "chip" + ((s.every_set || "auto") === k ? " on" : ""), onclick: (ev) => busy(ev.currentTarget, async (at) => {
+          await call("xray", "sub", id, "every", k); haptic(); toast("Обновление: " + l); if (at()) render(); }) }, l))),
       hint("«Авто» — как велит сама подписка, без этого — раз в 6 ч. «Вручную» — только кнопкой «Обновить сейчас».")] : null,
     s.set ? h("h2", {}, "Название") : null,
     s.set ? nameIn : null, s.set ? h("div", { style: "margin-top:8px" }, nameSave) : null,
@@ -5180,9 +5243,9 @@ route(/^\/tunnels\/exits$/, async (ctx) => {
   const subText = () => (!nodes.length ? "сначала добавь ноду ниже" : !up ? "выключен — все клиенты идут напрямую"
     : mode === "all" ? "включён · все клиенты" : `включён · через ноды ${onCount()} из ${rows.length}`);
   const tunnel = h("div", { class: "card item" + (nodes.length ? "" : " dis"), "data-tunnel": up ? "on" : "off",
-    onclick: nodes.length ? () => busy(null, async () => {
+    onclick: nodes.length ? () => busy(null, async (here) => {
       const res = await callR(up ? ["exits", "down"] : ["exits", "up", mode]);
-      haptic(); toast("✅ " + outcome(res.log, up ? "Exit-ноды выключены" : "Exit-ноды включены"), 3500); render();
+      haptic(); toast("✅ " + outcome(res.log, up ? "Exit-ноды выключены" : "Exit-ноды включены"), 3500); if (here()) render();
     }) : null },
   h("div", { class: "main" }, h("div", { class: "title" }, "Туннель через exit-ноды WG"), tunSub),
   h("div", { class: "switch" + (up ? " on" : "") }));
@@ -5654,7 +5717,7 @@ route(/^\/diag\/sniff$/, async (ctx) => {
   ctx.put(title("🎯 Тест мимикрии"),
     hint("Сервер 20 секунд слушает первые пакеты клиента и проверяет, видны ли пакеты мимикрии и на что они похожи."),
     rows.length ? [h("h2", {}, "Клиент"),
-      h("div", { class: "card list" }, rows.slice(0, 60).map((c) =>
+      h("div", { class: "card list" }, rows.map((c) =>
         menuItem(c.name, (c.endpoint || "").replace(/:\d+$/, ""), () => listen(c.name))))]
       : [h("div", { class: "card empty" }, "Нет клиентов, которые уже подключались. Подключись с устройства и обнови."),
         btn("🔄 Обновить", () => render(), "btn-block")]);
@@ -5700,13 +5763,13 @@ function backupKeyCard(k, owner) {
     maxlength: "128", "aria-label": "Пароль бэкапов" });
   const pass2 = h("input", { type: "password", autocomplete: "new-password", placeholder: "Ещё раз", maxlength: "128",
     "aria-label": "Пароль бэкапов ещё раз" });
-  const save = btn(k.set ? "✏️ Сменить" : "🔐 Задать", (b) => busy(b, async () => {
+  const save = btn(k.set ? "✏️ Сменить" : "🔐 Задать", (b) => busy(b, async (here) => {
     if (!pass.value) throw new Error("Введи пароль");
     // Ввод не виден — повтор ловит опечатку: её потом не исправить
     if (pass.value !== pass2.value) throw new Error("Пароли не совпадают");
     await callR(["backup", "key", "set"], { stdin: pass.value + "\n" });
     pass.value = pass2.value = "";
-    haptic(); toast("✅ Пароль задан. Запиши его — без него зашифрованные бэкапы не открыть", 5000); render();
+    haptic(); toast("✅ Пароль задан. Запиши его — без него зашифрованные бэкапы не открыть", 5000); if (here()) render();
   }), "btn-primary");
   return h("div", { class: "card", "data-name": "backup-key", style: "margin-top:12px" },
     h("div", { class: "kv" }, h("b", {}, "🔐 Пароль бэкапов"), k.set ? pill("задан", "ok") : h("span", { class: "muted small" }, "не задан")),
@@ -5727,6 +5790,7 @@ async function uploadBackup(file) {
     .catch(() => { throw new Error("Нет связи с сервером"); });
   const d = await r.json().catch(() => ({}));
   if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
+  if (!d.path) throw new Error("Ответ сервера оборван — загрузи файл ещё раз");
   return d.path;
 }
 
@@ -5774,12 +5838,12 @@ route(/^\/backup$/, async (ctx) => {
   drawAuto(alertsInfo);
   // Без accept: на части Android фильтр по типу прячет .tar.gz; что это бэкап, проверит awg2
   const file = h("input", { type: "file", style: "display:none",
-    onchange: () => busy(null, async () => {
+    onchange: () => busy(null, async (here) => {
       const f = file.files[0];
       if (!f) return;
       toast("Загружаю " + f.name + "…", 4000);
-      S.restore = { path: await uploadBackup(f), name: f.name };
-      go("/backup/restore");
+      S.restore = { path: await uploadBackup(f), name: f.name, up: true };
+      if (here()) go("/backup/restore"); else toast("📤 Бэкап загружен — продолжить: раздел «Бэкапы»", 5000);
     }) });
   async function pick(b) {
     const v = await sheet(`${b.full ? "📁" : "🗜"} ${b.name}`, [{ label: TO("📥 Прислать в чат", "⬇️ Скачать"), value: "send" },
@@ -5802,24 +5866,29 @@ route(/^\/backup$/, async (ctx) => {
         if (d && d.path) sendBackup(d.path, note, !!(key && key.set));
         return h("div", { class: "card" }, kv("Файл", (d && d.path || "").split("/").pop()), kv("Размер", fmtBytes(d && d.size)), note);
       }), "btn-primary"),
-      btn("📤 Из файла", () => file.click())), file, autoBox, key ? backupKeyCard(key, !!(me && me.owner)) : null,
+      btn("📤 Из файла", () => file.click())), file,
+    // Загружен, но не восстановлен (ушли с экрана или восстановление не удалось) — второй раз не грузить
+    S.restore && S.restore.up && !S.restore.run ? h("div", { class: "card list", "data-name": "backup-resume" },
+      menuItem("♻️ Продолжить восстановление", "загружен " + S.restore.name, () => go("/backup/restore"))) : null, autoBox, key ? backupKeyCard(key, !!(me && me.owner)) : null,
     h("h2", {}, "На сервере"),
     h("div", { class: "card list" }, rows.length ? rows.map((b) => h("div", { class: "item", onclick: () => pick(b) },
       h("div", { class: "ibox" }, icon(b.full ? "folder" : "file-archive")),
       h("div", { class: "main" }, h("div", { class: "title" }, fmtTime(b.time)),
         h("div", { class: "sub" }, `${b.full ? "полный, каталог" : "архив"} · ${fmtBytes(b.size)}`)),
       h("div", { class: "side" }, icon("chevron-right")))) : h("div", { class: "empty" }, "Бэкапов на сервере нет")),
+    (rowsAll || []).length > rows.length ? hint(`Показаны последние ${rows.length} из ${rowsAll.length}; остальные — в ~/awg_backup на сервере.`) : null,
     hint("Полный бэкап лежит каталогом, рядом — его архив. Восстановить можно и из архива прежнего бота и из зашифрованного .enc."));
 });
 
 route(/^\/backup\/restore$/, async (ctx) => {
   const rs = S.restore;
-  if (!rs) return replace("/backup");
+  if (!rs || rs.run) return replace("/backup");      // run — восстановление из него уже идёт
   let d;
   try {
     // Пароль к зашифрованному — только в памяти страницы, до запуска восстановления
     d = (await callR(["backup", "inspect", rs.path, ...(rs.pw ? ["pass"] : [])], rs.pw ? { stdin: rs.pw + "\n" } : {})).data || {};
   } catch (e) {
+    if (e.rc === 1) rs.up = false;       // это не бэкап — в «Бэкапах» продолжить не предлагаем
     if (e.rc !== 4) throw e;
     const pass = h("input", { type: "password", autocomplete: "off", placeholder: "Пароль бэкапа", "aria-label": "Пароль бэкапа" });
     const open = btn("🔓 Открыть", () => {
@@ -5853,9 +5922,12 @@ route(/^\/backup\/restore$/, async (ctx) => {
     d.tunnels ? switchRow("🌐 Туннели", "настройки Xray, exit-нод, каскада и DNS", true, (on) => { opt.tunnels = on; }) : null,
     btn("♻️ Восстановить", async () => {
       if (!await confirmTg("Заменить текущий сервер и клиентов данными из бэкапа?")) return;
-      S.restore = null;
-      await runJob(ctx, "Восстановление из бэкапа", ["backup", "restore", rs.path, ...["wgobf", "tunnels"].filter((k) => opt[k]),
-        ...(rs.pw ? ["pass"] : [])], null, { onBack: () => replace("/backup"), stdin: rs.pw ? rs.pw + "\n" : undefined });
+      // Не удалось (awg2 занят, обрыв) — файл и пароль остаются: «Назад» ведёт к ним же
+      rs.run = true;
+      const ok = await runJob(ctx, "Восстановление из бэкапа", ["backup", "restore", rs.path, ...["wgobf", "tunnels"].filter((k) => opt[k]),
+        ...(rs.pw ? ["pass"] : [])], null, { onBack: (done) => { rs.run = false; return done ? replace("/backup") : render(); }, stdin: rs.pw ? rs.pw + "\n" : undefined });
+      rs.run = false;
+      if (ok && S.restore === rs) S.restore = null;
     }, "btn-danger btn-block"),
     btn("✖️ Отмена", () => { S.restore = null; back(); }, "btn-block"));
 });
@@ -5968,13 +6040,13 @@ route(/^\/update$/, async (ctx) => {
   async function channel(b) {
     const to = beta ? "stable" : "beta";
     if (to === "beta" && !await confirmTg("Бета — ранние сборки: правки приезжают раньше, но могут быть сырыми. Переключиться?")) return;
-    await busy(b, async () => {
+    await busy(b, async (here) => {
       await call("update", "channel", to);
       chanGen++;
       S.channel = to;
       await call("update", "check").catch(() => null);
       drawTop();
-      haptic(); toast(to === "beta" ? "Канал: бета" : "Канал: стабильный"); render();
+      haptic(); toast(to === "beta" ? "Канал: бета" : "Канал: стабильный"); if (here()) render();
     });
   }
   ctx.put(title("⬆️ Обновление"),
@@ -6134,10 +6206,10 @@ route(/^\/wgobf\/add$/, async (ctx) => {
       const v = name.value.trim() || free();
       if (!/^[A-Za-z0-9_-]{1,32}$/.test(v)) return fail(new Error("Имя: латиница, цифры, _ и -, до 32"));
       if (taken.has(v)) return fail(new Error(`Имя ${v} уже занято`));
-      return busy(b, async () => {
+      return busy(b, async (here) => {
         await call("wgobf", "add", v);
         haptic(); toast("Клиент создан");
-        replace(`/wgobf/client/${encodeURIComponent(v)}`);
+        if (here()) replace(`/wgobf/client/${encodeURIComponent(v)}`);
       });
     }, "btn-primary btn-block"));
 });
@@ -6242,8 +6314,8 @@ route(/^\/wgobf\/client\/([^/]+)$/, async (ctx, name) => {
       kv("Выход", wgobfRouteText(c.route, ws))) : null,
     // Профиль клиента: только комплект — прежний работает, пока жив его профиль
     c && presets.length > 1 ? h("div", { class: "card rcard", "data-name": "wgobf-client-preset" }, h("div", { class: "eyebrow" }, "профиль"),
-      segText(presets.map((p) => [p.name, wgobfPresetLabel(p.name)]), cur, (v) => (v === cur ? null : busy(null, async () => {
-        await call("wgobf", "assign", name, v); haptic(); toast(`Профиль ${wgobfPresetLabel(v)} — новый комплект готов`); render();
+      segText(presets.map((p) => [p.name, wgobfPresetLabel(p.name)]), cur, (v) => (v === cur ? null : busy(null, async (here) => {
+        await call("wgobf", "assign", name, v); haptic(); toast(`Профиль ${wgobfPresetLabel(v)} — новый комплект готов`); if (here()) render();
       }))),
       hint("Клиент получит новый комплект; прежний работает, пока есть его профиль.")) : null,
     // Свой выход клиенту — прямо здесь: настроенные туннели, их выходы и ноды
@@ -6281,12 +6353,13 @@ route(/^\/wgobf\/client\/([^/]+)$/, async (ctx, name) => {
 route(/^\/wgobf\/client\/([^/]+)\/rename$/, async (ctx, name) => {
   const input = h("input", { value: name, maxlength: 32, autocapitalize: "off", autocomplete: "off", "data-name": "wgobf-rename-input" });
   ctx.put(title("✏️ Новое имя"), h("label", {}, "Латиница, цифры, _ и -, до 32"), input,
-    enterTo(h("button", { class: "btn-primary btn-block", "data-name": "wgobf-rename-save", onclick: (ev) => busy(ev.currentTarget, async () => {
+    enterTo(h("button", { class: "btn-primary btn-block", "data-name": "wgobf-rename-save", onclick: (ev) => busy(ev.currentTarget, async (here) => {
       const v = input.value.trim();
       if (!/^[A-Za-z0-9_-]{1,32}$/.test(v)) throw new Error("Имя: латиница, цифры, _ и -, до 32 символов");
-      if (v !== name) await post("/api/wgobf/rename", { old: name, new: v });
+      const r = v !== name ? await post("/api/wgobf/rename", { old: name, new: v }) : {};
+      if (r.warn) toast("⚠️ " + r.warn, 6000);
       // Карточка со старым именем в истории заменяется новой
-      haptic(); backWith(() => "/wgobf/client/" + encodeURIComponent(v));
+      haptic(); renamedTo(here, `/wgobf/client/${encodeURIComponent(name)}`, `/wgobf/client/${encodeURIComponent(v)}`);
     }) }, "Сохранить"), input));
   input.focus();
 });
@@ -6295,11 +6368,11 @@ route(/^\/wgobf\/client\/([^/]+)\/rename$/, async (ctx, name) => {
 // Бот перезапускается (прокси, перезапуск): Mini App живёт в процессе бота и ждёт
 // новый процесс — у него другое время старта. Веб-панель — отдельный процесс:
 // её /api/me всегда отдаёт своё время старта, поэтому она ждёт, пока служба бота снова станет active
-async function botRestarting(started, what, running = true) {
+async function botRestarting(started, what, running, here) {
   // Остановленного бота awg2 не перезапускает (bot_restart) — ждать нечего
   if (WEB && !running) {
     toast(`${what}. Бот остановлен — изменения вступят в силу, когда он запустится`, 5000);
-    render();
+    if (here()) render();
     return;
   }
   toast(`${what} — бот перезапускается…`, 8000);
@@ -6314,7 +6387,7 @@ async function botRestarting(started, what, running = true) {
     } catch (_) { /* ещё не поднялся */ }
   }
   toast(back ? "✅ Бот снова на связи" : "Бот не ответил за 2 минуты — открой панель заново", 4000);
-  if (back) render();
+  if (back && here()) render();
 }
 // Сервер панели переезжает или выключается: дальше — только кнопкой «Меню»
 function panelMoved(ctx, head, text) {
@@ -6341,7 +6414,7 @@ route(/^\/bot$/, async (ctx) => {
       lines: [d.proxy || null],
       acts: [act("refresh-cw", "Рестарт", async (b) => {
         if (!await confirmTg("Перезапустить бота? Панель подождёт и продолжит работу.")) return;
-        await busy(b, async () => { await call("bot", "restart"); await botRestarting(me.started, "Перезапуск", d.active !== false); });
+        await busy(b, async (here) => { await call("bot", "restart"); await botRestarting(me.started, "Перезапуск", d.active !== false, here); });
       }), act("circle-arrow-up", "Обновить", () => updateBot(ctx)), act("file-text", "Журнал", () => go("/log/bot"))] }),
     statGrid([
       [`${d.owners} + ${d.invited}`, "Админы", "владельцы + приглашённые", d.owner ? () => go("/bot/admins") : null],
@@ -6393,12 +6466,16 @@ route(/^\/bot\/alerts$/, async (ctx) => {
     }));
 });
 
+// Отказ именно проверки прокси: rc 5; у awg2 прежних версий — только текстом
+const proxyDead = (e) => e.rc === 5 || /Telegram не отвечает/.test(e.message || "");
 route(/^\/bot\/proxy$/, async (ctx) => {
   const [d, me] = await Promise.all([post("/api/bot/info"), post("/api/me", ME_BODY)]);
   const url = h("input", { placeholder: "socks5://логин:пароль@1.2.3.4:1080", autocapitalize: "off", autocomplete: "off" });
   const cands = h("div");
-  // Проверка не прошла — спросить, сохранить ли всё равно
+  // Проверка не прошла (rc 5) — спросить, сохранить ли всё равно. Любой другой отказ
+  // (идёт другая операция, нет связи, неверный адрес) о прокси ничего не говорит — просто ошибка
   async function apply(b, v) {
+    const here = stay();
     let force = false;
     for (;;) {
       if (b) b.disabled = true;
@@ -6407,12 +6484,12 @@ route(/^\/bot\/proxy$/, async (ctx) => {
         break;
       } catch (e) {
         if (b) b.disabled = false;
-        if (force || !await confirmTg(`${e.message}\n\nСохранить адрес всё равно?`)) return fail(e);
+        if (force || !proxyDead(e) || !here() || !await confirmTg(`${e.message}\n\nСохранить адрес всё равно?`)) return fail(e);
         force = true;
       }
     }
     url.value = "";
-    await botRestarting(me.started, "Прокси сохранён", d.active !== false);
+    await botRestarting(me.started, "Прокси сохранён", d.active !== false, here);
   }
   ctx.put(title("Прокси до Telegram"),
     h("div", { class: "card" }, kv("Сейчас", h("span", { class: "mono" }, d.proxy || "нет — напрямую")),
@@ -6440,7 +6517,7 @@ route(/^\/bot\/proxy$/, async (ctx) => {
       btn("🩺 Проверить", (b) => busy(b, async () => { await call("bot", "proxy", "check"); haptic(); toast("✅ Через прокси Telegram отвечает"); })),
       btn("🗑 Убрать", async (b) => {
         if (!await confirmTg("Убрать прокси? Бот пойдёт к Telegram напрямую.")) return;
-        await busy(b, async () => { await call("bot", "proxy", "clear"); await botRestarting(me.started, "Прокси убран", d.active !== false); });
+        await busy(b, async (here) => { await call("bot", "proxy", "clear"); await botRestarting(me.started, "Прокси убран", d.active !== false, here); });
       }, "btn-danger")) : null,
     hint("После сохранения бот перезапустится — панель дождётся его сама."));
 });
@@ -6450,6 +6527,7 @@ route(/^\/bot\/admins$/, async (ctx) => {
   if (!d.owner) return ctx.put(title("Админы"), h("div", { class: "card empty" }, "Список админов правит только владелец"));
   const a = d.admins || { owners: [], invited: [], pending: 0 };
   async function invite(b) {
+    const here = stay();
     const r = await busy(b, () => post("/api/bot/invite"));
     if (!r) return;
     const box = h("div", { class: "sheet" });
@@ -6466,7 +6544,7 @@ route(/^\/bot\/admins$/, async (ctx) => {
       hint("⚠️ Админ может всё, кроме управления списком админов: бот — это root на сервере."),
       h("button", { class: "btn-primary", onclick: () => close() }, "Готово"));
     // Закрыли — список приглашений обновляется; закрыт сменой экрана — обновлять нечего
-    close = sheetOpen(box, (nav) => { if (!nav) render(); });
+    close = sheetOpen(box, (nav) => { if (!nav && here()) render(); });
   }
   const who = (x) => (x.username ? "@" + x.username : String(x.uid));
   ctx.put(title("Админы"),
@@ -6481,14 +6559,14 @@ route(/^\/bot\/admins$/, async (ctx) => {
     h("div", { class: "side bad" }, icon("trash-2"))))) : h("div", { class: "card empty" }, "Приглашённых нет"),
     WEB ? hint("Пригласить админа — в Telegram-боте: ссылку-приглашение создаёт сам бот.")
       : btn("🙋 Пригласить", invite, "btn-primary btn-block"),
-    a.pending ? btn(`🧯 Погасить приглашения: ${a.pending}`, (b) => busy(b, async () => {
-      const r = await post("/api/bot/invites/revoke"); haptic(); toast(`Погашено приглашений: ${r.revoked}`); render();
+    a.pending ? btn(`🧯 Погасить приглашения: ${a.pending}`, (b) => busy(b, async (here) => {
+      const r = await post("/api/bot/invites/revoke"); haptic(); toast(`Погашено приглашений: ${r.revoked}`); if (here()) render();
     }), "btn-block") : null,
     hint("Приглашение — ссылка на 15 минут. Отозванный админ теряет доступ; выданные им конфиги продолжают работать."));
   async function quickAdmin(x) {
     if (!await confirmTg(`Отозвать доступ у ${who(x)}? Выданные им конфиги продолжат работать.`)) return;
-    await busy(null, async () => {
-      const r = await post("/api/bot/admin/del", { uid: x.uid }); haptic(); toast(r.message || "Доступ отозван"); render();
+    await busy(null, async (here) => {
+      const r = await post("/api/bot/admin/del", { uid: x.uid }); haptic(); toast(r.message || "Доступ отозван"); if (here()) render();
     });
   }
 });
@@ -6498,13 +6576,13 @@ route(/^\/bot\/look$/, async (ctx) => {
   if (!d.owner) return ctx.put(title("Оформление"), h("div", { class: "card empty" }, "Оформление меняет только владелец"));
   const ic = d.icons || {};
   const pack = h("input", { placeholder: "t.me/addemoji/ИМЯ", autocapitalize: "off", autocomplete: "off" });
-  const apply = (b, body) => busy(b, async () => {
+  const apply = (b, body) => busy(b, async (here) => {
     toast("Проверяю иконки — пробное сообщение в чате…", 5000);
     const r = await post("/api/bot/icons", body);
     haptic(r.active ? "success" : "error");
     toast(r.active ? `✅ Иконки включены: ${r.have.length} из ${r.have.length + r.miss.length}`
       : "❌ Telegram не показал иконки — нужен Telegram Premium у владельца бота или имя бота с Fragment", 5000);
-    render();
+    if (here()) render();
   });
   ctx.put(title("Оформление"),
     ecard({ state: ic.active ? "on" : "", name: "Иконки в боте", right: pill(ic.active ? "включены" : "выключены", ic.active ? "ok" : ""),
@@ -6521,8 +6599,8 @@ route(/^\/bot\/look$/, async (ctx) => {
     }, "btn-block"),
     h("div", { class: "pair", style: "margin-top:8px" },
       ic.count && !ic.active ? btn("▶️ Включить", (b) => apply(b, { action: "on" })) : null,
-      ic.active ? btn("⏹ Выключить", (b) => busy(b, async () => {
-        await post("/api/bot/icons", { action: "off" }); haptic(); toast("Иконки выключены — снова обычные эмодзи"); render();
+      ic.active ? btn("⏹ Выключить", (b) => busy(b, async (here) => {
+        await post("/api/bot/icons", { action: "off" }); haptic(); toast("Иконки выключены — снова обычные эмодзи"); if (here()) render();
       })) : null),
     hint("Свои иконки по одной (custom emoji сообщением) — в боте: Бот → Оформление → Свои иконки."));
 });
@@ -6537,7 +6615,8 @@ route(/^\/bot\/app$/, async (ctx) => {
   // адрес панели и кнопка «Меню» остаются старыми при новом сертификате.
   const issueJob = (head, args, after) => runJob(ctx, head, args, () => [
     hint(after), tg ? btn("Закрыть панель", () => (tg.close ? tg.close() : null), "btn-primary btn-block") : null])
-    .then(() => post("/api/bot/webapp/restart").catch(() => {}));
+    // Не выпущен — перезапускать сервер панели незачем (итог не известен — на всякий случай)
+    .then((ok) => (ok === false ? null : post("/api/bot/webapp/restart").catch(() => {})));
   // Готовый сертификат сервера: выбрать из найденных и сослаться на него
   const useFound = async () => {
     const rows = (await call("cert", "find")) || [];
@@ -6637,7 +6716,8 @@ function showLogin(err = "") {
   root.classList.remove("reloading");
   delete root.dataset.path;
   SNAP.clear();
-  closeDrawer(); closeOverlays(); closePal();
+  visit++;                       // действия, начатые до выхода, экран после входа не трогают
+  closeDrawer(); closeOverlays(); closePal(); closeMore();
   drawTop();
   const user = h("input", { autocomplete: "username", placeholder: "Логин", maxlength: "64", "aria-label": "Логин", required: "" });
   const pass = h("input", { type: "password", autocomplete: "current-password", placeholder: "Пароль", maxlength: "256",
@@ -6721,9 +6801,9 @@ function accessSection(a) {
           ? " — так не сохранить: панель закрылась бы для тебя. Подключись к VPN и открой адрес ниже." : ".")));
       if (a.vpn_url) parts.push(kv("Изнутри VPN", h("span", { class: "mono" }, a.vpn_url)));
     }
-    parts.push(btn("💾 Сохранить доступ", (b) => busy(b, async () => {
+    parts.push(btn("💾 Сохранить доступ", (b) => busy(b, async (here) => {
       await post("/api/web/access", { mode: st.mode, allow: st.mode === "ip" ? items() : [] });
-      haptic(); toast("✅ Доступ сохранён", 3000); render();
+      haptic(); toast("✅ Доступ сохранён", 3000); if (here()) render();
     }), "btn-primary btn-block"));
     body.replaceChildren(...parts);
   };
@@ -6749,11 +6829,11 @@ route(/^\/account$/, async (ctx) => {
     accessSection(d.access),
     h("h2", {}, "Сменить пароль"),
     h("div", { class: "card" }, old, nw, nw2,
-      enterTo(btn("🔑 Сменить пароль", (b) => busy(b, async () => {
+      enterTo(btn("🔑 Сменить пароль", (b) => busy(b, async (here) => {
         if (nw.value !== nw2.value) throw new Error("Новые пароли не совпадают");
         const r = await post("/api/web/password", { old: old.value, new: nw.value });
         old.value = nw.value = nw2.value = "";
-        haptic(); toast(`✅ Пароль сменён${r.dropped ? `, другие сессии завершены: ${r.dropped}` : ""}`, 4000); render();
+        haptic(); toast(`✅ Пароль сменён${r.dropped ? `, другие сессии завершены: ${r.dropped}` : ""}`, 4000); if (here()) render();
       }), "btn-primary btn-block"), old, nw, nw2)),
     hint("Пароль хранится на сервере только хешем (scrypt). Забыли — sudo awg2 → Веб-панель → Сменить пароль."),
     h("h2", {}, "Сессии"),
@@ -6761,8 +6841,8 @@ route(/^\/account$/, async (ctx) => {
       h("div", { class: "ibox" }, icon(x.me ? "check" : "user")),
       h("div", { class: "main" }, h("div", { class: "title mono" }, x.ip + (x.me ? " · эта" : "")),
         h("div", { class: "sub" }, `${x.ua || "браузер"} · вход ${ago(x.created)}, активна ${ago(x.seen)}`))))),
-    (d.sessions || []).length > 1 ? btn("🚪 Завершить остальные сессии", (b) => busy(b, async () => {
-      const r = await post("/api/web/sessions/drop"); haptic(); toast(`Завершено: ${r.dropped}`); render();
+    (d.sessions || []).length > 1 ? btn("🚪 Завершить остальные сессии", (b) => busy(b, async (here) => {
+      const r = await post("/api/web/sessions/drop"); haptic(); toast(`Завершено: ${r.dropped}`); if (here()) render();
     }), "btn-block") : null,
     h("h2", {}, "Последние события"),
     (d.log || []).length ? h("div", { class: "card list" }, d.log.map((line) => {

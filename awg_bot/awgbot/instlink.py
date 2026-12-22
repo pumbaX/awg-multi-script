@@ -108,7 +108,7 @@ def _load(now: float) -> dict[str, dict]:
         if not math.isfinite(exp) or exp <= now or not math.isfinite(made):
             continue
         name, pub = v.get("name"), v.get("pub")
-        if not isinstance(name, str) or not NAME_RE.match(name) or not isinstance(pub, str) or not pub:
+        if not isinstance(name, str) or not NAME_RE.fullmatch(name) or not isinstance(pub, str) or not pub:
             continue
         v["exp"], v["made"] = exp, made
         active[k] = v
@@ -117,7 +117,7 @@ def _load(now: float) -> dict[str, dict]:
 
 def create(name: str, pub: str, by: str, now: float | None = None) -> tuple[str, str, int]:
     """Новая ссылка → (токен, id для отзыва, истекает). Токен — только в ответе."""
-    if not NAME_RE.match(name) or not pub:
+    if not NAME_RE.fullmatch(name) or not pub:
         raise ValueError("нет такого клиента")
     now = time.time() if now is None else now
     token = secrets.token_urlsafe(24)
@@ -149,7 +149,7 @@ def revoke(rid: str) -> bool:
 
 
 def _peek(token: str) -> dict | None:
-    if not TOKEN_RE.match(token or ""):
+    if not TOKEN_RE.fullmatch(token or ""):
         return None
     with _Lock():
         rec = _load(time.time()).get(_digest(token))
@@ -171,9 +171,16 @@ def _consume(token: str, pub: str) -> bool:
 
 
 async def _bundle(rec: dict) -> dict[str, bytes] | None:
-    """Файлы комплекта клиента — если клиент тот же (ключ совпадает)."""
+    """Файлы комплекта клиента — если клиент тот же (ключ совпадает); сбой awg2 — share.Unavailable."""
     r = await api.call("wgobf", "bundle", rec["name"])
-    if not r.ok or not isinstance(r.data, dict) or r.data.get("pub") != rec["pub"]:
+    if not r.ok:
+        # Комплекта нет, потому что клиента удалили, — ссылка недействительна; иначе awg2 просто не ответил
+        rows = await api.call("wgobf", "clients")
+        if not rows.ok or any(isinstance(c, dict) and c.get("name") == rec["name"] and c.get("pub") == rec["pub"]
+                              for c in rows.data or []):
+            raise share.Unavailable()
+        return None
+    if not isinstance(r.data, dict) or r.data.get("pub") != rec["pub"]:
         return None
     out = {}
     for f in r.data.get("files") or []:
@@ -231,7 +238,10 @@ def _guard(request: web.Request) -> tuple[str, dict] | web.Response:
 
 
 async def _give(request: web.Request, token: str, rec: dict) -> dict[str, bytes] | web.Response:
-    files = await _bundle(rec)
+    try:
+        files = await _bundle(rec)
+    except share.Unavailable as e:             # ссылка не потрачена, попытка в счёт адреса не идёт
+        return _resp(f"{e}\n", 503)
     if not files or "phobos.conf" not in files:
         share._fail(request.remote or "?")
         return _resp(GONE, 404)

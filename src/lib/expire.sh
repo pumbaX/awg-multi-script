@@ -16,20 +16,18 @@ expire_log_archive() {
 # Уведомление владельцам и админам бота — напрямую в Telegram, через прокси
 # бота: таймер работает и тогда, когда сам бот остановлен.
 _expire_notify() {
-  local token="" proxy="" id out ids=() via=() re='"message_id":([0-9]+)'
+  local token="" proxy="" id out ids=() via re='"message_id":([0-9]+)'
   # Проход таймера под замком API: сообщения — после замка (curl до 8 с на
   # каждого админа держал бы замок, и правки из бота и панели получали отказ)
   if [[ -n "${EXPIRE_DEFER:-}" ]]; then EXPIRE_QUEUE+=("$1"); return 0; fi
   [[ -f "$BOT_CONF" ]] || return 0
   { read -r token; read -r proxy; mapfile -t ids; } < <(py tg-targets "$BOT_CONF" "$BOT_ADMINS" 2>/dev/null)
   [[ -n "$token" ]] && (( ${#ids[@]} )) || return 0
-  case "$proxy" in
-    iface://*) via=(--interface "${proxy#iface://}") ;;
-    ?*) via=(--proxy "$proxy") ;;
-  esac
+  via=$(bot_proxy_curlrc "$proxy")
   for id in "${ids[@]}"; do
-    # Токен не попадает в argv (его видно в списке процессов) — curl читает конфиг со stdin
-    out=$(curl -sf --max-time 8 ${via[@]+"${via[@]}"} --config - 2>/dev/null <<EOF
+    # Токен и пароль прокси не попадают в argv (его видно в списке процессов) — curl читает конфиг со stdin
+    out=$(curl -sf --max-time 8 --config - 2>/dev/null <<EOF
+${via}
 url = "https://api.telegram.org/bot${token}/sendMessage"
 data = "chat_id=${id}"
 data = "parse_mode=HTML"
@@ -214,7 +212,7 @@ expire_install() {
     SERVER_CONF AWG_IF EXPIRE_SUSPEND_IP EXPIRE_STATE_DIR EXPIRE_LOG BOT_CONF BOT_ADMINS TRAFFIC_DB _PY_HELPER STATE_DIR EXPIRE_LOCK_MAX \
     BOT_SENT_LOG \
     SPEED_IFB SPEED_H SPEED_MAX SPEED_ERR \
-    py iface_up _expire_notify _expire_sent _expire_esc _expire_meta_event _expire_soft_word _expire_sync _traffic_snapshot traffic_tick expire_check_run \
+    py iface_up _expire_notify _expire_sent bot_proxy_curlrc _expire_esc _expire_meta_event _expire_soft_word _expire_sync _traffic_snapshot traffic_tick expire_check_run \
     _speed_root _speed_burst _speed_batch _speed_undo _speed_build speed_clear speed_apply speed_check || return 1
   write_unit awg2-expire.service <<EOF
 [Unit]

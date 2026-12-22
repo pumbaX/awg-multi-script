@@ -55,7 +55,7 @@ def usable(rows: list[dict]) -> tuple[list[dict], int]:
     сколько отсеяно. awg2 даёт только [A-Za-z0-9_-]{1,32}, но конфиг старого
     бота или правленный руками может нести любое имя: одно такое имя иначе
     валило весь список ошибкой «callback_data длиннее 64 байт»."""
-    good = [c for c in rows if not c.get("name") or NAME_RE.match(c["name"])]
+    good = [c for c in rows if not c.get("name") or NAME_RE.fullmatch(c["name"])]
     return good, len(rows) - len(good)
 
 
@@ -506,7 +506,9 @@ async def _entry_set(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 @act("mon")
 async def _mon(cb: CallbackQuery, state: FSMContext, name: str) -> None:
     on = not store.monitored(name)
-    store.set_monitored(name, on)
+    if not store.set_monitored(name, on):
+        await cb.answer("❌ Не записалось — проверь место на диске сервера", show_alert=True)
+        return
     await cb.answer("🔔 Буду сообщать, когда клиент пропадёт и вернётся" if on else "🔕 Мониторинг выключен")
     await card(cb, name)
 
@@ -623,7 +625,7 @@ async def _ren(cb: CallbackQuery, state: FSMContext, name: str) -> None:
 @ask.on("cl_ren")
 async def _ren_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     new = ask.text_of(msg)
-    if not NAME_RE.match(new):
+    if not NAME_RE.fullmatch(new):
         await ask.retry(msg, state, ctx, "Имя: латиница, цифры, _ и -, до 32 символов")
         return
     r = await api.call("client", "rename", ctx["old"], new)
@@ -648,7 +650,9 @@ async def _note_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     text = "" if text == "-" else store.strip_tag(text)
     if store.monitored(name):
         text = f"{text[:store.NOTE_MAX - len(store.MONITOR_TAG) - 1]} {store.MONITOR_TAG}".strip()
-    store.set_note(name, text)
+    if not store.set_note(name, text):
+        await ask.retry(msg, state, ctx, "Заметка не записалась — проверь место на диске сервера")
+        return
     await card(msg, name)
 
 
@@ -1146,7 +1150,7 @@ async def _add_rnd(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 @ask.on("cl_add")
 async def _add_name(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     name = ask.text_of(msg)
-    if not NAME_RE.match(name):
+    if not NAME_RE.fullmatch(name):
         await ask.retry(msg, state, ctx, "Имя: латиница, цифры, _ и -, до 32 символов")
         return
     if any(c["name"] == name for c in await clients() or []):
@@ -1295,7 +1299,7 @@ async def _bulk_names(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 async def _bulk_names_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     # Разделитель — запятая, пробел или перевод строки: «anna boris» — два имени, а не «annaboris»
     names = [n for n in re.split(r"[\s,]+", ask.text_of(msg)) if n]
-    if not names or not all(NAME_RE.match(n) for n in names):
+    if not names or not all(NAME_RE.fullmatch(n) for n in names):
         await ask.retry(msg, state, ctx, "Имена: латиница, цифры, _ и -, до 32 символов, через запятую или пробел")
         return
     await _bulk_expire_screen(msg, state, ",".join(names))

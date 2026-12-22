@@ -400,11 +400,13 @@ EOF
 }
 
 web_restart() {
-  local i
+  local i n=0
   systemctl enable "$WEB_UNIT" &>/dev/null || true
   systemctl restart "$WEB_UNIT" || true
-  for (( i = 0; i < 8; i++ )); do sleep 1; web_active && break; done
-  if web_active; then ok "Веб-панель работает"
+  # Служба (Type=simple) active с первой же секунды, даже если тут же упадёт на
+  # старте: «работает» — когда продержалась три секунды подряд
+  for (( i = 0; i < 10 && n < 3; i++ )); do sleep 1; if web_active; then n=$((n + 1)); else n=0; fi; done
+  if (( n >= 3 )); then ok "Веб-панель работает"
   else err "Веб-панель не запустилась: journalctl -u ${WEB_UNIT%.service} -n 30"; return 1; fi
 }
 

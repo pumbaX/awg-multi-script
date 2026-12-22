@@ -44,10 +44,20 @@ bot_proxy_valid() {
 
 # Любой HTTP-ответ api.telegram.org значит «прокси работает» (на / там 404)
 bot_proxy_probe() {
-  local code via=(--proxy "$1")
-  [[ "$1" == iface://* ]] && via=(--interface "${1#iface://}")
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${via[@]}" https://api.telegram.org/ 2>/dev/null) || code=000
+  local code
+  code=$(bot_proxy_curlrc "$1" | curl -s -o /dev/null -w '%{http_code}' --max-time 8 --config - https://api.telegram.org/ 2>/dev/null) \
+    || code=000
   [[ "$code" =~ ^[1-5][0-9][0-9]$ ]]
+}
+
+# Прокси — строкой конфига curl (--config -): в адресе бывает пароль, а
+# аргументы видны всем в списке процессов. Кавычки и «\» — по правилам curl
+bot_proxy_curlrc() {  # url (пусто — ничего)
+  local v="$1" key=proxy
+  [[ -n "$v" ]] || return 0
+  [[ "$v" == iface://* ]] && { key=interface; v="${v#iface://}"; }
+  v="${v//\\/\\\\}"
+  printf '%s = "%s"\n' "$key" "${v//\"/\\\"}"
 }
 
 _bot_proxy_write() { bot_conf_set BOT_PROXY "$1"; }  # url (пусто — убрать)
@@ -231,13 +241,14 @@ bot_proxy_menu() {
 }
 
 # bot_proxy_set URL [force] — пусто убирает прокси. Без force сохраняет,
-# только если Telegram через прокси отвечает. Бот перезапускается.
+# только если Telegram через прокси отвечает (нет — код 5: бот и панель тогда
+# предлагают сохранить всё равно; на других ошибках — нет). Бот перезапускается.
 bot_proxy_set() {
   local url="${1//[[:space:]]/}"
   if [[ -n "$url" ]]; then
     bot_proxy_valid "$url" || { err "Нужна схема: ${BOT_PROXY_SCHEMES// /, }"; return 1; }
     if bot_proxy_probe "$url"; then ok "Через прокси Telegram отвечает"
-    elif [[ "${2:-}" != force ]]; then err "Через $(bot_proxy_mask "$url") Telegram не отвечает — не сохраняю"; return 1
+    elif [[ "${2:-}" != force ]]; then err "Через $(bot_proxy_mask "$url") Telegram не отвечает — не сохраняю"; return 5
     else warn "Через прокси Telegram не отвечает — сохраняю по требованию"; fi
     # На давно установленном боте в venv может не быть нужных модулей
     if [[ "$url" == socks* && -x "$BOT_VENV_PY" ]] && ! "$BOT_VENV_PY" -c 'import aiohttp_socks' 2>/dev/null; then

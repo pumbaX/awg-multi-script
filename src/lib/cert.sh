@@ -116,6 +116,12 @@ UNIT
   systemctl enable --now "$CERT_TIMER" &>/dev/null || warn "Таймер продления не запустился: systemctl status $CERT_TIMER"
 }
 
+# Выпуск не удался — порт 80 снова закрыт. Есть прежний сертификат, который
+# acme.sh продлевает через этот порт, — правило остаётся ему
+_cert_fw_undo() {
+  [[ "$(cert_get kind)" =~ ^(ip|domain)$ ]] || ufw_delete_matching "$CERT_TAG"
+}
+
 # cert_issue ip [pause] | domain ИМЯ [pause] — pause: если порт 80 занят
 # службой, она останавливается на время выпуска и каждого продления.
 cert_issue() {
@@ -152,7 +158,9 @@ cert_issue() {
     fi
   fi
   acme_install || return 1
-  ufw_allow 80/tcp "$CERT_TAG"
+  # 80/tcp уже открыт всем — правило владельца не трогаем: ufw сменил бы у него
+  # комментарий на наш, и при удалении сертификата мы убрали бы чужое правило
+  grep -qE '^80/tcp[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+Anywhere' <<< "$(ufw_status_text)" || ufw_allow 80/tcp "$CERT_TAG"
   info "Let's Encrypt: сертификат на $name…"
   mkdir -p "$ACME_HOME"
   # Ключ ec-384: Let's Encrypt советует его, и acme.sh с декабря 2026 года ec-256 без
@@ -172,6 +180,7 @@ cert_issue() {
     else
       err "Let's Encrypt не выдал сертификат — причина в ответе acme.sh выше"
     fi
+    _cert_fw_undo
     return 1
   fi
   mkdir -p "$CERT_DIR" && chmod 700 "$CERT_DIR"
@@ -179,7 +188,7 @@ cert_issue() {
   # прямо в них и затёр сертификат той программы
   rm -f "$CERT_FULL" "$CERT_KEY"
   acme --install-cert -d "$name" --ecc --key-file "$CERT_KEY" --fullchain-file "$CERT_FULL" &>/dev/null
-  cert_installed || { err "Сертификат выпущен, но не скопирован в $CERT_DIR"; return 1; }
+  cert_installed || { err "Сертификат выпущен, но не скопирован в $CERT_DIR"; _cert_fw_undo; return 1; }
   chmod 600 "$CERT_KEY"
   # Прежний адрес больше не продлеваем — иначе таймер дёргал бы 80-й порт зря
   old=$(cert_get name)

@@ -350,6 +350,48 @@ subprocess.run([API, "xray", "add", "vless://СЕКРЕТ@h:1"], env=ENV, captur
 info = STATE + "/api.lock.info"
 txt = (read(info) if os.path.exists(info) else "") + read(ROOT + "/awg.log")
 chk("ссылка выхода не попадает в журнал и очередь", "СЕКРЕТ" not in txt and "api: xray add" in txt, txt)
+# Секрет через stdin («-»): в аргументах awg2 и curl его нет, старый вид команды работает
+CARGS = os.path.join(TMP, "curl.args")
+curl_was = read(os.path.join(BIN, "curl"))
+write(os.path.join(BIN, "curl"), f'#!/bin/bash\n[[ "$*" == *"--config -"* ]] && cat >> "{CARGS}.in"\nprintf "%s\\n" "$*" >> "{CARGS}"\n'
+      f'[[ -f "{TMP}/curl.dead" ]] && exit 7\necho 204\n', 0o755)
+
+
+def papi(*args, stdin=None):
+    r = subprocess.run([API, *args], env=ENV, input=stdin, capture_output=True, text=True, timeout=60)
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+BOTC = os.path.join(ROOT, "bot.conf")
+write(BOTC, "BOT_TOKEN=1:x\nADMIN_ID=1\n")
+PX = 'socks5://user:pa"ss\\word@1.2.3.4:1080'
+r1 = papi("bot", "proxy", "set", "-", stdin=PX + "\n")
+chk("прокси через stdin: сохранён, пароля нет в аргументах curl, конфиг curl с верными кавычками",
+    r1["ok"] and f"BOT_PROXY={PX}" in read(BOTC) and "1.2.3.4" not in read(CARGS)
+    and 'proxy = "socks5://user:pa\\"ss\\\\word@1.2.3.4:1080"' in read(CARGS + ".in"), [r1, read(BOTC), read(CARGS), read(CARGS + ".in")])
+r1 = papi("bot", "proxy", "set", "http://5.6.7.8:3128")
+chk("прокси аргументом — как раньше", r1["ok"] and "BOT_PROXY=http://5.6.7.8:3128" in read(BOTC), [r1, read(BOTC)])
+os.path.exists(CARGS + ".in") and os.remove(CARGS + ".in")
+bash('_expire_sent() { :; }; _expire_notify "текст"')
+chk("уведомление таймера сроков: прокси — в конфиге curl, а не в аргументах", 'proxy = "http://5.6.7.8:3128"' in read(CARGS + ".in")
+    and "bot1:x/sendMessage" in read(CARGS + ".in") and "5.6.7.8" not in read(CARGS), [read(CARGS + ".in"), read(CARGS)])
+write(TMP + "/curl.dead", "")
+r1 = papi("bot", "proxy", "set", "-", stdin="http://9.9.9.9:1\n")
+r2 = papi("bot", "proxy", "set", "-", stdin="ftp://9.9.9.9:1\n")
+r3 = papi("bot", "proxy", "set", "-", "force", stdin="http://9.9.9.9:1\n")
+os.remove(TMP + "/curl.dead")
+chk("проверка прокси не прошла — код 5, неверная схема — другой; force через stdin сохраняет",
+    r1["rc"] == 5 and r2["rc"] == 1 and r3["ok"] and "BOT_PROXY=http://9.9.9.9:1" in read(BOTC), [r1, r2, r3])
+r1 = papi("bot", "proxy", "set", "-", stdin="")
+r2 = papi("warp", "license", "-", stdin="")
+r3 = papi("xray", "add", "-", stdin="\n")
+chk("«-» без значения — подсказка, а не «-» как значение", [r1["rc"], r2["rc"], r3["rc"]] == [2, 2, 2]
+    and "BOT_PROXY=http://9.9.9.9:1" in read(BOTC), [r1, r2, r3])
+rc, out, _ = bash('mktmp API_IN; API_STDIN_READ=0; warp_backend() { echo wg; }; warp_license_set() { echo "КЛЮЧ=$1"; }; xray_add_link() { echo "ССЫЛКА=$1"; }; '
+                  'exec 4< <(printf "a-b-c\n"); _api_warp license -; API_STDIN_READ=0; exec 4< <(printf "vless://x@h:1#имя с пробелом\r\n"); _api_xray add -')
+chk("ключ Warp+ и ссылка Xray через stdin", "КЛЮЧ=a-b-c\n" in out and "ССЫЛКА=vless://x@h:1#имя с пробелом\n" in out, out)
+chk("version сообщает, что секреты принимаются через stdin", papi("version")["data"].get("secret_stdin") is True)
+write(os.path.join(BIN, "curl"), curl_was, 0o755)
 chk("каталог состояния и очередь — только root", os.stat(STATE).st_mode & 0o77 == 0
     and (not os.path.exists(info) or os.stat(info).st_mode & 0o77 == 0), oct(os.stat(STATE).st_mode))
 jd = STATE + "/jobs/20260101-000000-abcd"

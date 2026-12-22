@@ -309,14 +309,26 @@ async def _upload_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
     await _inspect(msg, state, str(save_upload(data)))
 
 
+def sweep_uploads() -> None:
+    """Загрузки старше суток больше не нужны: в них приватные ключи, а
+    незашифрованный архив лежал бы до следующей загрузки, то есть бессрочно."""
+    try:
+        for old in list(UPLOADS.iterdir()):
+            with contextlib.suppress(FileNotFoundError):   # удалил второй процесс (бот или панель)
+                if time.time() - old.stat().st_mtime > 86400:
+                    old.unlink()
+    except FileNotFoundError:
+        pass                                               # ещё ничего не загружали
+    except OSError as e:
+        log.warning("Старые загрузки бэкапов не удалены: %s", e)
+
+
 def save_upload(data: bytes) -> Path:
     """Присланный архив — в каталог загрузок бота (только root), прежние
     загрузки старше суток удаляются."""
     UPLOADS.mkdir(parents=True, exist_ok=True)
     os.chmod(UPLOADS, 0o700)
-    for old in UPLOADS.iterdir():                      # прежние загрузки больше не нужны
-        if time.time() - old.stat().st_mtime > 86400:
-            old.unlink(missing_ok=True)
+    sweep_uploads()
     ext = ".tar.gz.enc" if data[:8] == b"Salted__" else ".tar.gz"
     path = UPLOADS / f"backup-{time.time_ns()}{ext}"
     path.write_bytes(data)
