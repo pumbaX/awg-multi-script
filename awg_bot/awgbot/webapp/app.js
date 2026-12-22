@@ -1160,9 +1160,9 @@ const cloth = (() => {
         box = (el) => { const q = document.createRange(), n = el.textContent.indexOf(" · обновляю"); q.selectNodeContents(el);
           if (n > 0 && el.firstChild.nodeType === 3 && el.firstChild.length >= n) q.setEnd(el.firstChild, n);
           return q.getBoundingClientRect(); };
-      const t = box(h1), tx = Math.round((Math.max(t.right, eb ? box(eb).right : 0) - o.left) / k), pc = H.clientWidth > 720;
+      const t = box(h1), e = eb ? box(eb) : t, tx = Math.round((Math.max(t.right, e.right) - o.left) / k), pc = H.clientWidth > 720;
       // Нижний край колышется над подписью и её не задевает
-      const b = Math.round((t.bottom - o.top) / k - 9), z = b + 12, nw = b * 1.5;
+      const b = Math.round((Math.max(t.bottom - 9 * k, e.bottom - 6 * k) - o.top) / k), z = b + 12, nw = b * 1.5;
       need = [cc, themeNow(), zoomK(), W, tx, b].join("|");
       if (need !== key) {
         // Справа — кнопки шапки: рисунок стоит между ними и текстом
@@ -1292,7 +1292,8 @@ function serverInfo(anchor) {
 // ── Новый год ─────────────────────────────────────────────
 // По дате на устройстве: 29 декабря – 8 января сугробы на карточках, лёгкий снег и
 // обратный отсчёт на «Обзоре»; в новогоднюю ночь (31 декабря и 1 января) —
-// снегопад на всех экранах, в полночь и при первом заходе в новом году — салют. Снег, сугробы и
+// снегопад на всех экранах, в полночь и при первом заходе в новом году — салют;
+// кнопка «Салют» до полуночи 1 января не нажимается, дальше работает до 8 января. Снег, сугробы и
 // салют рисует fx.js. «Меньше движения» в системе — без снега и салюта.
 // Тумблер в «Теме» действует до конца ближайшего сезона (до 9 января), потом — снова само:
 // выключил — без украшений в эти праздники; включил заранее — украшения уже сейчас.
@@ -1348,7 +1349,7 @@ const nyToy = () => {
 const nyCard = () => {
   const ny = nySeason();
   if (!ny) return null;
-  const go = h("button", { class: "ny-go", onclick: () => window.fest && window.fest.salute(ny.year) }, icon("sparkles"), "Салют");
+  const go = h("button", { class: "ny-go", disabled: ny.before, onclick: () => window.fest && window.fest.salute(ny.year) }, icon("sparkles"), "Салют");
   const left = ny.before ? nyLeft(ny.year) : h("div", { class: "ny-row" });
   left.append(go);
   return h("div", { class: "ny-card", "data-name": "newyear" }, h("div", { class: "ny-sky", "aria-hidden": "true" }, h("i"), h("i"), h("i")),
@@ -2959,6 +2960,12 @@ function clientTraffic(name) {
 const head = (eyebrow, h1, sub, acts) => h("div", { class: "head" },
   h("div", {}, eyebrow ? h("div", { class: "eyebrow" }, eyebrow) : null, h("h1", {}, h1), sub ? h("div", { class: "sub" }, sub) : null),
   acts && acts.length ? h("div", { class: "hacts" }, acts) : null);
+// «Обзор»: день и время — под заголовком
+function headDay(day, ...rest) {
+  const el = head(null, ...rest);
+  el.querySelector("h1").after(h("div", { class: "eyebrow day" }, day));
+  return el;
+}
 const box = (title, right, ...kids) => h("section", { class: "box" }, h("header", {}, h("h3", {}, title), right ? h("div", { class: "r" }, right) : null),
   h("div", { class: "in" }, kids));
 const linkTo = (text, path) => h("a", { onclick: () => go(path) }, text);
@@ -3073,7 +3080,8 @@ route(/^\/$/, async (ctx) => {
   const won = wrows.filter((c) => c.online).length;
   for (const c of rows) c.online = liveOnline(c, S.live);
   const now = new Date();
-  const eyebrow = now.toLocaleDateString("ru-RU", { weekday: "long", day: "numeric", month: "long" }) + " · "
+  const day = now.toLocaleDateString("ru-RU", { weekday: "long", day: "numeric", month: "long" });
+  const eyebrow = day.charAt(0).toUpperCase() + day.slice(1) + " · "
     + now.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })
     + (stale ? " · обновляю…" + (staleAge >= 120000 ? ` данные ${fmtDur(staleAge / 1000)} назад` : "") : "");
   const online = rows.filter((c) => c.online).length, byLimit = rows.filter((c) => c.blocked && c.blocked_by === "traffic").length;
@@ -3088,7 +3096,7 @@ route(/^\/$/, async (ctx) => {
 
   if (!s.exists) {
     // Сервера ещё нет: компоненты и мастер создания
-    return ctx.put(head(eyebrow, "Сервер не создан", comp.installed ? "Компоненты стоят — осталось создать сервер: те же вопросы, что в меню awg2"
+    return ctx.put(headDay(eyebrow, "Сервер не создан", comp.installed ? "Компоненты стоят — осталось создать сервер: те же вопросы, что в меню awg2"
       : "Сначала компоненты AmneziaWG, затем сервер", [btn("✨ Создать сервер", () => go("/server/create"), "btn-primary"),
       btn("🖥 Сервер", () => go("/server"))]),
     alertCard(alerts),
@@ -3186,7 +3194,7 @@ route(/^\/$/, async (ctx) => {
   const sub = h("span", {}, subText()), kOnline = h("span", {}, String(online));
 
   ctx.put(
-    head(eyebrow, !s.up ? "awg0 не поднят" : alerts.length ? "Нужно внимание" : "Всё работает", sub, [
+    headDay(eyebrow, !s.up ? "awg0 не поднят" : alerts.length ? "Нужно внимание" : "Всё работает", sub, [
       btn("🩺 Проверить", () => go("/diag")), btn("➕ Новый клиент", () => go("/add"), "btn-primary")]),
     nyCard(),
     alertCard(alerts),

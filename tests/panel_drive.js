@@ -1701,7 +1701,7 @@ const noGl = () => {
     await nav("/", ".head h1");
     const cloth = () => page.evaluate(() => { const c = document.querySelector("#cloth canvas"), H = document.documentElement;
       return { on: H.classList.contains("cloth"), fo: H.style.getPropertyValue("--fo"), mode: themeNow(), wide: H.scrollWidth <= H.clientWidth,
-        fits: !c || Math.abs(c.getBoundingClientRect().bottom - document.querySelector(".head h1").getBoundingClientRect().bottom) < 12 }; });
+        fits: !c || Math.abs(c.getBoundingClientRect().bottom - document.querySelector(".head .day").getBoundingClientRect().bottom) < 12 }; });
     // Сумма точек у правого края — там сам флаг; 0 — холст пуст
     const ink = () => page.evaluate(() => { const c = document.querySelector("#cloth canvas"); if (!c || !c.width) return 0;
       return c.getContext("2d").getImageData(c.width >> 1, 0, c.width >> 1, c.height).data.reduce((s, x, i) => (s * 31 + x * (i % 251 + 1)) % 1e9, 0); });
@@ -3213,7 +3213,7 @@ const noGl = () => {
       if (want.left != null && !want.left.test(got.left)) bad.push(`${tag}: отсчёт «${got.left}»`);
       if (want.on ? !got.text.includes(want.text) || !got.text.includes("Спасибо, что ты с Тулзой") : got.text) bad.push(`${tag}: приветствие «${got.text}»`);
       if (want.on !== got.cap || (!want.on && got.caps)) bad.push(`${tag}: снег на карточках ${got.cap}, сугробов ${got.caps}`);
-      // Салют сам — только в новом году и один раз на год; накануне — по кнопке
+      // Салют сам — только в новом году и один раз на год
       if (want.on) {
         const auto = /С Новым/.test(want.text), sal = () => p.waitForSelector(".ny-night", { state: "attached", timeout: T(auto ? 4000 : 900) }).then(() => true, () => false);
         if (await sal() !== auto) bad.push(`${tag}: салют сам — ${!auto}`);
@@ -3222,11 +3222,14 @@ const noGl = () => {
           await p.waitForSelector(".ny-night", { state: "detached", timeout: T(6000) }).catch(() => bad.push(`${tag}: салют не погас от касания`));
           await p.reload({ waitUntil: "domcontentloaded" }); await p.waitForSelector("#app > .ny-card"); await p.waitForTimeout(1200);
           if (await p.$(".ny-night")) bad.push(`${tag}: салют повторился после перезагрузки`);
-        } else if (when.getDate() === 29) {
-          await p.click(".ny-card .ny-go");
-          if (!await p.waitForSelector(".ny-night.on", { timeout: T(3000) }).then(() => true, () => false)) bad.push(`${tag}: кнопка «Салют» не сработала`);
-          await p.waitForSelector(".ny-night", { state: "detached", timeout: T(20000) }).catch(() => bad.push(`${tag}: салют не закончился`));
         }
+        // Кнопка «Салют»: до полуночи 1 января не нажимается, дальше — до 8 января
+        const dis = await p.isDisabled(".ny-card .ny-go");
+        if (dis === auto) bad.push(`${tag}: кнопка «Салют» ${dis ? "не " : ""}нажимается`);
+        await p.click(".ny-card .ny-go", { force: true });
+        const fired = await p.waitForSelector(".ny-night.on", { timeout: T(auto ? 3000 : 700) }).then(() => true, () => false);
+        if (fired !== auto) bad.push(`${tag}: салют по кнопке — ${fired}`);
+        if (fired) await p.waitForSelector(".ny-night", { state: "detached", timeout: T(20000) }).catch(() => bad.push(`${tag}: салют не закончился`));
       }
       // Обычный день праздников: снег только на «Обзоре», на других экранах — сугробы без снегопада
       if (want.on && !want.snow) {
