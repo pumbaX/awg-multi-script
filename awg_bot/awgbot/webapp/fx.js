@@ -593,9 +593,219 @@
     id = requestAnimationFrame(draw);
   }
 
+  // ── Праздник: холсты частиц — конфетти, салют, снег. «Меньше движения» — ничего из этого ──
+  const rnd = (a, b) => a + Math.random() * (b - a), PARTY = ["#ff453a", "#ff9f0a", "#ffd60a", "#30d158", "#64d2ff", "#0a84ff", "#bf5af2", "#ff375f"];
+  // step вернул false — холст убран; box — внутри него, без box — весь экран
+  function film(box, step, attrs) {
+    const cv = h("canvas", Object.assign({ class: "fest", "aria-hidden": "true" }, attrs)), g = cv.getContext("2d");
+    (box || document.body).append(cv);
+    let W = 0, Hh = 0, k = 1, t0 = 0, id = 0;
+    const fit = () => { const w = box ? box.clientWidth : vw(), hh = box ? box.clientHeight : vh(); if (w === W && hh === Hh) return; W = w; Hh = hh; k = Math.min(2, (window.devicePixelRatio || 1) * zoomRect()); cv.width = W * k; cv.height = Hh * k; };
+    const off = () => { cancelAnimationFrame(id); window.removeEventListener("resize", fit); cv.remove(); };
+    const loop = (t) => {
+      const dt = t0 ? Math.min(0.05, (t - t0) / 1000) : 0.016; t0 = t;
+      g.setTransform(k, 0, 0, k, 0, 0);
+      if (!cv.isConnected || step(g, dt, W, Hh) === false) { off(); return; }
+      id = requestAnimationFrame(loop);
+    };
+    fit(); window.addEventListener("resize", fit); id = requestAnimationFrame(loop);
+    return { cv, off };
+  }
+  // Хлопок из центра: вылетают разом, воздух тормозит, дальше бумага порхает вниз
+  function confetti(from) {
+    if (calm() || !from.isConnected) return;
+    const box = from.closest(".ua-prev"), big = !box, a = rc(from), o = big ? { left: 0, top: 0 } : rc(box), life = big ? 3.4 : 1.9;
+    const x = a.left + a.width / 2 - o.left, y = a.top + Math.min(a.height, big ? 220 : 150) / 2 - o.top;
+    const ps = Array.from({ length: big ? 120 : 36 }, (_, i) => { const an = rnd(-Math.PI * 0.95, -Math.PI * 0.05), v = rnd(0.3, 1) * (big ? 1250 : 460);
+      return { x, y, vx: Math.cos(an) * v * 0.8, vy: Math.sin(an) * v, r: rnd(0, 6.3), vr: rnd(-6, 6), f: rnd(0, 6.3), vf: rnd(5, 12), s: big ? rnd(5, 9) : rnd(3, 5), c: PARTY[i % 8], k: i % 6 }; });
+    let t = 0;
+    film(box, (g, dt, W, Hh) => {
+      t += dt; g.clearRect(0, 0, W, Hh);
+      const al = clamp((life - t) / 0.7, 0, 1), dr = Math.exp(-dt * 2.4);
+      for (const p of ps) {
+        p.vx *= dr; p.vy = p.vy * dr + (big ? 520 : 260) * dt; p.f += p.vf * dt; p.r += p.vr * dt * 0.5;
+        p.x += (p.vx + Math.sin(p.f * 0.6) * 34) * dt; p.y += p.vy * dt;
+        const face = Math.cos(p.f), s = p.s;
+        g.save(); g.translate(p.x, p.y); g.rotate(p.r); g.scale(1, Math.max(0.12, Math.abs(face))); g.globalAlpha = al; g.fillStyle = p.c;
+        g.beginPath();
+        if (p.k === 4) g.arc(0, 0, s * 0.55, 0, 7); else if (p.k === 5) g.rect(-s * 0.22, -s * 1.5, s * 0.44, s * 3); else g.rect(-s / 2, -s * 0.75, s, s * 1.5);
+        g.fill(); if (face < 0) { g.fillStyle = "rgba(0,0,0,.24)"; g.fill(); }
+        g.restore();
+      }
+      return al > 0;
+    });
+  }
+
+  // Салют: ракеты с хвостом, раскрытие; последняя складывает искры в год. Нажатия проходят сквозь, любое — гасит
+  let sky = null;
+  function salute(year) {
+    if (calm() || sky) return;
+    const night = sky = h("div", { class: "ny-night", "aria-hidden": "true" }); document.body.append(night);
+    night.getBoundingClientRect(); night.classList.add("on");
+    const buzz = (k) => { const f = tg && tg.HapticFeedback; if (f && f.impactOccurred) f.impactOccurred(k); };
+    const plan = [[0.25, 0.3, 0.3], [0.65, 0.72, 0.22], [1.05, 0.5, 0.36], [1.4, 0.2, 0.2], [1.65, 0.82, 0.33], [1.95, 0.42, 0.18], [2.35, 0.5, 0.36, true]];
+    const kinds = ["ball", "willow", "ring"], up = []; let sp = [], t = 0, out = 0, n = 0;
+    const quit = () => { if (!out) out = t || 0.01; night.classList.remove("on"); };
+    setTimeout(() => window.addEventListener("pointerdown", quit, true), 350);
+    const spark = (x, y, vx, vy, c, life, w, o) => sp.push(Object.assign({ x, y, px: x, py: y, vx, vy, c, life, max: life, w, dr: 1.7, gr: 95 }, o));
+    function burst(x, y, W) {
+      const kind = kinds[n++ % 3], c = PARTY[Math.floor(rnd(0, 8))], c2 = PARTY[Math.floor(rnd(0, 8))], R = clamp(W * 0.62, 210, 420);
+      buzz(kind === "willow" ? "medium" : "light");
+      for (let i = 0; i < 90; i++) {
+        const a = i / 90 * 6.283 + rnd(-0.05, 0.05), v = kind === "ring" ? R * rnd(0.94, 1.02) : R * Math.sqrt(rnd(0.02, 1)) * 1.1;
+        if (kind === "willow") spark(x, y, Math.cos(a) * v * 0.9, Math.sin(a) * v * 0.9, "#ffcf7a", rnd(1.5, 2.3), 1.5, { dr: 1.5, gr: 120, tw: 1 });
+        else spark(x, y, Math.cos(a) * v, Math.sin(a) * v, i % 3 ? c : c2, rnd(0.9, 1.5), 2);
+      }
+      sp.push({ flash: 1, x, y, r: R * 0.55, c, life: 0.28, max: 0.28 });
+    }
+    // Точки года — с буквы, нарисованной в сторонке
+    function letters(x, y, W) {
+      const q = document.createElement("canvas"), g = q.getContext("2d", { willReadFrequently: true }), fs = Math.min(190, W * 0.36), w = q.width = Math.ceil(fs * 2.7), hh = q.height = Math.ceil(fs * 1.1), st = clamp(fs / 25, 4, 7);
+      g.font = `800 ${fs}px ${getComputedStyle(document.body).fontFamily}`; g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(String(year), w / 2, hh / 2);
+      const d = g.getImageData(0, 0, w, hh).data; buzz("heavy");
+      for (let j = st / 2; j < hh; j += st) for (let i = st / 2; i < w; i += st) {
+        if (d[(Math.floor(j) * w + Math.floor(i)) * 4 + 3] < 130) continue;
+        const u = i / w, tx = x + i - w / 2, ty = y + j - hh / 2;
+        sp.push({ x, y, px: x, py: y, vx: rnd(-14, 14), vy: rnd(-10, 26), tx, ty, x0: x, y0: y, t: 0, hold: rnd(1.75, 2.25), c: u < 0.3 ? "#ffd60a" : u < 0.52 ? "#ff9f0a" : u < 0.76 ? "#ff5e7e" : "#bf8cff", life: rnd(1, 1.6), max: 1.6, w: st * 0.44, dr: 0.8, gr: 130, ph: rnd(0, 6) });
+      }
+      sp.push({ flash: 1, x, y, r: Math.min(W * 0.5, 240), c: "#8a6a1c", life: 0.45, max: 0.45 });
+    }
+    film(null, (g, dt, W, Hh) => {
+      t += dt;
+      // Хвосты: прошлый кадр не стирается, а тает
+      g.globalCompositeOperation = "destination-out"; g.globalAlpha = 1; g.fillStyle = `rgba(0,0,0,${(1 - Math.exp(-dt * (out ? 14 : 8.5))).toFixed(3)})`; g.fillRect(0, 0, W, Hh);
+      g.globalCompositeOperation = "lighter"; g.lineCap = "round";
+      while (plan.length && t > plan[0][0] && !out) { const [, x, y, last] = plan.shift(); up.push({ x0: W * (0.5 + (x - 0.5) * 0.35), x: W * x, y: Hh * y, u: 0, last }); }
+      for (let i = up.length; i--;) {
+        const r = up[i]; r.u += dt / 0.72;
+        const e = 1 - Math.pow(1 - Math.min(1, r.u), 2.1), x = r.x0 + (r.x - r.x0) * e, y = Hh + (r.y - Hh) * e;
+        g.globalAlpha = 1; g.fillStyle = "#fff3d6"; g.beginPath(); g.arc(x, y, 1.9, 0, 7); g.fill();
+        if (!out) spark(x, y, rnd(-16, 16), rnd(20, 70), "#ffc46b", rnd(0.25, 0.5), 1.1);
+        if (r.u >= 1 || out) { up.splice(i, 1); if (!out) (r.last ? letters : burst)(r.x, r.y, W); }
+      }
+      sp = sp.filter((p) => {
+        if (p.flash) { p.life -= dt; const a = Math.max(0, p.life / p.max), gr = g.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.r); gr.addColorStop(0, p.c); gr.addColorStop(1, "rgba(0,0,0,0)"); g.globalAlpha = a * a * 0.5; g.fillStyle = gr; g.fillRect(p.x - p.r, p.y - p.r, p.r * 2, p.r * 2); return p.life > 0; }
+        p.px = p.x; p.py = p.y;
+        if (p.tx != null && !out && p.t < p.hold) {
+          p.t += dt; const e = 1 - Math.pow(1 - Math.min(1, p.t / 0.75), 4);
+          p.x = p.x0 + (p.tx - p.x0) * e; p.y = p.y0 + (p.ty - p.y0) * e - Math.sin(e * 3.14) * 16;
+          g.globalAlpha = 0.62 + 0.38 * Math.sin(t * 7 + p.ph);
+        } else {
+          p.life -= dt * (out ? 3 : 1); if (p.life <= 0) return false;
+          const d = Math.exp(-p.dr * dt); p.vx *= d; p.vy = p.vy * d + p.gr * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+          g.globalAlpha = Math.pow(p.life / p.max, 0.8) * (p.tw && p.life < p.max * 0.6 ? 0.35 + 0.65 * Math.random() : 1);
+        }
+        g.globalCompositeOperation = p.tx != null ? "source-over" : "lighter"; g.strokeStyle = p.c; g.lineWidth = p.w * 2 * (p.tx != null ? 1 : 0.4 + 0.6 * p.life / p.max); g.beginPath(); g.moveTo(p.px, p.py); g.lineTo(p.x + 0.01, p.y); g.stroke();
+        return true;
+      });
+      if (!plan.length && !up.length && !sp.some((p) => p.tx != null && (p.t < p.hold || p.life > 0.55))) night.classList.remove("on");
+      if ((!plan.length || out) && !up.length && !sp.length && !night.dataset.end) { night.dataset.end = "1"; setTimeout(() => { night.remove(); sky = null; }, 600); window.removeEventListener("pointerdown", quit, true); }
+      return !night.dataset.end;
+    });
+  }
+  window.fest = { confetti, salute };
+
+  // Снег, как в «Погоде»: хлопья в трёх планах, ветер то есть, то нет; ближние ложатся на карточки
+  let snow = null, capL = null, land = [];
+  const CAPS = ["> .card", "> .kpis", "> .sgrid", "> .ecard", "> .ny-card", ".box", ".clist > .ecard"].map((s) => "#app " + s).join(", "), capOf = new WeakMap();
+  function flurry() {
+    const flake = document.createElement("canvas"); flake.width = flake.height = 32;
+    let tint = "", fl = [], half = 0, T = rnd(0, 60), sy = scrY(), slow = 0;
+    const paint = () => { const lt = H.dataset.theme === "light"; tint = H.dataset.theme; const q = flake.getContext("2d"), gr = q.createRadialGradient(16, 16, 0, 16, 16, 16);
+      q.clearRect(0, 0, 32, 32); gr.addColorStop(0, lt ? "rgba(255,255,255,1)" : "#fff"); gr.addColorStop(0.45, lt ? "rgba(196,214,240,.95)" : "rgba(255,255,255,.9)"); gr.addColorStop(1, lt ? "rgba(150,178,218,0)" : "rgba(255,255,255,0)"); q.fillStyle = gr; q.fillRect(0, 0, 32, 32); };
+    const make = (W, y) => { const z = Math.pow(Math.random(), 1.7); return { x: rnd(-30, W + 30), y, z, r: 1.3 + z * 3.6, v: 24 + z * 52, p: rnd(0, 6.3), a: rnd(5, 15), l: z > 0.3 && Math.random() < 0.75 }; };
+    const f = film(null, (g, dt, W, Hh) => {
+      half += dt; if (half < 0.03 || sky) return;                // тридцать кадров в секунду снегу хватает
+      dt = half; half = 0; T += dt;
+      if (tint !== H.dataset.theme) paint();
+      // Слабый телефон: кадры идут дольше 45 мс — хлопьев вдвое меньше
+      slow = slow * 0.97 + dt * 0.03; const want = Math.round((f.heavy ? 95 : 40) * clamp(W / 420, 0.8, 2.4) * (slow > 0.045 ? 0.5 : 1));
+      while (fl.length < want) fl.push(make(W, fl.first ? rnd(-60, -8) : rnd(-40, Hh)));
+      fl.first = true; if (fl.length > want) fl.length = want;
+      const y1 = scrY(), ds = y1 - sy, wind = 13 * Math.sin(T * 0.21) + 9 * Math.sin(T * 0.53 + 1); sy = y1;
+      g.clearRect(0, 0, W, Hh);
+      fl.forEach((q, i) => {
+        const was = q.y; q.y += q.v * dt; q.x += (wind * (0.4 + q.z) + Math.cos(T * 1.1 + q.p) * q.a) * dt;
+        if (q.l) for (const c of land) { const at = c.y - y1; if (was < at && q.y >= at && q.x > c.x && q.x < c.x + c.w) { c.cap.add(q.x - c.x, q.r); fl[i] = make(W, rnd(-40, -8)); return; } }
+        q.y -= ds * (0.35 + 0.5 * q.z);
+        if (q.y > Hh + 10) { fl[i] = make(W, rnd(-40, -8)); return; }
+        if (q.y < -80) q.y += Hh + 80;
+        g.globalAlpha = 0.28 + 0.66 * q.z; g.drawImage(flake, q.x - q.r, q.y - q.r, q.r * 2, q.r * 2);
+      });
+    }, { id: "ny-snow" });
+    return f;
+  }
+  // Сугроб: высоты через каждые 7 точек, к скруглённым углам сходит на нет
+  function makeCap(w, r) {
+    const n = Math.ceil(w / 7) + 1, dx = w / (n - 1), a = rnd(0, 6), b = rnd(0, 6), hh = new Float32Array(n), body = svg("path", { fill: "url(#nysnow)" }), shade = svg("path", { class: "sh" });
+    const el = svg("svg", { width: w, height: 1 }, shade, body); let dirty = 0;
+    for (let i = 0; i < n; i++) { const x = i * dx; hh[i] = Math.max(0.8, 3 + 1.5 * Math.sin(x / 29 + a) + 1.1 * Math.sin(x / 11 + b) + 0.5 * Math.sin(x / 5 + a)); }
+    const curve = (p) => p.slice(1, -1).reduce((s, q, i) => s + `Q${q[0].toFixed(1)} ${q[1].toFixed(1)} ${((q[0] + p[i + 2][0]) / 2).toFixed(1)} ${((q[1] + p[i + 2][1]) / 2).toFixed(1)}`, "");
+    function draw() {
+      dirty = 0; const top = [], bot = [];
+      for (let i = 0; i < n; i++) {
+        const x = i * dx, d = Math.min(x, w - x), u = clamp((d - r * 0.3) / (r * 1.1), 0, 1), k = u * u * (3 - 2 * u); if (d < r * 0.3) continue;
+        const e = d < r ? r - Math.sqrt(r * r - (r - d) * (r - d)) : 0;
+        top.push([x, e - hh[i] * k]); bot.unshift([x, e + (0.7 + 1.5 * Math.pow(Math.sin(x / 19 + b), 2) + hh[i] * 0.12) * k]);
+      }
+      if (top.length < 4) return;
+      const s = `M${top[0]}${curve(top)}L${top[top.length - 1]}L${bot[0]}${curve(bot)}Z`; body.setAttribute("d", s); shade.setAttribute("d", s);
+    }
+    const soon = () => { if (!dirty) dirty = setTimeout(() => requestAnimationFrame(draw), 160); };
+    draw();
+    return { el, w, r, add(x, s) { const i = Math.round(x / dx), g = s * 0.16; for (let j = -2; j <= 2; j++) if (hh[i + j] != null) hh[i + j] += g * (1 - hh[i + j] / 11) * (1 - Math.abs(j) * 0.3); soon(); },
+      // Коснулись карточки — снег под пальцем осыпается
+      shake(x) { let lost = 0; for (let i = 0; i < n; i++) { const q = hh[i] * 0.92 * Math.exp(-Math.pow((i * dx - x) / 44, 2)); hh[i] -= q; lost += q; } draw(); return lost; } };
+  }
+  function caps() {
+    const list = H.classList.contains("ny-on") ? [...document.querySelectorAll(CAPS)].filter((c) => root.contains(c) && c.offsetWidth > 120 && c.offsetHeight > 44).slice(0, 40) : [];
+    land = [];
+    if (!capL || capL.parentNode !== root) { root.querySelectorAll(".ny-caps").forEach((x) => x.remove()); if (!list.length) { capL = null; return; } root.append(capL = h("div", { class: "ny-caps", "aria-hidden": "true" })); }
+    const z = [];
+    list.forEach((c) => {
+      // Место — по вёрстке, а не по экрану: карточка может ещё въезжать
+      const q = { left: 0, top: 0, width: c.offsetWidth }; for (let e = c; e && e !== root; e = e.offsetParent) { q.left += e.offsetLeft; q.top += e.offsetTop; }
+      const r = Math.min(30, parseFloat(getComputedStyle(c).borderTopLeftRadius) || 0); let cap = capOf.get(c);
+      if (!cap || Math.abs(cap.w - q.width) > 0.5) {
+        const nw = !cap; capOf.set(c, cap = makeCap(q.width, r));
+        if (nw && !calm()) cap.el.animate([{ opacity: 0 }, { opacity: 0, offset: 0.45 }, { opacity: 1 }], 800);   // снег — после самой карточки
+      }
+      cap.el.style.left = q.left + "px"; cap.el.style.top = q.top + "px"; z.push(cap.el);
+      land.push({ x: root.offsetLeft + q.left, y: root.offsetTop + q.top, w: q.width, cap, el: c });
+    });
+    if (z.length !== capL.children.length || z.some((e, i) => capL.children[i] !== e)) capL.replaceChildren(...z);
+  }
+  let capR = 0;
+  const capSoon = () => { if (!capR) capR = requestAnimationFrame(() => { capR = 0; holiday(); }); };
+  function holiday() {
+    const ny = nySeason(), on = !!ny && !calm() && (ny.snow || curPath() === "/");
+    if (on && !snow) snow = flurry(); else if (!on && snow) { snow.off(); snow = null; }
+    if (snow) snow.heavy = ny.snow;
+    caps();
+    // Первый заход в новом году — салют сам, один раз
+    if (on && !ny.before && curPath() === "/" && root.querySelector(".ny-card") && pref("ny-salute", "") !== String(ny.year)) { setPref("ny-salute", String(ny.year)); setTimeout(() => salute(ny.year), 700); }
+  }
+  new MutationObserver(capSoon).observe(root, { childList: true });
+  if (window.ResizeObserver) new ResizeObserver(capSoon).observe(root);
+  // Шарик качается от прокрутки и касания
+  const sway = spring(0, (v) => { const b = root.querySelector(".ny-toy"); if (b) b.style.transform = `rotate(${(v * 1.3).toFixed(2)}deg)`; });
+  sway.eps = 0.02;
+  let swY = scrY(), swT = 0;
+  window.addEventListener("scroll", () => { if (!H.classList.contains("ny-on") || calm()) return; const y = scrY(), t = now(), v = (y - swY) / Math.max(8, t - swT); swY = y; swT = t; sway.go(0, { d: 0.16, r: 1.1, vel: clamp(sway.vel + v * 26, -90, 90) }); }, { passive: true });
+  document.addEventListener("pointerdown", (e) => {
+    if (!H.classList.contains("ny-on") || calm() || !root.contains(e.target)) return;
+    if (e.target.closest(".ny-toy")) { tick(); sway.go(0, { d: 0.13, r: 1.2, vel: e.offsetX > 39 ? -150 : 150 }); return; }
+    const c = land.find((q) => q.el.contains(e.target)); if (!c) return;
+    const x = e.clientX / zoomRect() - c.x, lost = c.cap.shake(x), ps = Array.from({ length: Math.min(26, Math.round(lost * 0.9)) }, () => ({ x: c.x + x + rnd(-52, 52), y: c.y - scrY() + rnd(-4, 2), vx: rnd(-24, 24), vy: rnd(-30, 20), r: rnd(0.8, 2.4), l: rnd(0.5, 1) }));
+    if (ps.length > 3) film(null, (g, dt, W, Hh) => { g.clearRect(0, 0, W, Hh); g.fillStyle = H.dataset.theme === "light" ? "#b9cbe6" : "#fff"; let any = false;
+      ps.forEach((p) => { p.l -= dt; if (p.l <= 0) return; any = true; p.vy += 420 * dt; p.x += p.vx * dt; p.y += p.vy * dt; g.globalAlpha = Math.min(1, p.l * 2.4); g.beginPath(); g.arc(p.x, p.y, p.r, 0, 7); g.fill(); }); return any; });
+  }, { passive: true });
+  const _ny = nyApply;
+  window.nyApply = function () { _ny(); capSoon(); };
+
   // ── Старт: шапка и то, что app.js успел нарисовать ──
   const defs = svg("svg", { width: 0, height: 0, style: "position:absolute", "aria-hidden": "true" });
-  defs.innerHTML = '<defs><linearGradient id="fxg" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="var(--acc)" stop-opacity=".32"/><stop offset="1" stop-color="var(--acc)" stop-opacity="0"/></linearGradient></defs>';
+  defs.innerHTML = '<defs><linearGradient id="nysnow" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="-9" y2="4"><stop offset="0" stop-color="#fff"/><stop offset=".5" stop-color="#f4f8fe"/><stop offset="1" stop-color="#bfd0e8"/></linearGradient><linearGradient id="fxg" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="var(--acc)" stop-opacity=".32"/><stop offset="1" stop-color="var(--acc)" stop-opacity="0"/></linearGradient></defs>';
   document.body.append(defs);
   light(); drawTop(); scan(document.body);
 })();

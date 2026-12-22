@@ -1726,9 +1726,16 @@ const noGl = () => {
       await page.evaluate(() => sessionStorage.setItem("gl", "1"));
       const reload = async () => { await page.reload({ waitUntil: "domcontentloaded" }); await page.waitForSelector(".head h1"); await drawn("WebGL"); };
       await reload();
-      const f0 = await ink(); let moved = false;
-      for (let i = 0; i < 20 && !moved; i++) { await page.waitForTimeout(100); moved = await ink() !== f0; }
+      // Медленной машине (кадр дольше 64 мс) панель сама останавливает флаг: под нагрузкой он живёт
+      // лишь первые кадры — поэтому кадры сверяются в самой странице и сразу, до трёх заходов
+      const alive = () => page.evaluate(() => new Promise((ok) => { const t0 = performance.now(); let was = 0;
+        const look = () => { const c = document.querySelector("#cloth canvas"), n = c && c.width ? c.getContext("2d").getImageData(c.width >> 1, 0, c.width >> 1, c.height).data.reduce((s, x, i) => (s * 31 + x * (i % 251 + 1)) % 1e9, 0) : 0;
+          if (was && n && n !== was) ok(true); else if (performance.now() - t0 > 2500) ok(false); else { was = n || was; requestAnimationFrame(look); } };
+        look(); }));
+      let moved = await alive();
+      for (let i = 0; i < 2 && !moved; i++) { await page.reload({ waitUntil: "domcontentloaded" }); await page.waitForSelector(".head h1"); moved = await alive(); }
       if (!moved) throw new Error("полотно не движется");
+      await drawn("WebGL после движения");
       await shot("01c-cloth");
       await page.emulateMedia({ reducedMotion: "reduce" });
       await reload();
@@ -2209,8 +2216,8 @@ const noGl = () => {
     });
     try {
       await page.click("[data-name=update-go]");
-      // По умолчанию — кольцо; тонкой шкалы у «Обновить» нет
-      await page.waitForSelector("[data-name=upd-anim].ua--ring");
+      // По умолчанию — логотип; тонкой шкалы у «Обновить» нет
+      await page.waitForSelector("[data-name=upd-anim].ua--line");
       if (await page.$(".jobhead .jbar")) throw new Error("у «Обновить» и анимация, и шкала");
       await page.waitForFunction(() => +document.querySelector("[data-name=upd-anim]").getAttribute("aria-valuenow") >= 45, null, { timeout: T(15000) });
       await page.waitForSelector("[data-name=upd-anim].wait", { timeout: T(15000) });
@@ -2220,12 +2227,15 @@ const noGl = () => {
       await shot("48a-update-wait");
       await page.waitForSelector("[data-name=upd-anim].done[aria-valuenow='100']", { timeout: T(15000) });
       if (await page.$("[data-name=upd-anim].wait")) throw new Error("связь вернулась, а «жду связь» осталось");
-      // Конфетти по умолчанию — и у кольца
-      await page.waitForSelector("[data-name=upd-anim] .ua-conf i", { state: "attached" });
-      // Галочка — внутри кольца, а не во весь экран; процент — один (в анимации), в строке — только время
-      const geo = await page.evaluate(() => { const r = (s) => document.querySelector(s).getBoundingClientRect();
-        return { ic: r("[data-name=upd-anim] .ua-n svg").width, ring: r("[data-name=upd-anim] .ua-ring > svg").width }; });
-      if (!(geo.ic > 0 && geo.ic < geo.ring / 3)) throw new Error("галочка не по размеру: " + JSON.stringify(geo));
+      // Конфетти по умолчанию: холст поверх экрана, нажатий не ловит и сам уходит
+      const conf = await page.waitForSelector("body > canvas.fest:not(#ny-snow)", { state: "attached", timeout: T(5000) });
+      if (await conf.evaluate((c) => getComputedStyle(c).pointerEvents) !== "none") throw new Error("конфетти перехватывают нажатия");
+      // Знак налит целиком, полоса полная, процента нет, версия — в плашке вместо шагов
+      await page.waitForTimeout(900);
+      const geo = await page.evaluate(() => { const q = (s) => document.querySelector("[data-name=upd-anim] " + s), r = (s) => q(s).getBoundingClientRect(), o = (s) => +getComputedStyle(q(s)).opacity;
+        return { bar: r(".ua-bar i").width / r(".ua-bar").width, ink: parseFloat((q(".ua-ink").style.webkitMaskSize || q(".ua-ink").style.maskSize).split(" ")[1]), n: r(".ua-n").width, steps: o(".ua-steps"), chip: o(".ua-chip"), text: q(".ua-chip").textContent }; });
+      if (geo.bar < 0.99 || !(geo.ink >= 100) || geo.n > 0 || geo.steps > 0.05 || geo.chip < 0.95 || !geo.text.includes(ver)) throw new Error("конец обновления: " + JSON.stringify(geo));
+      await page.waitForSelector("body > canvas.fest:not(#ny-snow)", { state: "detached", timeout: T(9000) });
       await page.waitForFunction(() => /^[^%]*\d+\s*с$/.test(document.querySelector(".jobhead .jt").textContent.trim()), null, { timeout: T(5000) })
         .catch(async () => { throw new Error("строка времени: " + await page.textContent(".jobhead .jt")); });
       await shot("48a-update-done");
@@ -2239,24 +2249,46 @@ const noGl = () => {
     if (JSON.stringify(r) !== "[[30,75],[0,5],[45,52],[96,100]]") throw new Error("этапы обновления: " + JSON.stringify(r));
     await nav("/update", "text=Канал");
   });
-  await step("тема: анимация обновления — кольцо, конвейер или волна, с предпросмотром", async () => {
+  await step("тема: анимация обновления — логотип, кольцо или капля, с предпросмотром", async () => {
     await page.click(".top button[aria-label='Тема']");
     const pick = ".drawer.on [data-name=upd-anim-pick]";
-    await page.waitForSelector(pick + " button[data-v=ring].on");
-    await page.waitForSelector(".drawer.on .ua-prev .ua--ring");
+    await page.waitForSelector(pick + " button[data-v=line].on");
+    await page.waitForSelector(".drawer.on .ua-prev .ua--line");
+    // Прежнее «кольцо по умолчанию» из старых настроек — логотип; выбранное теперь — остаётся
+    const old = await page.evaluate(() => { const k = "awg-look", was = localStorage.getItem(k), r = [{ upd: "ring" }, { upd: "ring", uv: 1 }, { upd: "wave" }].map((v) => { localStorage.setItem(k, JSON.stringify(v)); return loadLook().upd; });
+      if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); return r.join(); });
+    if (old !== "line,ring,wave") throw new Error("вид из старых настроек: " + old);
     await page.click(pick + " button[data-v=wave]");
     await page.waitForSelector(".drawer.on .ua-prev .ua--wave");
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("awg-look") || "{}").upd);
     if (saved !== "wave") throw new Error("выбор не запомнился: " + saved);
     await page.click(pick + " button[data-v=line]");
     await page.waitForSelector(".drawer.on .ua-prev .ua--line");
-    // Конвейер с 0%: точка — на первом кружке, а не левее его, ещё до первого кадра
-    const off = await page.evaluate(() => {
-      const a = updAnim("line"); document.body.append(a.el);
-      const c = (s) => { const r = a.el.querySelector(s).getBoundingClientRect(); return r.left + r.width / 2; };
-      const d = Math.abs(c(".ua-tok") - c(".ua-st")); a.el.remove(); return d;
+    // Кольцо: галочка — внутри, процента под ней не видно
+    const ck = await page.evaluate(async () => { const a = updAnim("ring"); document.body.append(a.el); a.finish(true, "v1"); await new Promise((ok) => setTimeout(ok, 1900)); const q = (s) => a.el.querySelector(s);
+      const r = { ic: q(".ua-ck").getBoundingClientRect().width / q(".ua-ring > svg").getBoundingClientRect().width, ck: +getComputedStyle(q(".ua-ck")).opacity, n: +getComputedStyle(q(".ua-n")).opacity }; a.el.remove(); return r; });
+    if (!(ck.ic > 0 && ck.ic < 0.5) || ck.ck !== 1 || ck.n > 0.05) throw new Error("галочка в кольце: " + JSON.stringify(ck));
+    // Все три вида: 0% сразу, до первого кадра; ошибка — красная и без «готово»; после конца — плашка с версией
+    const kinds = await page.evaluate(async () => {
+      const bad = [], box = document.createElement("div"); document.body.append(box);
+      const wait = (ms) => new Promise((ok) => setTimeout(ok, ms)), acc = getComputedStyle(document.documentElement).getPropertyValue("--red").trim();
+      for (const k of ["ring", "line", "wave"]) {
+        const a = updAnim(k), e = updAnim(k), el = a.el, st = () => el.querySelectorAll(".ua-step.ok").length; box.append(el, e.el);
+        const pct = () => (k === "wave" ? "" : [...el.querySelectorAll(".ua-n .dg > i:last-child")].map((x) => x.textContent).join(""));
+        if (el.getAttribute("aria-valuenow") !== "0" || (k !== "wave" && pct() !== "0%") || st() !== 0) bad.push(k + ": начало " + pct() + "/" + st());
+        a.set(60); e.set(30); await wait(2600);
+        const v = +el.getAttribute("aria-valuenow");
+        if (v < 45 || v > 60 || (k !== "wave" && Math.abs(parseInt(pct(), 10) - v) > 1) || st() !== 1) bad.push(k + ": 60% → " + v + ", " + pct() + ", шагов " + st());
+        if (k === "line" && Math.abs(el.querySelector(".ua-bar i").offsetWidth / el.querySelector(".ua-bar").offsetWidth * 100 - v) > 3) bad.push("line: полоса не равна проценту");
+        if (k === "wave") { const c = el.querySelector("canvas"), d = c.getContext("2d").getImageData(c.width / 2, c.height * 0.9, 1, 1).data; if (d[3] < 200) bad.push("wave: шар пуст внизу"); }
+        e.finish(false); a.finish(true, "v9.9.9"); await wait(1500);
+        if (!e.el.classList.contains("bad") || e.el.classList.contains("done") || e.el.querySelector(".ua-chip").textContent) bad.push(k + ": ошибка выглядит как готово");
+        const part = e.el.querySelector(".ua-ring, .ua-bar, .ua-ball"); if (getComputedStyle(part).getPropertyValue("--acc").trim() !== acc) bad.push(k + ": ошибка не красная");
+        if (!el.classList.contains("done") || el.getAttribute("aria-valuenow") !== "100" || st() !== 3 || !el.querySelector(".ua-chip").textContent.includes("v9.9.9")) bad.push(k + ": конец " + el.className + " " + st());
+      }
+      box.remove(); return bad;
     });
-    if (off > 2) throw new Error("точка конвейера на 0% не на первом кружке: смещение " + off);
+    if (kinds.length) throw new Error(kinds.join("; "));
     await page.click(pick + " button[data-v=ring]");
     await page.waitForSelector(".drawer.on .ua-prev .ua--ring");
     // Раздел анимации — ниже «Клетки на фоне»
@@ -3137,14 +3169,14 @@ const noGl = () => {
 
   section("newyear");
   // Новый год — по дате устройства (часы и пояс браузера подменены: Новосибирск, UTC+7 — даты
-  // у края суток не совпадают с UTC сервера): 29.12–8.01 гирлянда, снег
-  // на карточках и приветствие; снегопад — только 31 декабря и 1 января
-  await step("Новый год: гирлянда и сугробы 29.12–8.01, снегопад в новогоднюю ночь, приветствие; /api/me несёт часовой пояс", async () => {
+  // у края суток не совпадают с UTC сервера): 29.12–8.01 сугробы
+  // на карточках, отсчёт и лёгкий снег на «Обзоре»; на всех экранах снегопад — только 31 декабря и 1 января
+  await step("Новый год: сугробы и отсчёт 29.12–8.01, снегопад в новогоднюю ночь, приветствие; /api/me несёт часовой пояс", async () => {
     const bad = [];
     for (const [when, want] of [
       [new Date("2026-12-28T23:50:00+07:00"), { on: false }],
-      [new Date("2026-12-29T00:10:00+07:00"), { on: true, snow: false, text: "С наступающим 2027!" }],
-      [new Date("2026-12-31T23:50:00+07:00"), { on: true, snow: true, text: "С наступающим 2027!" }],
+      [new Date("2026-12-29T00:10:00+07:00"), { on: true, snow: false, text: "С наступающим 2027!", left: /^дня час(а|ов)? минут[аы]?$/ }],
+      [new Date("2026-12-31T23:50:00+07:00"), { on: true, snow: true, text: "С наступающим 2027!", left: /^часов минут секунд$/ }],
       [new Date("2027-01-01T00:30:00+07:00"), { on: true, snow: true, text: "С Новым 2027 годом!" }],
       [new Date("2027-01-08T23:50:00+07:00"), { on: true, snow: false, text: "С Новым 2027 годом!" }],
       [new Date("2027-01-09T00:05:00+07:00"), { on: false }]]) {
@@ -3167,17 +3199,41 @@ const noGl = () => {
       await p.waitForSelector(".head h1");
       await p.waitForTimeout(300);
       const got = await p.evaluate(() => {
-        const card = document.querySelector("#app > .ny-card");
-        const kp = document.querySelector("#app > .kpis");
+        const card = document.querySelector("#app > .ny-card"), kp = document.querySelector("#app > .kpis"), caps = [...document.querySelectorAll("#app > .ny-caps svg")];
+        // Сугроб лежит ровно на верхнем крае плиток
+        const kr = kp && kp.getBoundingClientRect(), cap = !!kp && caps.some((c) => { const q = c.getBoundingClientRect(); return Math.abs(q.left - kr.left) < 1.5 && Math.abs(q.top - kr.top) < 1.5 && c.querySelector("path[d]"); });
         return { on: document.documentElement.classList.contains("ny-on"),
-          garland: document.querySelectorAll(".top .ny-garland i").length, snow: !!document.getElementById("ny-snow"),
-          text: card ? card.textContent : "", cap: kp ? getComputedStyle(kp).backgroundImage : "" };
+          snow: !!document.getElementById("ny-snow"),
+          text: card ? card.textContent : "", cap, caps: caps.length,
+          left: [...document.querySelectorAll(".ny-row .ny-u > span")].map((x) => x.textContent).join(" "), salute: document.querySelectorAll(".ny-night").length };
       });
       const tag = when.toLocaleString("ru-RU", { timeZone: "Asia/Novosibirsk" });
-      if (got.on !== want.on || (got.garland > 0) !== want.on) bad.push(`${tag}: оформление ${JSON.stringify(got)}`);
-      if (want.on && got.snow !== want.snow) bad.push(`${tag}: снегопад ${got.snow}, ждали ${want.snow}`);
+      if (got.on !== want.on) bad.push(`${tag}: оформление ${JSON.stringify(got)}`);
+      if (got.snow !== want.on) bad.push(`${tag}: снег на «Обзоре» ${got.snow}, ждали ${want.on}`);
+      if (want.left != null && !want.left.test(got.left)) bad.push(`${tag}: отсчёт «${got.left}»`);
       if (want.on ? !got.text.includes(want.text) || !got.text.includes("Спасибо, что ты с Тулзой") : got.text) bad.push(`${tag}: приветствие «${got.text}»`);
-      if (want.on !== /svg/.test(got.cap)) bad.push(`${tag}: снег на карточках ${got.cap.slice(0, 40)}`);
+      if (want.on !== got.cap || (!want.on && got.caps)) bad.push(`${tag}: снег на карточках ${got.cap}, сугробов ${got.caps}`);
+      // Салют сам — только в новом году и один раз на год; накануне — по кнопке
+      if (want.on) {
+        const auto = /С Новым/.test(want.text), sal = () => p.waitForSelector(".ny-night", { state: "attached", timeout: T(auto ? 4000 : 900) }).then(() => true, () => false);
+        if (await sal() !== auto) bad.push(`${tag}: салют сам — ${!auto}`);
+        if (auto) {
+          await p.waitForTimeout(400); await p.mouse.click(200, 5);       // касание гасит
+          await p.waitForSelector(".ny-night", { state: "detached", timeout: T(6000) }).catch(() => bad.push(`${tag}: салют не погас от касания`));
+          await p.reload({ waitUntil: "domcontentloaded" }); await p.waitForSelector("#app > .ny-card"); await p.waitForTimeout(1200);
+          if (await p.$(".ny-night")) bad.push(`${tag}: салют повторился после перезагрузки`);
+        } else if (when.getDate() === 29) {
+          await p.click(".ny-card .ny-go");
+          if (!await p.waitForSelector(".ny-night.on", { timeout: T(3000) }).then(() => true, () => false)) bad.push(`${tag}: кнопка «Салют» не сработала`);
+          await p.waitForSelector(".ny-night", { state: "detached", timeout: T(20000) }).catch(() => bad.push(`${tag}: салют не закончился`));
+        }
+      }
+      // Обычный день праздников: снег только на «Обзоре», на других экранах — сугробы без снегопада
+      if (want.on && !want.snow) {
+        await p.evaluate(() => { location.hash = "/server"; });
+        await p.waitForSelector("text=Endpoint");
+        await p.waitForFunction(() => !document.getElementById("ny-snow"), null, { timeout: T(4000) }).catch(() => bad.push(`${tag}: снег идёт на «Сервере»`));
+      }
       if (!me.some((b) => b.includes('"tz":"Asia/Novosibirsk"'))) bad.push(`${tag}: /api/me без часового пояса: ${me.join(" | ")}`);
       // Снегопад не мешает нажатиям: «Проверить» нажимается сквозь снег
       if (want.snow) {
@@ -3185,8 +3241,7 @@ const noGl = () => {
         await p.waitForURL(/#\/diag$/).catch(() => bad.push(`${tag}: сквозь снег кнопка не нажалась`));
         await p.evaluate(() => { location.hash = "/server"; });
         await p.waitForSelector("text=Endpoint");
-        if (!await p.evaluate(() => document.querySelectorAll(".top .ny-garland").length === 1 && !!document.getElementById("ny-snow")
-          && document.querySelectorAll("#ny-snow").length === 1)) bad.push(`${tag}: при переходе гирлянда или снег задвоились`);
+        if (!await p.evaluate(() => document.querySelectorAll("#ny-snow").length === 1 && document.querySelectorAll("#app > .ny-caps").length === 1)) bad.push(`${tag}: при переходе снег или сугробы задвоились`);
       }
       await c.close();
     }
@@ -3209,7 +3264,7 @@ const noGl = () => {
       await p.goto(base + "#/", { waitUntil: "domcontentloaded" });
       await p.waitForSelector(".head h1");
       const state = () => p.evaluate(() => ({ on: document.documentElement.classList.contains("ny-on"),
-        garland: !!document.querySelector(".top .ny-garland"), card: !!document.querySelector("#app > .ny-card") }));
+        card: !!document.querySelector("#app > .ny-card") }));
       const s0 = await state();
       await p.click(".top button[aria-label='Тема']");
       await p.waitForSelector(".drawer.on .tg[aria-label='Новогоднее настроение']");
@@ -3227,11 +3282,24 @@ const noGl = () => {
       return { s0, sw0, s1, s2, until };
     };
     const off = await tgl(new Date("2026-12-30T12:00:00"), false);
-    if (!off.s0.on || off.sw0 !== "true" || off.s1.on || off.s1.garland || off.s1.card || off.s2.on || off.s2.card
+    if (!off.s0.on || off.sw0 !== "true" || off.s1.on || off.s1.card || off.s2.on || off.s2.card
       || off.until !== new Date(2027, 0, 9).getTime()) bad.push("тумблер выкл 30.12: " + JSON.stringify(off));
     const on = await tgl(new Date("2026-12-02T12:00:00"), true);
-    if (on.s0.on || on.sw0 !== "false" || !on.s1.on || !on.s1.garland || !on.s1.card || !on.s2.on || !on.s2.card)
+    if (on.s0.on || on.sw0 !== "false" || !on.s1.on || !on.s1.card || !on.s2.on || !on.s2.card)
       bad.push("тумблер вкл 2.12: " + JSON.stringify(on));
+    // «Меньше движения»: сугробы и отсчёт — на месте, холстов и кнопки «Салют» нет
+    {
+      const c = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 }, reducedMotion: "reduce", timezoneId: "Asia/Novosibirsk" });
+      await c.addInitScript(noGl); await c.clock.setFixedTime(new Date("2026-12-31T20:00:00+07:00")); await c.route(/telegram\.org/, (r) => r.abort());
+      await c.addInitScript(({ initData, theme }) => { const noop = () => {};
+        window.Telegram = { WebApp: { initData, colorScheme: theme, ready: noop, expand: noop, onEvent: noop, close: noop,
+          BackButton: { show: noop, hide: noop, onClick: noop }, HapticFeedback: { notificationOccurred: noop }, showConfirm: (t, cb) => cb(false), showAlert: noop } }; }, { initData, theme });
+      const p = await c.newPage(); p.on("pageerror", (e) => bad.push(`меньше движения: ${e}`));
+      await p.goto(base + "#/", { waitUntil: "domcontentloaded" }); await p.waitForSelector("#app > .ny-card"); await p.waitForTimeout(400);
+      const q = await p.evaluate(() => ({ caps: document.querySelectorAll(".ny-caps svg").length > 0, fest: document.querySelectorAll(".fest").length, go: document.querySelector(".ny-go").offsetWidth }));
+      if (!q.caps || q.fest || q.go) bad.push("меньше движения: " + JSON.stringify(q));
+      await c.close();
+    }
     if (bad.length) throw new Error(bad.join("; "));
   });
 

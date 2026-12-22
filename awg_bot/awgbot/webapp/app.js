@@ -214,9 +214,10 @@ const kv = (k, v) => h("div", { class: "kv" }, h("span", {}, k), h("span", {}, v
 // Трафик по дням (awg2 api traffic daily): столбик — приём и отдача за день.
 // Касание или наведение — подпись дня над графиком; без выбора — последний день.
 const SVG_NS = "http://www.w3.org/2000/svg";
-function svg(tag, attrs) {
+function svg(tag, attrs, ...kids) {
   const el = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  el.append(...kids);
   return el;
 }
 const fmtDay = (d) => `${d.slice(8)}.${d.slice(5, 7)}`;
@@ -383,12 +384,13 @@ const setPref = (k, v) => { try { localStorage.setItem("awg-" + k, v); } catch (
 // skin — стиль: «Классика» (toolza, по умолчанию: нижняя панель разделов) или «Карточки»
 // (cards: шрифт Plex, меню в шапке, клиенты карточками). Экран туннелей — общий для обоих
 // ny — тумблер «Новогоднее настроение»: null — само (29.12–8.01), { on, until } — выбор до конца ближайшего сезона
-// upd — анимация экрана «Обновить»: ring (кольцо) | line (конвейер) | wave (волна); confetti — конфетти в конце
+// upd — анимация экрана «Обновить»: line (логотип, по умолчанию) | ring (кольцо) | wave (капля); confetti — конфетти в конце
+// uv — вид анимации сохранён уже при нынешнем значении по умолчанию (логотип)
 // zv — масштаб сохранён уже при нынешнем значении по умолчанию (75)
 // fd, fl — яркость флага страны на фоне «Обзора» в тёмной и светлой теме, %; 0 — без флага
 const LOOK_DEF = { mode: "auto", hue: null, sat: 80, bgHue: null, tint: 22, rb: 16, zoom: 75, zv: 1, fd: 30, fl: 60, grid: false, tab: "logo", skin: "toolza",
-  ny: null, upd: "ring", confetti: true };
-const UPD_ANIMS = [["ring", "Кольцо"], ["line", "Конвейер"], ["wave", "Волна"]];
+  ny: null, upd: "line", uv: 1, confetti: true };
+const UPD_ANIMS = [["line", "Логотип"], ["ring", "Кольцо"], ["wave", "Капля"]];
 const SKIN_RB = { cards: 20, toolza: 16 };
 const ZOOM_MIN = 75, ZOOM_MAX = 130;
 function loadLook() {
@@ -398,6 +400,8 @@ function loadLook() {
   if (!v || typeof v !== "object") v = { mode: pref("theme", "") || "auto", zoom: Number(pref("scale", "100")) || 100 };
   // Прежние 100 % — значение по умолчанию, сохранённое вместе с темой: один раз сменить на новое
   if (!v.zv && Number(v.zoom) === 100) v.zoom = LOOK_DEF.zoom;
+  // Кольцо сохранялось вместе с любой настройкой, пока было видом по умолчанию
+  if (!v.uv && v.upd === "ring") v.upd = LOOK_DEF.upd;
   const L = Object.assign({}, LOOK_DEF, v);
   L.zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Number(L.zoom) || LOOK_DEF.zoom));
   L.zv = 1;
@@ -604,7 +608,7 @@ function lookPanel() {
         h("div", { class: "tg", role: "switch", "aria-checked": String(nyOn()), "aria-label": "Новогоднее настроение", "data-name": "newyear",
           onclick: () => { LOOK.ny = { on: !nyOn(), until: nyEnd() }; applyLook(true); drawTop(); draw(); if (curPath() === "/") render(); } },
         h("div", {}, h("b", {}, "🎄 Новогоднее настроение"),
-          h("span", {}, "гирлянда, снег на карточках, в новогоднюю ночь — снегопад; само — с 29 декабря по 8 января")),
+          h("span", {}, "снег на карточках и отсчёт на «Обзоре», в новогоднюю ночь — снегопад и салют; само — с 29 декабря по 8 января")),
         h("i", { class: "switch" + (nyOn() ? " on" : "") })),
         h("div", {}, h("div", { class: "eyebrow" }, "акцент · кнопки, меню, переключатели"), sw),
         slider("hue", "Оттенок акцента", 0, 360, LOOK.hue != null ? LOOK.hue : 156, "°", "hue"),
@@ -1286,9 +1290,10 @@ function serverInfo(anchor) {
 }
 
 // ── Новый год ─────────────────────────────────────────────
-// По дате на устройстве: 29 декабря – 8 января гирлянда под шапкой, снег на
-// карточках и приветствие на «Обзоре»; в новогоднюю ночь (31 декабря и
-// 1 января) — ещё и снегопад. Без анимаций в системе — без снегопада и мигания.
+// По дате на устройстве: 29 декабря – 8 января сугробы на карточках, лёгкий снег и
+// обратный отсчёт на «Обзоре»; в новогоднюю ночь (31 декабря и 1 января) —
+// снегопад на всех экранах, в полночь и при первом заходе в новом году — салют. Снег, сугробы и
+// салют рисует fx.js. «Меньше движения» в системе — без снега и салюта.
 // Тумблер в «Теме» действует до конца ближайшего сезона (до 9 января), потом — снова само:
 // выключил — без украшений в эти праздники; включил заранее — украшения уже сейчас.
 const nyAfter = (d) => d.getMonth() === 0 && d.getDate() <= 8;
@@ -1303,25 +1308,51 @@ function nySeason(d = new Date()) {
 }
 
 function nyApply() {
-  const ny = nySeason();
-  document.documentElement.classList.toggle("ny-on", !!ny);
-  if (ny) topEl.append(h("div", { class: "ny-garland", "aria-hidden": "true" }, Array.from({ length: 80 }, () => h("i"))));
-  let snow = document.getElementById("ny-snow");
-  if (ny && ny.snow && !snow) {
-    snow = h("div", { id: "ny-snow", "aria-hidden": "true" });
-    for (let i = 0; i < 36; i++) {
-      const sz = 3 + Math.random() * 4.5, dur = 9 + Math.random() * 9;
-      snow.append(h("i", { style: `left:${(Math.random() * 100).toFixed(1)}%;width:${sz.toFixed(1)}px;height:${sz.toFixed(1)}px;`
-        + `opacity:${(0.45 + Math.random() * 0.5).toFixed(2)};animation-duration:${dur.toFixed(1)}s;animation-delay:-${(Math.random() * dur).toFixed(1)}s` }));
-    }
-    document.body.append(snow);
-  } else if (!(ny && ny.snow) && snow) snow.remove();
+  document.documentElement.classList.toggle("ny-on", !!nySeason());
 }
 
+// До Нового года: дни, часы, минуты; в последние сутки — с секундами
+function nyLeft(year) {
+  const end = new Date(year, 0, 1).getTime(), box = h("div", { class: "ny-row", role: "timer", "data-name": "ny-left" }), u = {};
+  const unit = (k, n, names) => {
+    if (!u[k]) box.append(u[k] = h("div", { class: "ny-u" }, h("b", { class: "ua-n" }), h("span", {})));
+    rollText(u[k].firstChild, String(n)); u[k].lastChild.textContent = plural(n, ...names);
+  };
+  const draw = () => {
+    const s = Math.max(0, Math.ceil((end - Date.now()) / 1000)), d = Math.floor(s / 86400);
+    if (d) unit("d", d, ["день", "дня", "дней"]); else if (u.d) { u.d.remove(); delete u.d; }
+    unit("h", Math.floor(s / 3600) % 24, ["час", "часа", "часов"]); unit("m", Math.floor(s / 60) % 60, ["минута", "минуты", "минут"]);
+    if (!d) unit("s", s % 60, ["секунда", "секунды", "секунд"]);
+    return s;
+  };
+  draw();
+  const t = setInterval(() => {
+    if (box.isConnected === false) { clearInterval(t); return; }
+    if (draw() > 0) return;
+    clearInterval(t);
+    if (curPath() === "/") render();
+    if (window.fest) window.fest.salute(year);
+  }, 1000);
+  return box;
+}
+const nyToy = () => {
+  const box = h("div", { class: "ny-toy", "aria-hidden": "true" });
+  // Рисунок свой, без данных с сервера
+  box.innerHTML = `<svg viewBox="0 0 78 112"><defs><radialGradient id="nyb" cx=".36" cy=".3" r=".78"><stop offset="0" stop-color="#ffd7d2"/><stop offset=".22" stop-color="#ff6b5e"/><stop offset=".62" stop-color="#e0261f"/><stop offset="1" stop-color="#7d0b14"/></radialGradient>
+<linearGradient id="nyg" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="#b9832b"/><stop offset=".4" stop-color="#ffe6a3"/><stop offset="1" stop-color="#a8701c"/></linearGradient><clipPath id="nyc"><circle cx="39" cy="77" r="29"/></clipPath></defs>
+<path d="M39 0V40" stroke="#ffe6a3" stroke-opacity=".7" stroke-width="1.2"/><circle cx="39" cy="42" r="4" fill="none" stroke="url(#nyg)" stroke-width="1.8"/><rect x="32" y="45" width="14" height="7" rx="2" fill="url(#nyg)"/>
+<circle cx="39" cy="77" r="29" fill="url(#nyb)"/><g clip-path="url(#nyc)" fill="none" stroke-linecap="round"><path d="M6 70Q39 88 72 70M6 84Q39 102 72 84" stroke="#fff" stroke-opacity=".34" stroke-width="1.6"/><path d="M6 77Q39 95 72 77" stroke="#ffe6a3" stroke-width="3.4" stroke-dasharray=".1 7.6"/></g>
+<ellipse cx="28" cy="63" rx="8.5" ry="5.2" transform="rotate(-38 28 63)" fill="#fff" fill-opacity=".62"/><path d="M60 88A24 24 0 0 1 46 100" fill="none" stroke="#fff" stroke-opacity=".3" stroke-width="2.4" stroke-linecap="round"/></svg>`;
+  return box;
+};
 const nyCard = () => {
   const ny = nySeason();
-  return ny ? h("div", { class: "ny-card", "data-name": "newyear" }, h("div", { class: "ny-ico" }, ny.before ? "🎄" : "🎆"),
-    h("div", {}, h("b", {}, ny.before ? `С наступающим ${ny.year}!` : `С Новым ${ny.year} годом!`), h("span", {}, "Спасибо, что ты с Тулзой"))) : null;
+  if (!ny) return null;
+  const go = h("button", { class: "ny-go", onclick: () => window.fest && window.fest.salute(ny.year) }, icon("sparkles"), "Салют");
+  const left = ny.before ? nyLeft(ny.year) : h("div", { class: "ny-row" });
+  left.append(go);
+  return h("div", { class: "ny-card", "data-name": "newyear" }, h("div", { class: "ny-sky", "aria-hidden": "true" }, h("i"), h("i"), h("i")),
+    h("div", { class: "ny-t" }, h("b", { class: "ny-h" }, ny.before ? `С наступающим ${ny.year}!` : `С Новым ${ny.year} годом!`), h("span", {}, "Спасибо, что ты с Тулзой"), left), nyToy());
 };
 
 function drawTop() {
@@ -1837,59 +1868,116 @@ const tidy = (l) => {
 };
 
 // ── Анимация «Обновить» ───────────────────────────────────
-// Один компонент, три вида (LOOK.upd). Цвет — акцент темы. Доля — та же, что у
-// шкалы по журналу; показанное число догоняет её плавно (вернулась связь —
-// пройденное «добегает» за секунду, а не прыгает). wait — связи нет: бот и панель
-// перезапускаются, задача на сервере идёт дальше.
+// Один компонент, три вида (LOOK.upd): кольцо; знак Тулзы, который наливается цветом, и тонкая полоса
+// под ним; шар с жидкостью. Цвет — акцент темы. Доля — та же, что у шкалы по журналу; показанное число
+// догоняет её плавно (вернулась связь — пройденное «добегает», а не прыгает). wait — связи нет: бот и
+// панель перезапускаются, задача на сервере идёт дальше.
 const UA_STEPS = ["awg2", "бот и панель", "перезапуск"];
 const uaStep = (p) => (p < 45 ? 0 : p < 92 ? 1 : 2);
+const stillUi = () => !!window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+// Цифры сменяются по одной: прежняя уходит вверх, новая приходит снизу. quick — без движения
+function rollText(el, text, quick) {
+  if (el.dataset.v === text) return;
+  const was = el.dataset.v || "", now = performance.now();
+  quick = quick || was.length !== text.length || !el.animate || stillUi() || now - (el.__at || 0) < 110;
+  el.dataset.v = text; el.__at = now;
+  if (quick) { el.replaceChildren(...[...text].map((c) => h("span", { class: /\d/.test(c) ? "dg" : "dg s" }, h("i", {}, c)))); return; }
+  [...text].forEach((c, i) => {
+    if (was[i] === c) return;
+    const box = el.children[i], old = box.lastChild, nw = h("i", {}, c), o = { duration: 340, easing: "cubic-bezier(.22, 1, .36, 1)" };
+    [...box.children].forEach((x) => { if (x !== old) x.remove(); });
+    old.className = "bye"; box.append(nw);
+    old.animate([{ transform: "none", opacity: 1 }, { transform: "translateY(-55%) scale(.8)", opacity: 0 }], o).onfinish = () => old.remove();
+    nw.animate([{ transform: "translateY(55%) scale(.8)", opacity: 0 }, { transform: "none", opacity: 1 }], o);
+  });
+}
+// Шар с жидкостью: уровень — доля, волна живёт от прибавки и затихает; текст светлеет там, где залит
+function uaOrb() {
+  const cv = h("canvas", { class: "ua-orb", "aria-hidden": "true" }), g = cv.getContext("2d");
+  let p = 0, kick = 0, t = 0, last = 0, raf = 0, num = "0%", sub = "", fin = 0, wait = false, col = null, age = 9, bub = [];
+  const colors = () => { const s = getComputedStyle(cv), v = (k, d) => (s.getPropertyValue(k) || d).trim();
+    col = { acc: s.color, ink: v("--acc-ink", "#fff"), text: v("--text", "#fff"), sans: v("--sans", "sans-serif") }; age = 0; };
+  function draw(now) {
+    raf = 0;
+    if (cv.isConnected === false) { last = 0; return; }
+    const dt = last ? Math.min(0.05, (now - last) / 1000) : 0.016, still = stillUi(); last = now; t += dt; age += dt;
+    if (!col || age > 0.5) colors();
+    const D = cv.clientWidth || 190, k = Math.min(2.5, (window.devicePixelRatio || 1) * zoomRect());
+    if (cv.width !== Math.round(D * k)) cv.width = cv.height = Math.round(D * k);
+    kick *= Math.exp(-dt * 1.1);
+    if (fin && fin < 1) fin = Math.min(1, fin + dt / 0.6);
+    const R = D / 2, lvl = D - (D + 14) * p / 100 + 4 + (wait && !still ? Math.sin(t * 2) * 2.5 : 0), amp = still ? 0 : (2.2 + kick * 8) * Math.min(1, p / 8) * (p > 97 ? 0.3 : 1);
+    const surf = (a, w, ph) => (x) => lvl + a * Math.sin(x / D * 7 + t * w + ph) + a * 0.5 * Math.sin(x / D * 12 - t * w * 0.7 + ph);
+    const body = (f) => { g.beginPath(); g.moveTo(0, D); for (let x = 0; x <= D; x += 4) g.lineTo(x, f(x)); g.lineTo(D, D); g.closePath(); };
+    g.setTransform(k, 0, 0, k, 0, 0); g.clearRect(0, 0, D, D); g.save();
+    g.beginPath(); g.arc(R, R, R - 1, 0, 7); g.clip();
+    g.fillStyle = col.acc; g.globalAlpha = 0.1; g.fillRect(0, 0, D, D);
+    g.globalAlpha = 0.38; body(surf(amp * 1.25, -1.7, 2)); g.fill();
+    const front = surf(amp, 2.3, 0), text = (c) => {
+      g.fillStyle = g.strokeStyle = c; g.textAlign = "center"; g.textBaseline = "alphabetic"; g.globalAlpha = 1;
+      if (fin) {                              // галочка рисуется одним движением
+        const q = [[-0.17, 0.02], [-0.045, 0.145], [0.19, -0.12]].map(([a, b]) => [R + a * D, R - D * 0.05 + b * D]), e = 1 - Math.pow(1 - fin, 3), l1 = 0.38;
+        g.lineWidth = D * 0.055; g.lineCap = g.lineJoin = "round"; g.beginPath(); g.moveTo(...q[0]);
+        const m = (a, b, u) => [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u];
+        g.lineTo(...m(q[0], q[1], Math.min(1, e / l1))); if (e > l1) g.lineTo(...m(q[1], q[2], (e - l1) / (1 - l1))); g.stroke();
+      } else { g.font = `750 ${D * 0.225}px ${col.sans}`; g.fillText(num, R, R + D * 0.05); }
+      g.font = `500 ${Math.max(11, D * 0.07)}px ${col.sans}`; g.globalAlpha = 0.85; g.fillText(sub, R, R + D * (fin ? 0.235 : 0.175)); };
+    text(col.text);
+    body(front); g.save(); g.clip();
+    g.globalAlpha = 1; g.fillStyle = col.acc; g.fillRect(0, 0, D, D);
+    const sh = g.createLinearGradient(0, lvl, 0, D); sh.addColorStop(0, "rgba(255,255,255,.26)"); sh.addColorStop(0.35, "rgba(255,255,255,0)"); sh.addColorStop(1, "rgba(0,0,0,.2)");
+    g.fillStyle = sh; g.fillRect(0, 0, D, D);
+    if (!still && !fin && p > 12 && bub.length < 7 && Math.random() < dt * 1.6) bub.push({ x: R + (Math.random() - 0.5) * D * 0.7, y: D, r: 1 + Math.random() * 2.4, s: Math.random() * 6 });
+    bub = bub.filter((b) => { b.y -= (16 + b.r * 9) * dt; b.x += Math.sin(t * 2.4 + b.s) * 6 * dt; g.globalAlpha = 0.34; g.fillStyle = "#fff"; g.beginPath(); g.arc(b.x, b.y, b.r, 0, 7); g.fill(); return b.y > lvl + 4; });
+    text(col.ink); g.restore(); g.restore();
+    if (!still && !(fin >= 1 && kick < 0.02)) raf = requestAnimationFrame(draw); else last = 0;
+  }
+  const go = () => { if (!raf) raf = requestAnimationFrame(draw); };
+  return { el: cv, set(v) { kick = Math.min(1, kick + Math.max(0, v - p) * 0.12); p = v; go(); }, text(n, s) { num = n; sub = s; go(); },
+    wait(on) { wait = on; go(); }, done() { fin = 0.001; kick = Math.max(kick, 0.6); go(); }, recolor() { col = null; go(); } };
+}
+let uaId = 0;
 function updAnim(kind, mini = false) {
-  const svgEl = (tag, a) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); Object.entries(a).forEach(([k, v]) => e.setAttribute(k, v)); return e; };
   const root = h("div", { class: `ua ua--${kind}` + (mini ? " mini" : ""), "data-name": "upd-anim", role: "progressbar",
     "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": "0", "aria-label": "Ход обновления" });
-  const num = h("b", { class: "ua-n" }, "0%"), sub = h("small", { class: "ua-s" }, UA_STEPS[0]);
-  const center = h("div", { class: "ua-c" }, h("div", {}, num, sub));
-  let arc = null, fill = null, tok = null, sts = [], steps = [], liquid = null, conf = null, chip = null;
+  const num = h("b", { class: "ua-n" }), sub = h("small", { class: "ua-s" }, UA_STEPS[0]);
+  const chip = h("div", { class: "ua-chip" });
   const C = 2 * Math.PI * 80;
+  let arc = null, head = null, fill = null, ink = null, orb = null;
+  const check = () => svg("path", { class: "ua-ck", d: "M70 101 L91 122 L131 79", fill: "none", "stroke-width": 11, "stroke-linecap": "round", "stroke-linejoin": "round" });
   if (kind === "ring") {
-    const s = svgEl("svg", { viewBox: "0 0 200 200", "aria-hidden": "true" });
-    s.append(svgEl("circle", { class: "ua-orbit", cx: 100, cy: 100, r: 94, fill: "none", "stroke-width": 2, "stroke-dasharray": "2 9" }),
-      svgEl("circle", { class: "ua-track", cx: 100, cy: 100, r: 80, fill: "none", "stroke-width": 11 }),
-      arc = svgEl("circle", { class: "ua-arc", cx: 100, cy: 100, r: 80, fill: "none", "stroke-width": 11, "stroke-linecap": "round",
-        transform: "rotate(-90 100 100)", "stroke-dasharray": C.toFixed(2), "stroke-dashoffset": C.toFixed(2) }));
-    root.append(h("div", { class: "ua-ring" }, s, center));
-    if (!mini) root.append(h("div", { class: "ua-steps" }, steps = UA_STEPS.map((t) => h("div", { class: "ua-step" }, h("i"), t))));
-    root.append(conf = h("div", { class: "ua-conf" }));
+    const id = "uag" + (++uaId), ring = (cls, more) => svg("circle", Object.assign({ class: cls, cx: 100, cy: 100, r: 80, fill: "none", "stroke-width": 15, "stroke-linecap": "round", transform: "rotate(-90 100 100)" }, more));
+    head = svg("circle", { class: "ua-head", cx: 100, cy: 20, r: 3 });
+    root.append(h("div", { class: "ua-ring" }, h("i", { class: "ua-aura" }), svg("svg", { viewBox: "0 0 200 200", "aria-hidden": "true" },
+      svg("defs", {}, svg("linearGradient", { id, x1: 0, y1: 0, x2: 1, y2: 1 }, svg("stop", { offset: 0, class: "ua-g0" }), svg("stop", { offset: 1, class: "ua-g1" }))),
+      ring("ua-halo", {}), ring("ua-track", {}), arc = ring("ua-arc", { stroke: `url(#${id})`, "stroke-dasharray": C.toFixed(2), "stroke-dashoffset": C.toFixed(2) }), head,
+      svg("g", { class: "ua-comet" }, ring("", { stroke: `url(#${id})`, "stroke-dasharray": `${(C * 0.2).toFixed(1)} ${C.toFixed(1)}` })), check()),
+    h("div", { class: "ua-c" }, h("div", {}, num, sub))));
   } else if (kind === "line") {
-    fill = h("div", { class: "ua-fill" }); tok = h("div", { class: "ua-tok" });
-    sts = UA_STEPS.map((t, i) => h("div", { class: "ua-st", style: `left:${["22px", "50%", "calc(100% - 22px)"][i]}` }, h("em", {}, String(i + 1)), h("span", {}, t)));
-    chip = h("div", { class: "ua-chip" });
-    root.append(h("div", { class: "ua-line" }, h("div", { class: "ua-rail" }), fill, ...sts, tok), h("div", { class: "ua-mid" }, num, sub), chip,
-      conf = h("div", { class: "ua-conf" }));
+    ink = h("img", { class: "ua-ink", src: tzIcon(true), alt: "" });
+    root.append(h("div", { class: "ua-logo" }, h("i", { class: "ua-aura" }), h("img", { class: "ua-gray", src: tzIcon(true), alt: "" }), ink),
+      h("div", { class: "ua-bar" }, fill = h("i")), h("div", { class: "ua-mid" }, num, sub));
   } else {
-    const wave = (cls, d) => { const s = svgEl("svg", { class: "ua-wave " + cls, viewBox: "0 0 400 18", preserveAspectRatio: "none", "aria-hidden": "true" });
-      s.append(svgEl("path", { d })); return s; };
-    liquid = h("div", { class: "ua-liq" }, wave("a", "M0 9 Q25 0 50 9 T100 9 T150 9 T200 9 T250 9 T300 9 T350 9 T400 9 V18 H0Z"),
-      wave("b", "M0 9 Q25 18 50 9 T100 9 T150 9 T200 9 T250 9 T300 9 T350 9 T400 9 V18 H0Z"));
-    conf = h("div", { class: "ua-conf" });
-    root.append(h("div", { class: "ua-tank" }, liquid, center, conf));
+    orb = uaOrb();
+    root.append(h("div", { class: "ua-ball" }, h("i", { class: "ua-aura" }), orb.el, h("i", { class: "ua-glass" })));
   }
+  const steps = mini ? [] : UA_STEPS.map((t) => h("div", { class: "ua-step" }, h("i", {}, icon("check")), h("span", {}, t)));
+  if (!mini) root.append(h("div", { class: "ua-foot" }, h("div", { class: "ua-steps" }, steps), chip));
   let shown = 0, target = 0, raf = 0, step = -1, done = false, fin = false, last = 0;
+  const say = (s) => { sub.textContent = s; if (orb) orb.text(Math.floor(shown) + "%", s); };
   const paint = () => {
     const p = Math.max(0, Math.min(100, shown));
     root.setAttribute("aria-valuenow", String(Math.round(p)));
-    if (!done) num.textContent = Math.floor(p) + "%";
-    if (arc) arc.setAttribute("stroke-dashoffset", (C * (1 - p / 100)).toFixed(2));
-    if (fill) { const w = `calc((100% - 44px) * ${(p / 100).toFixed(4)})`; fill.style.width = w; tok.style.left = `calc(22px + ${w})`; }
-    if (liquid) liquid.style.height = (p * 0.86).toFixed(1) + "%";
+    if (!done) rollText(num, Math.floor(p) + "%", fin);
+    if (arc) { arc.setAttribute("stroke-dashoffset", (C * (1 - p / 100)).toFixed(2)); head.setAttribute("transform", `rotate(${(p * 3.6).toFixed(2)} 100 100)`); arc.style.opacity = head.style.opacity = p < 0.6 ? 0 : ""; }
+    if (fill) { fill.style.width = p.toFixed(2) + "%"; ink.style.webkitMaskSize = ink.style.maskSize = `100% ${(p * 1.12).toFixed(1)}%`; }
+    if (orb) { orb.set(p); orb.text(Math.floor(p) + "%", sub.textContent); }
     // Шаги загораются по одному, даже если журнал принёс сразу два
     const st = done ? 3 : uaStep(p);
     if (st !== step) {
       step = st;
-      if (!done) sub.textContent = UA_STEPS[st];
-      const mark = (els, cls) => els.forEach((e, i) => { e.className = cls + (i < st ? " ok" : i === st ? " on" : ""); });
-      mark(steps, "ua-step"); mark(sts, "ua-st");
-      sts.forEach((e, i) => { e.firstChild.replaceChildren(i < st ? icon("check") : String(i + 1)); });
+      if (!done) say(UA_STEPS[st]);
+      steps.forEach((e, i) => { e.className = "ua-step" + (i < st ? " ok" : i === st ? " on" : ""); });
     }
   };
   // Плавно, по времени кадра: цель растёт раз в полторы секунды понемногу —
@@ -1906,26 +1994,20 @@ function updAnim(kind, mini = false) {
     else { raf = 0; last = 0; }
   };
   const go = () => { if (!raf) raf = requestAnimationFrame(loop); };
-  paint();                        // положение точки, шаги и 0% — сразу, до первого кадра
+  paint();                        // положение, шаги и 0% — сразу, до первого кадра
   return {
     el: root,
     set(p) { target = Math.max(target, Math.min(100, p)); go(); },
-    wait(on) { root.classList.toggle("wait", !!on); if (!done) sub.textContent = on ? "жду связь…" : UA_STEPS[Math.max(0, step)]; },
+    wait(on) { root.classList.toggle("wait", !!on); if (orb) orb.wait(!!on); if (!done) say(on ? "жду связь…" : UA_STEPS[Math.max(0, step)]); },
     finish(ok, ver) {
-      root.classList.remove("wait");
-      if (!ok) { root.classList.add("bad"); sub.textContent = "ошибка"; return; }
+      root.classList.remove("wait"); if (orb) orb.wait(false);
+      if (!ok) { root.classList.add("bad"); say("ошибка"); if (orb) orb.recolor(); return; }
       target = 100; fin = true; go();
       setTimeout(() => {
-        done = true; root.classList.add("done"); step = -1; paint();
-        // Галочка — значок в стиле остальных, а не символ шрифта
-        num.replaceChildren(kind === "wave" && ver ? ver : icon("check")); sub.textContent = "обновлено";
-        if (chip) chip.textContent = ver ? "Готово: " + ver : "Готово";
-        if (conf && LOOK.confetti !== false && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-          let seed = 7; const rnd = () => (seed = seed * 16807 % 2147483647) / 2147483647;
-          const cols = ["var(--acc)", "var(--amber)", "var(--blue)", "var(--violet)", "var(--red)"];
-          conf.replaceChildren(...Array.from({ length: 30 }, (_, i) => h("i", { style:
-            `left:${(rnd() * 100).toFixed(1)}%;background:${cols[i % cols.length]};animation-delay:${(rnd() * 0.5).toFixed(2)}s` })));
-        }
+        done = true; root.classList.add("done"); step = -1; shown = target; paint(); say("обновлено");
+        if (orb) orb.done();
+        chip.replaceChildren(icon("check"), ver ? `AWG Toolza ${ver}` : "Готово");
+        if (LOOK.confetti !== false && window.fest) window.fest.confetti(root);
       }, 700);
     },
   };
