@@ -1302,6 +1302,21 @@ chk("api traffic daily ИМЯ ДНЕЙ", r.get("ok") and len(r["data"]["days"]) 
     and "clients" not in r["data"], r)
 r = api("traffic", "daily", "nobody")
 chk("api traffic daily — нет клиента", r.get("ok") is False, r)
+# Полгода истории: 181 день назад — ещё есть, 200 — выброшено при записи базы
+ago = lambda n: time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400 * n))  # noqa: E731
+long_db = json.loads(bash('cp "$TRAFFIC_DB" "$TRAFFIC_DB.keep"; cat "$TRAFFIC_DB"')[1])
+long_db["days"].update({ago(181): {a["pub"]: [7, 0]}, ago(200): {a["pub"]: [9, 0]}})
+bash(f"cat > \"$TRAFFIC_DB\" <<'X'\n{json.dumps(long_db)}\nX\n"
+     'printf "нет\\t1\\t1\\n" > "$TRAFFIC_DB.tr"; py traffic-save "$TRAFFIC_DB" "$TRAFFIC_DB.tr"')
+kept = json.loads(bash('cat "$TRAFFIC_DB"')[1])["days"]
+chk("трафик хранится полгода", ago(181) in kept and ago(200) not in kept, sorted(kept))
+r = api("traffic", "daily", "alice", "182")
+chk("api traffic daily — 6 месяцев и начало данных клиента", r.get("ok") and len(r["data"]["days"]) == 182
+    and r["data"]["rx"][0] == 7 and r["data"]["since"] == ago(181), str(r)[:400])
+r = api("traffic", "daily", "all", "182")
+chk("…по всем — без рядов по дням у клиентов", r.get("ok") and r["data"]["clients"][0]["name"] == "alice"
+    and "d" not in r["data"]["clients"][0], str(r)[:400])
+bash('mv "$TRAFFIC_DB.keep" "$TRAFFIC_DB"; rm -f "$TRAFFIC_DB.tr"')
 db_before = bash('cat "$TRAFFIC_DB" 2>/dev/null')[1]
 r = api("traffic", "now")
 d = r.get("data") or {}

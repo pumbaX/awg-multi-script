@@ -817,7 +817,7 @@ def cmd_expire_check(conf, suspend, state_dir):
 # Лимит — метка пира «# limit=БАЙТ/month|total»; превысивший блокируется
 # как истёкший (AllowedIPs → suspend), с меткой «# blocked_by=traffic» — по
 # ней таймер разблокирует его в новом месяце или после смены лимита.
-DAYS_KEEP = 92
+DAYS_KEEP = 184                        # график за полгода (26 недель) и пара дней запаса
 TRAFFIC_SAVE_EVERY = 300
 SIZE_UNITS = {"": 1024 ** 3, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
 SIZE_MAX = 1024 ** 5
@@ -945,6 +945,12 @@ class Traffic:
             rx.append(sum((v.get(p) or [0, 0])[0] for p in pubs))
             tx.append(sum((v.get(p) or [0, 0])[1] for p in pubs))
         return dates, rx, tx
+
+    def since(self, pubs):
+        """Первый день с трафиком этих клиентов («» — его не было): за полгода
+        график почти пуст, если учёт начался месяц назад, — и это надо сказать."""
+        pubs = set(pubs)
+        return min((d for d, v in self.d["days"].items() if not pubs.isdisjoint(v)), default="")
 
     def save(self, alive=None):
         """Старше DAYS_KEEP дней — прочь; у удалённых клиентов остаётся
@@ -1329,14 +1335,17 @@ def cmd_traffic_daily(conf, db, transfer, name="", days="30"):
     else:
         pubs = sorted({p for v in t.d["days"].values() for p in v} | set(names))
     dates, rx, tx = t.series(pubs, days)
-    out = {"name": name, "days": dates, "rx": rx, "tx": tx, "total": sum(rx) + sum(tx)}
+    out = {"name": name, "days": dates, "rx": rx, "tx": tx, "total": sum(rx) + sum(tx), "since": t.since(pubs)}
     if not name:
         rows = []
         for p, n in names.items():
             _, r, s = t.series([p], days)
             if sum(r) + sum(s):
-                # d — по дням (приём + отдача): мини-график в карточке клиента
-                rows.append({"name": n or p[:8], "rx": sum(r), "tx": sum(s), "d": [a + b for a, b in zip(r, s)]})
+                rows.append({"name": n or p[:8], "rx": sum(r), "tx": sum(s)})
+                # d — по дням (приём + отдача): мини-график в карточке клиента. За
+                # полгода он не рисуется, а на сотне клиентов это сотни килобайт
+                if days <= 31:
+                    rows[-1]["d"] = [a + b for a, b in zip(r, s)]
         out["clients"] = sorted(rows, key=lambda c: -(c["rx"] + c["tx"]))
     print(json.dumps(out, ensure_ascii=False))
 

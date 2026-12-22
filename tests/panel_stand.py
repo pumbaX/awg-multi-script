@@ -80,10 +80,10 @@ if PROFILE != "none":
         f.write(f"PRIV\tPUB\t51820\toff\n"
                 f"PUBALICE=\t(none)\t5.6.7.8:4242\t10.23.45.2/32\t{now - 20}\t12345678\t987654\toff\n"
                 f"PUBBOB=\t(none)\t(none)\t10.23.45.3/32\t{now - 7200}\t1024\t2048\toff\n")
-    # Трафик за две недели: alice — каждый день, bob — через день
+    # Трафик за 100 дней: alice — каждый день, bob — через день
     db = {"v": 1, "saved": now, "ifindex": "", "last": {"PUBALICE=": [12345678, 987654], "PUBBOB=": [1024, 2048]},
           "total": {}, "reset": {}, "warned": {}, "days": {}}
-    for i in range(14):
+    for i in range(100):
         day = time.strftime("%Y-%m-%d", time.localtime(now - 86400 * i))
         db["days"][day] = {"PUBALICE=": [(i % 5 + 1) * 300 * 2**20, (i % 3 + 1) * 40 * 2**20]}
         if i % 2:

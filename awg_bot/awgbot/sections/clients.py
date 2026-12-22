@@ -913,44 +913,81 @@ async def _spd_answer(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
 
 
 # ── Трафик по дням ────────────────────────────────────────
+# Периоды — как в Mini App: 3 и 6 месяцев — ровно 13 и 26 недель, по неделям
+TRAF_PERIODS = {14: "14 дней", 30: "30 дней", 91: "3 месяца", 182: "6 месяцев"}
+
+
+def traf_period(arg: str) -> int:
+    return int(arg) if arg.isascii() and arg.isdigit() and int(arg) in TRAF_PERIODS else 14
+
+
 def bars(d: dict, days: int = 14) -> str:
-    """Столбики по дням моноширинным блоком: «02.10 ▇▇▇▇▇▇ 1.2 ГБ»."""
-    rows = list(zip(d.get("days") or [], d.get("rx") or [], d.get("tx") or []))[-days:]
-    top = max([a + b for _, a, b in rows] + [1])
+    """Столбики моноширинным блоком: «02.10 ▇▇▇▇▇▇ 1.2 ГБ» — по дням, а
+    дольше месяца — по неделям (дата — начало недели, последняя кончается сегодня)."""
+    rows = [(day, a + b) for day, a, b in zip(d.get("days") or [], d.get("rx") or [], d.get("tx") or [])][-days:]
+    if days > 31:
+        first = len(rows) % 7
+        rows = ([(rows[0][0], sum(v for _, v in rows[:first]))] if first else []) + \
+               [(rows[i][0], sum(v for _, v in rows[i:i + 7])) for i in range(first, len(rows), 7)]
+    # Пустое начало (учёт моложе периода) — не двадцать строк прочерков
+    since = d.get("since") or ""
+    if days > 31 and since:
+        while len(rows) > 1 and rows[1][0] <= since:
+            rows.pop(0)
+    top = max([v for _, v in rows] + [1])
     out = []
-    for day, a, b in rows:
-        n = round(14 * (a + b) / top) if a + b else 0
-        out.append(f"{day[8:]}.{day[5:7]} {'▇' * n or '·':<14} {ui.fmt_bytes(a + b) if a + b else '—'}")
+    for day, v in rows:
+        n = round(14 * v / top)
+        out.append(f"{day[8:]}.{day[5:7]} {'▇' * n or '·':<14} {ui.fmt_bytes(v) if v else '—'}")
     return "<pre>" + esc("\n".join(out)) + "</pre>"
 
 
+def traf_note(d: dict, days: int) -> str:
+    since, first = d.get("since") or "", (d.get("days") or [""])[0]
+    return ("По неделям: дата — начало недели. " if days > 31 else "") + "Приём и отдача вместе." \
+        + (f" Данные с {since[8:]}.{since[5:7]}." if first and since > first else "")
+
+
+def traf_kb(verb: str, days: int, back: str, prefix: str = "") -> ui.InlineKeyboardMarkup:
+    return ui.kb([(("✅ " if n == days else "") + label, act.data(verb, prefix + str(n)))
+                  for n, label in TRAF_PERIODS.items()], ui.back(back))
+
+
 @act("tday")
-async def _tday(cb: CallbackQuery, state: FSMContext, name: str) -> None:
-    r = await api.call("traffic", "daily", name, 30)
+async def _tday(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
+    name, _, n = arg.partition("|")
+    days = traf_period(n)
+    r = await api.call("traffic", "daily", name, max(days, 30))
     if not r.ok or not isinstance(r.data, dict):
         await ui.render(cb, ui.fail(r, "Трафик по дням"), ui.kb(ui.back(act.data("v", name))))
         return
     d = r.data
-    week = sum(d["rx"][-7:]) + sum(d["tx"][-7:])
+
+    def last(k: int) -> str:
+        return ui.fmt_bytes(sum(d["rx"][-k:]) + sum(d["tx"][-k:]))
+
     await ui.render(cb, f"<b>📊 {esc(name)}: трафик по дням</b>\n"
-                        f"За 7 дней: {ui.fmt_bytes(week)} · за 30 дней: {ui.fmt_bytes(d.get('total'))}\n"
-                        f"{bars(d)}\n<i>Приём и отдача вместе; учёт — с установки v1.2.0.</i>",
-                    ui.kb(ui.back(act.data("v", name))))
+                        f"За 7 дней: {last(7)} · за 30 дней: {last(30)}"
+                        + (f"\nЗа {TRAF_PERIODS[days]}: {last(days)}" if days > 30 else "")
+                        + f"\n{bars(d, days)}\n<i>{traf_note(d, days)}</i>",
+                    traf_kb("tday", days, act.data("v", name), name + "|"))
 
 
 @act("tsrv")
 async def _tsrv(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
-    r = await api.call("traffic", "daily", "all", 30)
+    days = traf_period(arg)
+    r = await api.call("traffic", "daily", "all", days)
     if not r.ok or not isinstance(r.data, dict):
         await ui.render(cb, ui.fail(r, "Трафик по дням"), ui.kb(ui.back("cl")))
         return
-    d = r.data
+    d, word = r.data, TRAF_PERIODS[days]
     top = "\n".join(f"{i}. {esc(c['name'])} — {ui.fmt_bytes(c['rx'] + c['tx'])}"
                     for i, c in enumerate((d.get("clients") or [])[:10], 1))
     await ui.render(cb, "<b>📊 Трафик сервера по дням</b>\n"
-                        f"За 30 дней: {ui.fmt_bytes(d.get('total'))}\n{bars(d)}\n"
-                        + (f"<b>Больше всех за 30 дней</b>\n{top}" if top else "Трафика пока нет."),
-                    ui.kb(ui.back("cl")))
+                        f"За {word}: {ui.fmt_bytes(d.get('total'))}\n{bars(d, days)}\n"
+                        + (f"<b>Больше всех за {word}</b>\n{top}\n" if top else "Трафика пока нет.\n")
+                        + f"<i>{traf_note(d, days)}</i>",
+                    traf_kb("tsrv", days, "cl"))
 
 
 # ── Мимикрия ──────────────────────────────────────────────

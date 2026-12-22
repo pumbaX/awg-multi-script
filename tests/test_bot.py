@@ -1036,8 +1036,24 @@ async def run():
     text, buttons = screen(await press("cl:tday:alice"))
     chk("трафик клиента по дням — столбиками", "трафик по дням" in text and "<pre>" in text
         and text.count("\n", text.index("<pre>")) >= 14, text)
+    chk("…период выбирается: 14 и 30 дней, 3 и 6 месяцев", [d for _, d in buttons if "tday" in d]
+        == [f"cl:tday:alice|{n}" for n in (14, 30, 91, 182)] and any(t == "✅ 14 дней" for t, _ in buttons), buttons)
+    text, buttons = screen(await press("cl:tday:alice|182"))
+    chk("…6 месяцев — итог и столбики по неделям", "За 6 месяцев" in text and "По неделям" in text
+        and any(t == "✅ 6 месяцев" for t, _ in buttons), text)
+    text, _ = screen(await press("cl:tday:alice|777"))
+    chk("…чужое число в кнопке — 14 дней", "<pre>" in text and "По неделям" not in text, text)
     text, _ = screen(await press("cl:tsrv"))
     chk("трафик сервера по дням", "Трафик сервера по дням" in text and "<pre>" in text, text)
+    text, _ = screen(await press("cl:tsrv:91"))
+    chk("трафик сервера за 3 месяца", "За 3 месяца" in text and "По неделям" in text, text)
+    from awgbot.sections.clients import bars as tbars
+    ds = [time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400 * i)) for i in range(181, -1, -1)]
+    dd = {"days": ds, "rx": [1] * 182, "tx": [0] * 182, "since": ds[0]}
+    rows = re.sub("<[^>]+>", "", tbars(dd, 182)).splitlines()
+    chk("по неделям: 26 строк по 7 дней", len(rows) == 26 and all(r.endswith(" 7 Б") for r in rows), rows)
+    rows = re.sub("<[^>]+>", "", tbars(dict(dd, rx=[0] * 172 + [1] * 10, since=ds[172]), 182)).splitlines()
+    chk("…недели до начала учёта не печатаются", len(rows) == 2 and rows[0].endswith(" 3 Б"), rows)
 
     # ══ часть: c
     print("Уведомления о сервере")
