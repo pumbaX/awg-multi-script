@@ -45,11 +45,15 @@ UPDATE_CHANNEL_FILE="$STATE_DIR/channel"
 # Проверка версии в канале (4 КБ файла): бета выходит по нескольку раз в день —
 # раз в 6 часов уведомление бота о новой версии запаздывало на полдня
 UPDATE_CHECK_TTL=3600 UPDATE_CHECK_TTL_BETA=1200
-# Счётчик установок (stats_ping): пустые файлы «канал-версия» в релизе stats
-# беты — их кладёт CI (.github/workflows/stats.yml), GitHub считает скачивания
+# Счётчик установок (stats_ping): пустые файлы в служебных релизах беты — их
+# кладёт CI (.github/workflows/stats.yml), GitHub считает скачивания
 STATS_REPO="$UPDATE_REPO_BETA"
-STATS_TAG="stats"
+STATS_TAG="stats"                      # «канал-версия»: раз на версию
+STATS_TAG_NEW="installs"               # «ГГГГ-ММ» или old: раз за жизнь сервера
+STATS_TAG_LIVE="active"                # «ГГГГ-ММ-канал»: раз в месяц
 STATS_MARK="$STATE_DIR/stats_sent"     # какая «канал-версия» уже посчитана
+STATS_MARK_NEW="$STATE_DIR/stats_install"  # есть — установка посчитана
+STATS_MARK_LIVE="$STATE_DIR/stats_month"   # какой «месяц-канал» уже посчитан
 STATS_OFF_FILE="$STATE_DIR/stats_off"  # есть — счётчик выключен
 # Подпись сборок: awg2.sh.sig рядом с awg2.sh (ssh-keygen -Y sign, ставит
 # GitHub Actions). Ключ релизов вшит сюда — подменить сборку на зеркале

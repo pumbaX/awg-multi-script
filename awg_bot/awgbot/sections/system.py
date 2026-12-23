@@ -115,8 +115,8 @@ async def _render_update(target: ui.Target, d: dict, latest: str, checked: bool 
             + f"\nКанал: {'бета — ранние сборки' if beta else 'стабильный'}")
     stats = d.get("stats")
     if stats is not None:
-        text += ("\nСчётчик установок: " + ("включён — раз на версию скачивает пустой файл с GitHub, "
-                                             "передаются только канал и версия" if stats else "выключен"))
+        text += ("\nСчётчик установок: " + ("включён — скачивает пустые файлы с GitHub, "
+                                             "передаются только канал, версия и месяц" if stats else "выключен"))
     if checked and not latest and not bot_new:
         text += "\nОбновлений нет."
     text += ("\n\n<i>⬆️ Обновить — awg2, затем бот и панель, по порядку; бот перезапустится и покажет итог здесь"

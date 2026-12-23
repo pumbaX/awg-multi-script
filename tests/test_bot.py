@@ -957,7 +957,7 @@ async def run():
     print("Счётчик установок")
     text, buttons = screen(await press("upd"))
     chk("«Обновление»: счётчик установок по умолчанию включён — что передаётся, кнопка выключить",
-        "Счётчик установок: включён" in text and "только канал и версия" in text
+        "Счётчик установок: включён" in text and "только канал, версия и месяц" in text
         and ("📊 Выкл. счётчик", "upd:st:off") in buttons, [text, buttons])
     sent = await press("upd:st:off")
     text, buttons = screen(sent)

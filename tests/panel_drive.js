@@ -2170,7 +2170,7 @@ const noGl = () => {
   await step("обновление: счётчик установок — по умолчанию включён, выключается и включается, состояние в awg2", async () => {
     const row = ".card.item:has-text('Счётчик установок')";
     await nav("/update", row + " .switch.on");
-    await page.waitForSelector(row + " >> text=только канал и версия");
+    await page.waitForSelector(row + " >> text=только канал, версия и месяц");
     await page.click(row);
     await toastSeen("Счётчик установок выключен");
     await nav("/update", row + " .switch");

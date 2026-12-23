@@ -41,37 +41,71 @@ update_check_async() {
 _update_check_bg() { update_peek >/dev/null && stats_ping; }
 
 # ── Счётчик установок ──
-# Раз на версию сервер скачивает пустой файл «канал-версия» (stable-v1.3.0) из
-# релиза stats беты: GitHub считает скачивания каждого файла, в README видно,
-# сколько серверов на какой версии. Передаются только канал и версия — в имени
-# файла; GitHub при этом видит адрес сервера, как и при каждой проверке
-# обновлений. Идёт фоном вместе с проверкой обновлений, сети нет — в следующий
-# раз. Тестовые сборки (с буквой) не считаются. Выключается в «Обновлении»
-# (меню awg2, бот, Mini App, панель) или `awg2 api update stats off`.
+# Сервер скачивает пустые файлы из служебных релизов беты, GitHub считает
+# скачивания каждого файла:
+#   installs — один раз за жизнь сервера: файл месяца (2026-12), а где Тулза
+#              стояла до этого счётчика — old. Сумма — все установки;
+#   active   — раз в месяц, «месяц-канал» (2026-12-stable): живые серверы;
+#   stats    — раз на версию, «канал-версия» (stable-v1.3.0): кто на какой.
+# Передаются только канал, версия и месяц — в имени файла; GitHub при этом
+# видит адрес сервера, как и при каждой проверке обновлений. Идёт фоном вместе
+# с проверкой обновлений, сети нет — в следующий раз. Тестовые сборки (с буквой)
+# не считаются. Выключается в «Обновлении» (меню awg2, бот, Mini App, панель)
+# или `awg2 api update stats off`.
 stats_on() { [[ ! -e "$STATS_OFF_FILE" ]]; }
 
-stats_name() { echo "$UPDATE_CHANNEL-$VERSION"; }
-
-stats_ping() {
-  local name mp
-  stats_on && [[ -z "$BUILD" && "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
-  name=$(stats_name)
-  [[ "$(cat "$STATS_MARK" 2>/dev/null)" == "$name" ]] && return 0
+_stats_get() {  # релиз файл отметка
+  local mp
   for mp in "${GH_MIRRORS[@]}"; do
     if curl -fsL --connect-timeout 5 --max-time 15 --max-filesize 4096 -o /dev/null \
-         "${mp}https://github.com/$STATS_REPO/releases/download/$STATS_TAG/$name" 2>/dev/null; then
-      mkdir -p "$STATE_DIR" 2>/dev/null && echo "$name" > "$STATS_MARK" 2>/dev/null || true
+         "${mp}https://github.com/$STATS_REPO/releases/download/$1/$2" 2>/dev/null; then
+      echo "$2" > "$3" 2>/dev/null || true
       return 0
     fi
   done
   return 1
 }
 
+# Тулза стояла и до счётчика установок: считана версия, либо папке состояния или
+# конфигу больше недели. Свежему серверу дают неделю — первая проверка бывает
+# и после установки (автоустановка, не было сети)
+_stats_old_server() {
+  local t now
+  [[ -s "$STATS_MARK" ]] && return 0
+  now=$(date +%s)
+  for t in "$(stat -c %W "$STATE_DIR" 2>/dev/null)" "$(stat -c %Y "$SERVER_CONF" 2>/dev/null)"; do
+    [[ "$t" =~ ^[0-9]+$ ]] && (( t > 0 && now - t > 604800 )) && return 0
+  done
+  return 1
+}
+
+stats_ping() {
+  stats_on && [[ -z "$BUILD" && "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 1
+  # Замок: меню, бот и панель проверяют обновления каждый сам — без него сервер
+  # в одну и ту же минуту посчитался бы дважды
+  (
+    flock -n 9 || exit 0
+    rc=0; month=$(date -u +%Y-%m); ver="$UPDATE_CHANNEL-$VERSION"
+    if [[ ! -s "$STATS_MARK_NEW" ]]; then
+      # До отметки версии ниже: по ней и видно старый сервер
+      if _stats_old_server; then new=old; else new="$month"; fi
+      _stats_get "$STATS_TAG_NEW" "$new" "$STATS_MARK_NEW" || rc=1
+    fi
+    # Канал в этом месяце сменили — сервер тот же, второй раз не считается
+    [[ "$(cat "$STATS_MARK_LIVE" 2>/dev/null)" == "$month"-* ]] \
+      || _stats_get "$STATS_TAG_LIVE" "$month-$UPDATE_CHANNEL" "$STATS_MARK_LIVE" || rc=1
+    [[ "$(cat "$STATS_MARK" 2>/dev/null)" == "$ver" ]] \
+      || _stats_get "$STATS_TAG" "$ver" "$STATS_MARK" || rc=1
+    exit "$rc"
+  ) 9>"$STATE_DIR/stats.lock"
+}
+
 stats_set() {  # on|off
   mkdir -p "$STATE_DIR" || return 1
   case "${1:-}" in
     on) rm -f "$STATS_OFF_FILE" || return 1
-        ok "Счётчик установок включён: раз на версию — только канал и версия" ;;
+        ok "Счётчик установок включён: передаются только канал, версия и месяц" ;;
     off) echo off | write_file "$STATS_OFF_FILE" 644 || return 1
          ok "Счётчик установок выключен" ;;
     *) err "Счётчик установок: on | off"; return 1 ;;
@@ -501,7 +535,7 @@ do_update_menu() {
     echo -e "  ${C}1)${N} Обновить ${D}— awg2, затем бот и панель${N}"
     if [[ "$UPDATE_CHANNEL" == beta ]]; then echo -e "  ${C}2)${N} Вернуться на стабильный канал"
     else echo -e "  ${C}2)${N} Бета-канал ${D}(ранние сборки)${N}"; fi
-    if stats_on; then echo -e "  ${C}3)${N} Счётчик установок ${D}— ${G}включён${D}: раз на версию качает пустой файл с GitHub, передаются только канал и версия${N}"
+    if stats_on; then echo -e "  ${C}3)${N} Счётчик установок ${D}— ${G}включён${D}: качает пустые файлы с GitHub, передаются только канал, версия и месяц${N}"
     else echo -e "  ${C}3)${N} Счётчик установок ${D}— выключен${N}"; fi
     echo -e "  ${W}0)${N} ← Назад"
     read_choice c "${C}  Выбор [0-3]: ${N}" 0 3 0

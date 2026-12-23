@@ -1,8 +1,10 @@
-# Счётчик установок: на каждую версию awg2 в релизе stats лежат два пустых
-# файла — stable-vX.Y.Z и beta-vX.Y.Z. Сервер раз на версию скачивает свой
-# (stats_ping в src/lib/update.sh), GitHub считает скачивания каждого файла,
-# README показывает итог бейджем. Нет файла — скачивание даёт 404 и не
-# считается, поэтому файлы заводятся тут, при выходе версии в main.
+# Счётчик установок: пустые файлы в служебных релизах. Сервер скачивает свой
+# (stats_ping в src/lib/update.sh), GitHub считает скачивания каждого файла:
+#   installs — «ГГГГ-ММ» и old: раз за жизнь сервера, сумма — все установки;
+#   active   — «ГГГГ-ММ-stable» и «ГГГГ-ММ-beta»: раз в месяц, живые серверы;
+#   stats    — «stable-vX.Y.Z» и «beta-vX.Y.Z»: раз на версию.
+# Нет файла — скачивание даёт 404 и не считается, поэтому файлы заводятся тут,
+# при выходе версии в main; месяцы — сразу на год вперёд.
 #
 # Уже лежащие файлы не трогаются: перезапись обнулила бы их счётчик.
 # Работает только в репозитории счётчика (STATS_REPO = UPDATE_REPO_BETA в
@@ -31,18 +33,17 @@ jobs:
           ref: main
           fetch-depth: 1
 
-      - name: Файлы версии в релизе stats
+      - name: Файлы счётчиков в служебных релизах
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          repo=$(sed -n 's/^UPDATE_REPO_BETA="\(.*\)"$/\1/p' src/lib/const.sh | head -1)
-          tag=$(sed -n 's/^STATS_TAG="\(.*\)"$/\1/p' src/lib/const.sh | head -1)
+          const() { sed -n "s/^$1=\"\([^\"]*\)\".*/\1/p" src/lib/const.sh | head -1; }
+          repo=$(const UPDATE_REPO_BETA)
           if [[ "$repo" != "$GITHUB_REPOSITORY" ]]; then
             echo "Счётчик живёт в $repo — здесь ($GITHUB_REPOSITORY) делать нечего"
             exit 0
           fi
-          [[ -n "$tag" ]] || { echo "::error::В src/lib/const.sh нет STATS_TAG"; exit 1; }
           ver=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' awg2.sh | head -1)
           build=$(sed -n 's/^BUILD="\(.*\)"$/\1/p' awg2.sh | head -1)
           [[ "$ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Версия awg2.sh не vX.Y.Z: «$ver»"; exit 1; }
@@ -50,18 +51,39 @@ jobs:
             echo "Тестовая сборка $ver$build — серверы её не считают"
             exit 0
           fi
-          if ! gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-            gh release create "$tag" --repo "$repo" --target main --prerelease --title "Счётчик установок" \
-              --notes "Служебный релиз: пустые файлы «канал-версия». Сервер с AWG Toolza раз на версию скачивает свой — так видно, сколько серверов на какой версии. Передаются только канал и версия; выключается в «Обновлении» (меню awg2, бот, Mini App, панель)."
-          fi
-          have=$(gh release view "$tag" --repo "$repo" --json assets -q '.assets[].name')
-          for ch in stable beta; do
-            name="$ch-$ver"
-            if grep -qxF "$name" <<< "$have"; then
-              echo "$name уже есть"
-              continue
+
+          # Завести релиз, если его нет, и доложить недостающие файлы
+          put() {  # тег название описание файл…
+            local tag="$1" title="$2" notes="$3" have name add=()
+            shift 3
+            [[ -n "$tag" ]] || { echo "::error::В src/lib/const.sh нет тега счётчика ($title)"; return 1; }
+            if ! gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+              gh release create "$tag" --repo "$repo" --target main --prerelease --title "$title" \
+                --notes "$notes Передаются только канал, версия и месяц; выключается в «Обновлении» (меню awg2, бот, Mini App, панель)."
             fi
-            printf '\n' > "$RUNNER_TEMP/$name"
-            gh release upload "$tag" "$RUNNER_TEMP/$name" --repo "$repo"
-            echo "$name добавлен"
+            have=$(gh release view "$tag" --repo "$repo" --json assets -q '.assets[].name')
+            mkdir -p "$RUNNER_TEMP/$tag"
+            for name in "$@"; do
+              grep -qxF "$name" <<< "$have" && continue
+              printf '\n' > "$RUNNER_TEMP/$tag/$name"
+              add+=("$RUNNER_TEMP/$tag/$name")
+            done
+            if (( ${#add[@]} )); then gh release upload "$tag" "${add[@]}" --repo "$repo"; fi
+            echo "$tag: добавлено ${#add[@]} из $#"
+          }
+
+          months=() live=()
+          first=$(date -u +%Y-%m-01)
+          for i in {0..12}; do
+            m=$(date -u -d "$first +$i month" +%Y-%m)
+            months+=("$m") live+=("$m-stable" "$m-beta")
           done
+          put "$(const STATS_TAG)" "Счётчик установок" \
+            "Служебный релиз: пустые файлы «канал-версия». Сервер с AWG Toolza раз на версию скачивает свой — так видно, кто на какой версии." \
+            "stable-$ver" "beta-$ver"
+          put "$(const STATS_TAG_NEW)" "Счётчик: установки" \
+            "Служебный релиз: пустые файлы по месяцам. Сервер с AWG Toolza скачивает свой один раз; old — где Тулза стояла раньше счётчика." \
+            old "${months[@]}"
+          put "$(const STATS_TAG_LIVE)" "Счётчик: живые серверы" \
+            "Служебный релиз: пустые файлы «месяц-канал». Сервер с AWG Toolza скачивает свой раз в месяц — так видно, сколько серверов работает." \
+            "${live[@]}"

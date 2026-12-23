@@ -158,6 +158,7 @@ BOT_ADMINS="{ROOT}/admins.json"; BOT_SENT_LOG="{ROOT}/notify_sent.tsv"; TRAFFIC_
 EXPIRE_STALE=999999999      # сторож таймера в песочнице молчит; его проверка — отдельно
 BACKUP_DIR="{ROOT}/awg_backup"; MOD_BACKUP_DIR="{ROOT}/mod-backups"; UPDATE_CHANNEL_FILE="$STATE_DIR/channel"
 STATS_MARK="$STATE_DIR/stats_sent"; STATS_OFF_FILE="$STATE_DIR/stats_off"
+STATS_MARK_NEW="$STATE_DIR/stats_install"; STATS_MARK_LIVE="$STATE_DIR/stats_month"
 BACKUP_KEY="$STATE_DIR/backup.key"; BACKUP_OUT="$STATE_DIR/backup-out"
 MOD_LOG="{ROOT}/mod-update.log"; KMODS_DIR="{ROOT}/lib/modules"; DKMS_DIR="{ROOT}/var/lib/dkms"
 KFIX_STATE="$STATE_DIR/kernel-fix"; KFIX_ON="$STATE_DIR/kernel-fix.on"; KFIX_HEAL="$STATE_DIR/kernel-fix.heal"
