@@ -1302,6 +1302,21 @@ chk("api traffic daily ИМЯ ДНЕЙ", r.get("ok") and len(r["data"]["days"]) 
     and "clients" not in r["data"], r)
 r = api("traffic", "daily", "nobody")
 chk("api traffic daily — нет клиента", r.get("ok") is False, r)
+# Полгода истории: 181 день назад — ещё есть, 200 — выброшено при записи базы
+ago = lambda n: time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400 * n))  # noqa: E731
+long_db = json.loads(bash('cp "$TRAFFIC_DB" "$TRAFFIC_DB.keep"; cat "$TRAFFIC_DB"')[1])
+long_db["days"].update({ago(181): {a["pub"]: [7, 0]}, ago(200): {a["pub"]: [9, 0]}})
+bash(f"cat > \"$TRAFFIC_DB\" <<'X'\n{json.dumps(long_db)}\nX\n"
+     'printf "нет\\t1\\t1\\n" > "$TRAFFIC_DB.tr"; py traffic-save "$TRAFFIC_DB" "$TRAFFIC_DB.tr"')
+kept = json.loads(bash('cat "$TRAFFIC_DB"')[1])["days"]
+chk("трафик хранится полгода", ago(181) in kept and ago(200) not in kept, sorted(kept))
+r = api("traffic", "daily", "alice", "182")
+chk("api traffic daily — 6 месяцев и начало данных клиента", r.get("ok") and len(r["data"]["days"]) == 182
+    and r["data"]["rx"][0] == 7 and r["data"]["since"] == ago(181), str(r)[:400])
+r = api("traffic", "daily", "all", "182")
+chk("…по всем — без рядов по дням у клиентов", r.get("ok") and r["data"]["clients"][0]["name"] == "alice"
+    and "d" not in r["data"]["clients"][0], str(r)[:400])
+bash('mv "$TRAFFIC_DB.keep" "$TRAFFIC_DB"; rm -f "$TRAFFIC_DB.tr"')
 db_before = bash('cat "$TRAFFIC_DB" 2>/dev/null')[1]
 r = api("traffic", "now")
 d = r.get("data") or {}
@@ -2751,42 +2766,85 @@ rc, out, _ = bash(UC + 'bot_installed() { return 1; }; web_installed() { return 
                   'update_bot_available || echo NONE')
 chk("ни бота, ни панели — ничего не качает", "rc=0" in out and "NONE" in out and "curl" not in calls(), [out, calls()])
 
-# Счётчик установок: раз на канал и версию — пустой файл из релиза stats беты
+# Счётчик установок: три пустых файла из служебных релизов беты — раз за жизнь
+# сервера (installs), раз в месяц (active), раз на канал и версию (stats)
 STB = os.path.join(TMP, "statsbin")
 os.makedirs(STB, exist_ok=True)
 with open(os.path.join(STB, "curl"), "w") as f:
     f.write('#!/usr/bin/env bash\nurl="${@: -1}"; echo "curl $url" >> "$CALLS"\n'
             '[[ -n "${NET_DOWN:-}" ]] && exit 7\n'
+            '[[ -n "${NO_FILE:-}" && "$url" == *"$NO_FILE"* ]] && exit 22\n'
+            '[[ -n "${SLOW:-}" ]] && sleep 1\n'
             'case "$url" in *awg2.sh*) printf "#!/bin/bash\\nVERSION=\\"v9.1.0\\"\\n" ;; esac\nexit 0\n')
 os.chmod(os.path.join(STB, "curl"), 0o755)
-SB = f'export PATH="{STB}:$PATH"; '
-MARK = os.path.join(ROOT, "var/lib/awg2", "stats_sent")
+# Месяц прибит: тест на стыке месяцев не должен падать
+SB = f'export PATH="{STB}:$PATH"; ' + 'date() { if [[ "$*" == "-u +%Y-%m" ]]; then echo "${MONTH:-2027-01}"; else command date "$@"; fi; }; '
+STATE = os.path.join(ROOT, "var/lib/awg2")
+MARK, MARK_NEW, MARK_LIVE = (os.path.join(STATE, n) for n in ("stats_sent", "stats_install", "stats_month"))
 SVER = bash("echo $VERSION")[1].strip()
-STAT_URL = "https://github.com/genaRijoff/awg-multi-script/releases/download/stats/"
-pings = lambda: [ln.split(" ", 1)[1] for ln in calls().splitlines() if "/releases/download/" in ln]
-for p in (MARK, os.path.join(ROOT, "var/lib/awg2", "stats_off")):
-    if os.path.exists(p):
-        os.remove(p)
-reset_calls()
-rc, out, _ = bash(SB + 'update_channel_init; stats_ping; echo "rc=$?"')
-chk("счётчик: по умолчанию включён — один пустой файл «канал-версия» с GitHub, версия отмечена",
-    "rc=0" in out and pings() == [STAT_URL + "stable-" + SVER] and open(MARK).read().strip() == "stable-" + SVER,
-    [out, calls()])
-reset_calls()
-rc, out, _ = bash(SB + 'update_channel_init; stats_ping; echo "rc=$?"')
-chk("счётчик: та же версия второй раз не считается", "rc=0" in out and pings() == [], calls())
-reset_calls()
-rc, out, _ = bash(SB + 'AWG2_UPDATE_CHANNEL=beta update_channel_init; stats_ping; echo "rc=$?"')
-chk("счётчик: другой канал — свой файл (beta-версия)", "rc=0" in out and pings() == [STAT_URL + "beta-" + SVER]
-    and open(MARK).read().strip() == "beta-" + SVER, [out, calls()])
-os.remove(MARK)
-reset_calls()
-rc, out, _ = bash(SB + 'update_channel_init; NET_DOWN=1 stats_ping; echo "rc=$?"; [[ -e "$STATS_MARK" ]] && echo MARKED')
-chk("счётчик: нет сети — пробует прямой адрес и зеркала, версию не отмечает (повтор в следующий раз)",
-    "rc=1" in out and "MARKED" not in out and len(pings()) == 4 and pings()[0] == STAT_URL + "stable-" + SVER
-    and all(u.endswith("/stats/stable-" + SVER) for u in pings()), [out, calls()])
-reset_calls()
-rc, out, _ = bash(SB + 'update_channel_init; BUILD=d; stats_ping; echo "rc=$?"')
+STAT_URL = "https://github.com/genaRijoff/awg-multi-script/releases/download/"
+pings = lambda: [ln.split(" ", 1)[1].replace(STAT_URL, "") for ln in calls().splitlines() if "/releases/download/" in ln]
+mark = lambda p: open(p).read().strip() if os.path.exists(p) else None
+
+
+def stats_reset(*keep):
+    for p in (MARK, MARK_NEW, MARK_LIVE, os.path.join(STATE, "stats_off")):
+        if p not in keep and os.path.exists(p):
+            os.remove(p)
+    reset_calls()
+
+
+def ping(pre="", env="", post=""):
+    reset_calls()
+    return bash(SB + f'update_channel_init; {pre} {env} stats_ping; echo "rc=$?"; {post}')[1]
+
+
+stats_reset()
+out = ping()
+chk("счётчик: новый сервер — установка в файл месяца, месяц и версия; всё отмечено",
+    "rc=0" in out and pings() == ["installs/2027-01", "active/2027-01-stable", "stats/stable-" + SVER]
+    and [mark(MARK_NEW), mark(MARK_LIVE), mark(MARK)] == ["2027-01", "2027-01-stable", "stable-" + SVER], [out, calls()])
+out = ping()
+chk("счётчик: второй раз ничего не считается", "rc=0" in out and pings() == [], calls())
+out = ping(pre="VERSION=v99.0.0;")
+chk("счётчик: новая версия — только файл версии", "rc=0" in out and pings() == ["stats/stable-v99.0.0"], [out, calls()])
+out = ping(pre="VERSION=v99.0.0; MONTH=2027-02;")
+chk("счётчик: новый месяц — только живой сервер", "rc=0" in out and pings() == ["active/2027-02-stable"], [out, calls()])
+out = ping(pre="VERSION=v99.0.0; MONTH=2027-02; UPDATE_CHANNEL=beta;")
+chk("счётчик: сменили канал — своя версия, а установка и месяц те же",
+    "rc=0" in out and pings() == ["stats/beta-v99.0.0"] and mark(MARK) == "beta-v99.0.0", [out, calls()])
+
+stats_reset(MARK)
+out = ping()
+chk("счётчик: Тулза считалась раньше по версиям — установка в old, не в месяц",
+    "rc=0" in out and pings()[:1] == ["installs/old"] and mark(MARK_NEW) == "old", [out, calls()])
+for what, pre in (("конфигу", 'touch -d "10 days ago" "$TMPDIR_T/old.conf"; SERVER_CONF="$TMPDIR_T/old.conf";'),
+                  ("папке состояния", 'stat() { [[ "$2" == %W ]] && echo 1700000000 || command stat "$@"; };')):
+    stats_reset()
+    out = ping(pre=f'TMPDIR_T="{TMP}"; ' + pre)
+    chk(f"счётчик: отметок нет, но {what} больше недели — old", "rc=0" in out and pings()[:1] == ["installs/old"], [out, calls()])
+stats_reset()
+out = ping(pre=f'touch -d "3 days ago" "{TMP}/new.conf"; SERVER_CONF="{TMP}/new.conf"; stat() {{ [[ "$2" == %W ]] && echo 0 || command stat "$@"; }};')
+chk("счётчик: серверу три дня, дату папки система не знает — всё ещё новый",
+    "rc=0" in out and pings()[:1] == ["installs/2027-01"], [out, calls()])
+
+stats_reset()
+out = ping(env="NET_DOWN=1", post='[[ -e "$STATS_MARK$STATS_MARK_NEW" || -e "$STATS_MARK" || -e "$STATS_MARK_NEW" || -e "$STATS_MARK_LIVE" ]] && echo MARKED')
+u = pings()
+chk("счётчик: нет сети — на каждый файл прямой адрес и зеркала, ничего не отмечено (повтор в следующий раз)",
+    "rc=1" in out and "MARKED" not in out and len(u) == 12 and u[0] == "installs/2027-01" and u[4] == "active/2027-01-stable"
+    and u[8] == "stats/stable-" + SVER, [out, calls()])
+out = ping(env="NO_FILE=/installs/")
+chk("счётчик: файла установок ещё нет — остальные считаются, установка повторится",
+    "rc=1" in out and mark(MARK_NEW) is None and mark(MARK_LIVE) == "2027-01-stable" and mark(MARK) == "stable-" + SVER, [out, calls()])
+
+stats_reset()
+out = ping(pre="export SLOW=1; stats_ping & stats_ping &", post="wait")
+chk("счётчик: меню, бот и панель разом — сервер посчитан один раз",
+    sorted(pings()) == sorted(["installs/2027-01", "active/2027-01-stable", "stats/stable-" + SVER]), [out, calls()])
+
+stats_reset()
+out = ping(pre="BUILD=d;")
 chk("счётчик: тестовая сборка (буква) не считается", "rc=0" in out and pings() == [], calls())
 reset_calls()
 rc, out, _ = bash(SB + 'update_channel_init; NET_DOWN=1 _update_check_bg; echo "rc=$?"')
@@ -2794,7 +2852,51 @@ chk("фоновая проверка: GitHub не ответил — счётч�
 reset_calls()
 rc, out, _ = bash(SB + 'update_channel_init; _update_check_bg; echo "rc=$?"')
 chk("фоновая проверка: версия в канале узнана — счётчик той же поездкой",
-    "rc=0" in out and pings() == [STAT_URL + "stable-" + SVER], [out, calls()])
+    "rc=0" in out and len(pings()) == 3 and pings()[2] == "stats/stable-" + SVER, [out, calls()])
+
+# aiogram 3.33+ падает при импорте на раннем Python 3.11 (Debian 12) — бот и панель с нуля не вставали
+req = [ln.replace(" ", "") for ln in open(os.path.join(os.path.dirname(HERE), "awg_bot/requirements.txt"), encoding="utf-8") if ln.startswith("aiogram")]
+chk("зависимости: на Python 3.11 aiogram ниже 3.33, на новых — без этого потолка",
+    [ln.strip() for ln in req] == ['aiogram>=3.31,<3.33;python_version<"3.12"', 'aiogram>=3.31,<4;python_version>="3.12"'], req)
+
+# CI заводит файлы: имена обязаны совпадать с теми, что просит awg2
+wf = open(os.path.join(os.path.dirname(HERE), ".github/workflows/stats.yml"), encoding="utf-8").read().split("        run: |\n", 1)[1]
+WD = os.path.join(TMP, "statsci")
+os.makedirs(WD + "/bin"), os.makedirs(WD + "/rt"), os.makedirs(WD + "/src/lib")
+shutil.copy(os.path.join(os.path.dirname(HERE), "src/lib/const.sh"), WD + "/src/lib/const.sh")
+write_f = lambda p, t: open(p, "w", encoding="utf-8").write(t)
+write_f(WD + "/awg2.sh", 'VERSION="v1.2.3"\nBUILD=""\n')
+write_f(WD + "/run.sh", "\n".join(ln[10:] for ln in wf.splitlines()) + "\n")
+write_f(WD + "/bin/gh", '#!/usr/bin/env bash\necho "gh $*" >> "$GH_LOG"; d="$GH_REL/$3"\ncase "$2" in\n'
+        '  view) [[ -d "$d" ]] || exit 1; ls "$d" ;;\n  create) mkdir -p "$d" ;;\n'
+        '  upload) for f in "${@:4}"; do [[ "$f" == --repo ]] && break; [[ -e "$d/${f##*/}" ]] && exit 1; cp "$f" "$d/"; done ;;\nesac\n')
+os.chmod(WD + "/bin/gh", 0o755)
+
+
+def ci(repo="genaRijoff/awg-multi-script"):
+    if os.path.exists(WD + "/log"):
+        os.remove(WD + "/log")
+    r = subprocess.run(["bash", "run.sh"], cwd=WD, capture_output=True, text=True, env={
+        **os.environ, "PATH": WD + "/bin:" + os.environ["PATH"], "GITHUB_REPOSITORY": repo, "RUNNER_TEMP": WD + "/rt",
+        "GH_LOG": WD + "/log", "GH_REL": WD + "/rel"})
+    return r.returncode, r.stdout + r.stderr, open(WD + "/log").read() if os.path.exists(WD + "/log") else ""
+
+
+rc, out, log = ci("someone/else")
+chk("CI счётчика: чужой репозиторий — ничего не делает", rc == 0 and log == "", [rc, out, log])
+rc, out, log = ci()
+rel = {t: sorted(os.listdir(f"{WD}/rel/{t}")) for t in sorted(os.listdir(WD + "/rel"))} if rc == 0 else {}
+now_m = time.strftime("%Y-%m", time.gmtime())
+chk("CI счётчика: три релиза — версия, 13 месяцев и old, месяцы по каналам",
+    rc == 0 and sorted(rel) == ["active", "installs", "stats"] and rel["stats"] == ["beta-v1.2.3", "stable-v1.2.3"]
+    and len(rel["installs"]) == 14 and {"old", now_m} <= set(rel["installs"])
+    and len(rel["active"]) == 26 and {now_m + "-stable", now_m + "-beta"} <= set(rel["active"]), [rc, out, rel])
+rc, out, log = ci()
+chk("CI счётчика: второй запуск лежащие файлы не трогает", rc == 0 and "upload" not in log and "create" not in log, [rc, out, log])
+stats_reset()
+rc, out, _ = bash(f'export PATH="{STB}:$PATH"; update_channel_init; VERSION=v1.2.3 stats_ping; echo "rc=$?"')
+chk("CI счётчика: всё, что просит awg2, в релизах есть",
+    len(pings()) == 3 and all(os.path.exists(f"{WD}/rel/{p}") for p in pings()), [pings(), rel])
 r = api("update", "status")
 chk("update status: счётчик включён (stats)", r.get("ok") and (r.get("data") or {}).get("stats") is True, r)
 r = api("update", "stats", "off")
@@ -2802,10 +2904,9 @@ chk("update stats off — выключен, файл-флаг", r.get("ok") and 
     and os.path.exists(os.path.join(ROOT, "var/lib/awg2", "stats_off")), r)
 r = api("update", "status")
 chk("update status: счётчик выключен", r.get("ok") and (r.get("data") or {}).get("stats") is False, r)
-os.remove(MARK)
-reset_calls()
-rc, out, _ = bash(SB + 'update_channel_init; stats_ping; echo "rc=$?"; [[ -e "$STATS_MARK" ]] && echo MARKED')
-chk("счётчик выключен — ничего не качает", "rc=0" in out and pings() == [] and "MARKED" not in out, [out, calls()])
+stats_reset(os.path.join(STATE, "stats_off"))
+out = ping()
+chk("счётчик выключен — ничего не качает", "rc=0" in out and pings() == [] and not any(map(os.path.exists, (MARK, MARK_NEW, MARK_LIVE))), [out, calls()])
 r = api("update", "stats", "on")
 chk("update stats on — включён снова", r.get("ok") and (api("update", "status").get("data") or {}).get("stats") is True
     and not os.path.exists(os.path.join(ROOT, "var/lib/awg2", "stats_off")), r)
@@ -2813,8 +2914,7 @@ r = api("update", "stats", "maybe")
 chk("update stats с непонятным значением — ошибка, ничего не меняет", not r.get("ok") and "on | off" in (r.get("error") or "") + (r.get("log") or ""), r)
 rc, out, _ = bash('_api_readonly update stats off && echo RO || echo RW; _api_readonly update status && echo RO2')
 chk("update stats — запись (через замок), update status — чтение", "RW" in out and "RO2" in out, out)
-if os.path.exists(MARK):
-    os.remove(MARK)
+stats_reset()
 rc, out, _ = bash(UC + BOT_ON + 'echo "3.4.66 $(date +%s)" > "$UPDATE_CACHE.bot"; update_bot_available; echo "|"; '
                   'echo "3.4.65 $(date +%s)" > "$UPDATE_CACHE.bot"; update_bot_available || echo SAME; rm -f "$UPDATE_CACHE.bot"')
 chk("update_bot_available: по кэшу, без сети — новее установленного или ничего", out.split() == ["3.4.66", "|", "SAME"], out)

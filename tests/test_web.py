@@ -129,6 +129,10 @@ try:
     chk("app.js с отпечатком: сжат (в 3+ раза меньше), хранится браузером до новой версии",
         st == 200 and hd.get("Content-Encoding") == "gzip" and "immutable" in hd.get("Cache-Control", "")
         and len(gz) * 3 < len(gzip.decompress(gz)) and b"runJob" in gzip.decompress(gz), [st, hd])
+    m = re.search(rb'src="fx\.js\?v=([0-9a-f]{16})"', page)
+    st, hd, js = c.req(BASE + "fx.js?v=" + (m.group(1).decode() if m else ""))
+    chk("fx.js (плавность) — с отпечатком, хранится до новой версии",
+        st == 200 and m is not None and "immutable" in hd.get("Cache-Control", "") and b'classList.add("fx")' in js, [st, hd])
     st, hd, raw = c.req(BASE + "app.js")
     chk("без отпечатка и без gzip у браузера — несжатый, со сверкой", st == 200 and "Content-Encoding" not in hd
         and hd.get("Cache-Control") == "no-cache" and b"runJob" in raw, [st, hd])

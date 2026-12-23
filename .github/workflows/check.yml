@@ -40,6 +40,7 @@ jobs:
           shellcheck -s bash -S warning awg2.sh
           pyflakes awg_bot src/py
           node --check awg_bot/awgbot/webapp/app.js
+          node --check awg_bot/awgbot/webapp/fx.js
 
       # Наборы — параллельно (tests/run_all.py); упавший — с полным журналом
       - name: Тесты

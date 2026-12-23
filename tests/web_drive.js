@@ -10,6 +10,9 @@ const say = (ok, label) => console.log(`${ok ? "OK" : "FAIL"} ${label}`);
     const ctx = await browser.newContext({ ignoreHTTPSErrors: true, viewport: vp, deviceScaleFactor: scale, acceptDownloads: true });
     // Сценарий — про «Классику» (лента и нижняя панель); «Карточки» — отдельным шагом ниже
     await ctx.addInitScript(() => {
+      // Без WebGL флаг на «Обзоре» — неподвижная картинка: волна процессором грузила бы весь тест (сама она — в panel_drive.js)
+      const get = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (kind, ...a) { return /webgl/.test(kind) ? null : get.call(this, kind, ...a); };
       try {
         const v = JSON.parse(localStorage.getItem("awg-look") || "null") || {};
         if (!v.skin) { v.skin = "toolza"; localStorage.setItem("awg-look", JSON.stringify(v)); }

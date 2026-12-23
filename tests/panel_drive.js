@@ -3,10 +3,21 @@ const fs = require("fs");
 const say = (...a) => fs.appendFileSync(process.argv[4] + "/run.log", a.join(" ") + "\n");
 const [port, initData, out, theme, profile, sandboxRoot] = process.argv.slice(2);
 const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
+// Волна флага без видеокарты считается процессором и грузит все части теста: рисует её только шаг про
+// флаг (sessionStorage gl), остальные видят неподвижную картинку — как на машине без WebGL
+const noGl = () => {
+  const get = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (kind, ...a) {
+    let on = false;
+    try { on = !!sessionStorage.getItem("gl"); } catch (_) { /* без хранилища — без волны */ }
+    return /webgl/.test(kind) && !on ? null : get.call(this, kind, ...a);
+  };
+};
 (async () => {
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
   await ctx.route(/telegram\.org/, (r) => r.abort());
+  await ctx.addInitScript(noGl);
   await ctx.addInitScript(({ initData, theme }) => {
     const noop = () => {};
     window.__log = [];
@@ -54,6 +65,8 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
     if (page.url() === base + "#" + hash) await page.reload({ waitUntil: "domcontentloaded" });
     else await page.goto(base + "#" + hash, { waitUntil: "domcontentloaded" });
     await page.waitForSelector(sel);
+    // Прежний экран ещё уезжает (fx.js) — в нём могло найтись то же самое: ждём в новом
+    if (await page.locator(".fxg").count()) { await page.waitForSelector(".fxg", { state: "detached" }); await page.waitForSelector(sel); }
     // Обзор сперва рисуется из снимка на устройстве — проверки идут по свежему
     if (hash === "/") await page.waitForFunction(() => !/обновляю/.test((document.querySelector(".head .eyebrow") || {}).textContent || ""), null, { timeout: T(20000) });
     await page.waitForTimeout(300); await noNull();
@@ -393,6 +406,42 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
       if (!/alice/.test(t) || /ghost/.test(t)) throw new Error("события: " + t);
     } finally { if (was === null) fs.unlinkSync(logf); else fs.writeFileSync(logf, was); }
   });
+  await step("обзор: события — две строки, «ещё» до четырёх, «очистить» прячет их здесь, «вернуть» показывает снова", async () => {
+    if (profile === "none") return;
+    const logf = sandboxRoot + "/expire.log", was = fs.existsSync(logf) ? fs.readFileSync(logf, "utf8") : null, E = "[data-name=events]";
+    const ev = (d, t) => `2026-02-${d} ${t}:00 limit: alice (50.0 ГБ)\n`;
+    const rows = async (n) => { await page.waitForFunction(([e, k]) => document.querySelectorAll(e + " .feed > *").length === k, [E, n], { timeout: T(5000) })
+      .catch(async () => { throw new Error(`строк ${await page.locator(E + " .feed > *").count()}, ждали ${n}`); }); };
+    try {
+      fs.writeFileSync(logf, ["01", "02", "03", "04", "05", "06"].map((d) => ev(d, "10:00")).join(""));
+      await page.waitForTimeout(CACHE_WAIT);
+      await page.evaluate(() => { localStorage.removeItem("awg-events-cut"); S.evOpen = false; });
+      await nav("/", E + " .feed > *");
+      await rows(2);
+      const h2 = await page.evaluate((e) => document.querySelector(e).offsetHeight, E);
+      await page.click(E + " >> text=ещё 2");
+      await rows(4);
+      await page.click(E + " >> text=очистить");
+      await rows(0);
+      await page.waitForSelector(E + " >> text=Новых событий нет");
+      await page.waitForTimeout(400);
+      const h0 = await page.evaluate((e) => document.querySelector(e).offsetHeight, E);
+      if (h0 >= h2) throw new Error(`после очистки блок не уменьшился: ${h2} → ${h0}`);
+      if (fs.readFileSync(logf, "utf8").split("\n").length !== 7) throw new Error("журнал на сервере изменился");
+      // Пришло новое в ту же минуту, что и последнее прежнее, — видно только его
+      fs.appendFileSync(logf, ev("06", "10:00"));
+      await page.waitForTimeout(CACHE_WAIT);
+      await nav("/", E);
+      await rows(1);
+      await page.click(E + " >> text=очистить");
+      await page.click(E + " >> text=вернуть");
+      await rows(2);
+    } finally {
+      await page.evaluate(() => { localStorage.removeItem("awg-events-cut"); S.evOpen = false; });
+      if (was == null) fs.unlinkSync(logf); else fs.writeFileSync(logf, was);
+      await page.waitForTimeout(CACHE_WAIT);
+    }
+  });
   await step("список", async () => { await nav("/clients", "[data-name]"); await page.waitForSelector(".head h1 >> text=Клиенты"); await shot("02-clients"); });
   await step("поиск", async () => {
     await page.fill("input[type=search]", "анн");
@@ -430,7 +479,7 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
   await step("пустые графики: уход указателя не вызывает ошибку", async () => {
     const before = errors.length;
     await page.evaluate(() => {
-      for (const box of [barChart([]), lineChart({ days: [], rx: [], tx: [] })]) {
+      for (const box of [lineChart({ days: [], rx: [], tx: [] })]) {
         box.querySelector("svg").dispatchEvent(new Event("pointerleave"));
       }
     });
@@ -635,7 +684,7 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
     if (await page.$("[data-name=mim-quic] .sub.warn")) throw new Error("предупреждение при «Только I1»");
     const gap = await page.evaluate(() => {
       const card = document.querySelector("[data-name=mim-quic]").closest(".card"), ch = card.previousElementSibling;
-      return ch && ch.matches(".chips") ? Math.round(card.getBoundingClientRect().top - ch.getBoundingClientRect().bottom) : -1;
+      return ch && ch.matches(".chips") ? Math.round((card.getBoundingClientRect().top - ch.getBoundingClientRect().bottom) / zoomRect()) : -1;
     });
     if (gap < 10) throw new Error("чипы уровня впритык к списку: " + gap);
     await shot("09-mimicry");
@@ -1609,6 +1658,14 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
     const grid = () => page.evaluate(() => document.body.classList.contains("grid-bg"));
     if (await grid()) throw new Error("клетка на фоне включена по умолчанию");
     await page.click(".top button[aria-label='Тема']");
+    // По умолчанию 75 %; окно при масштабе — во всю ширину телефона, без щели сбоку
+    const z0 = await page.evaluate(() => [document.documentElement.style.zoom, innerWidth, Math.round(document.querySelector(".drawer.on").getBoundingClientRect().width)]);
+    if (z0[0] !== "0.75" || (z0[1] <= 460 && Math.abs(z0[1] - z0[2]) > 1)) throw new Error("масштаб по умолчанию или ширина окна: " + z0);
+    // Прежние 100 %, сохранённые вместе с темой, один раз сменяются на 75; выбранные заново — остаются
+    const mig = await page.evaluate(() => { const k = "awg-look", was = localStorage.getItem(k), z = (v) => { localStorage.setItem(k, JSON.stringify(v)); return loadLook().zoom; };
+      const r = [z({ skin: "toolza", zoom: 100 }), z({ skin: "toolza", zoom: 100, zv: 1 }), z({ skin: "toolza", zoom: 90 })];
+      if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); return r; });
+    if (mig.join() !== "75,100,90") throw new Error("сохранённый масштаб: " + mig);
     await page.click(".drawer.on .tg[aria-label='Клетка на фоне']");
     await page.waitForSelector(".drawer.on .tg[aria-checked=true] .switch.on");
     if (!await grid()) throw new Error("клетка не включилась");
@@ -1635,9 +1692,85 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
     await page.click(".drawer.on button:has-text('Сбросить')");
     await page.click(".drawer.on button:has-text('Готово')");
     const reset = await look();
-    if (reset[0] !== "" || reset[1] !== "" || reset[2] !== "16px" || await grid()) throw new Error("сброс не сработал: " + reset);
+    if (reset[0] !== "" || reset[1] !== "0.75" || reset[2] !== "16px" || await grid()) throw new Error("сброс не сработал: " + reset);
     const [logo0, fav0] = await tz();
     if (logo0 !== await page.evaluate(() => TZ_ICON) || fav0 !== logo0) throw new Error("после сброса знак не исходный");
+  });
+
+  await step("тема: флаг страны полотном на «Обзоре», яркость, потолок масштаба", async () => {
+    await nav("/", ".head h1");
+    const cloth = () => page.evaluate(() => { const c = document.querySelector("#cloth canvas"), H = document.documentElement;
+      return { on: H.classList.contains("cloth"), fo: H.style.getPropertyValue("--fo"), mode: themeNow(), wide: H.scrollWidth <= H.clientWidth,
+        fits: !c || Math.abs(c.getBoundingClientRect().bottom - document.querySelector(".head .day").getBoundingClientRect().bottom) < 12 }; });
+    // Сумма точек у правого края — там сам флаг; 0 — холст пуст
+    const ink = () => page.evaluate(() => { const c = document.querySelector("#cloth canvas"); if (!c || !c.width) return 0;
+      return c.getContext("2d").getImageData(c.width >> 1, 0, c.width >> 1, c.height).data.reduce((s, x, i) => (s * 31 + x * (i % 251 + 1)) % 1e9, 0); });
+    const drawn = async (what) => { for (let i = 0; i < 50; i++) { if (await ink()) return; await page.waitForTimeout(100); } throw new Error("полотно не нарисовано: " + what); };
+    const bright = ".drawer.on input[aria-label='Яркость флага']", own = { dark: "0.3", light: "0.6" };
+    const open = () => page.click(".top button[aria-label='Тема']");
+    const set = (sel, v) => page.$eval(sel, (r, v) => { r.value = v; r.dispatchEvent(new Event("input")); }, v);
+    if (profile === "none") {
+      if ((await cloth()).on) throw new Error("страна не известна, а полотно есть");
+      await open(); await page.waitForSelector(".drawer.on >> text=Страна сервера не определена");
+    } else {
+      await drawn("без WebGL");
+      const a = await cloth();
+      if (!a.on || a.fo !== own[a.mode] || !a.fits || !a.wide) throw new Error("полотно по умолчанию: " + JSON.stringify(a));
+      // «· обновляю…» у даты рисунок не сдвигает: холст остаётся прежним
+      const same = await page.evaluate(async () => { const c = document.querySelector("#cloth canvas"), e = document.querySelector(".head .eyebrow"), was = e.textContent, base = was.split(" · обновляю")[0];
+        e.textContent = base; cloth.plan(); await Promise.resolve(); await Promise.resolve(); const a = document.querySelector("#cloth canvas");
+        e.textContent = base + " · обновляю… данные 3 ч назад"; cloth.plan(); await Promise.resolve(); await Promise.resolve();
+        const b = document.querySelector("#cloth canvas"); e.textContent = was; return a === b && !!c; });
+      if (!same) throw new Error("флаг прыгает, пока «Обзор» обновляется");
+      // Волна: кадры разные, а система просит меньше движения — один и тот же
+      await page.evaluate(() => sessionStorage.setItem("gl", "1"));
+      const reload = async () => { await page.reload({ waitUntil: "domcontentloaded" }); await page.waitForSelector(".head h1"); await drawn("WebGL"); };
+      await reload();
+      // Медленной машине (кадр дольше 64 мс) панель сама останавливает флаг: под нагрузкой он живёт
+      // лишь первые кадры — поэтому кадры сверяются в самой странице и сразу, до трёх заходов
+      const alive = () => page.evaluate(() => new Promise((ok) => { const t0 = performance.now(); let was = 0;
+        const look = () => { const c = document.querySelector("#cloth canvas"), n = c && c.width ? c.getContext("2d").getImageData(c.width >> 1, 0, c.width >> 1, c.height).data.reduce((s, x, i) => (s * 31 + x * (i % 251 + 1)) % 1e9, 0) : 0;
+          if (was && n && n !== was) ok(true); else if (performance.now() - t0 > 2500) ok(false); else { was = n || was; requestAnimationFrame(look); } };
+        look(); }));
+      let moved = await alive();
+      for (let i = 0; i < 2 && !moved; i++) { await page.reload({ waitUntil: "domcontentloaded" }); await page.waitForSelector(".head h1"); moved = await alive(); }
+      if (!moved) throw new Error("полотно не движется");
+      await drawn("WebGL после движения");
+      await shot("01c-cloth");
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await reload();
+      const s0 = await ink(); await page.waitForTimeout(400);
+      const calm = await ink() === s0;
+      await page.emulateMedia({ reducedMotion: null });
+      await page.evaluate(() => sessionStorage.removeItem("gl"));
+      await page.reload({ waitUntil: "domcontentloaded" }); await page.waitForSelector(".head h1"); await drawn("после возврата");
+      if (!calm) throw new Error("при «меньше движения» полотно колышется");
+      // Своя яркость у каждой темы; 0 — без флага
+      await open(); await page.waitForSelector("[data-name=cloth-prev] canvas");
+      await set(bright, "50");
+      if ((await cloth()).fo !== "0.5") throw new Error("яркость не меняется ползунком");
+      const other = a.mode === "dark" ? "light" : "dark";
+      await page.click(`.drawer.on .even3 button:has-text('${other === "light" ? "Светлая" : "Тёмная"}')`);
+      await page.waitForFunction((m) => themeNow() === m, other, { timeout: T(3000) });
+      if ((await cloth()).fo !== own[other]) throw new Error("у другой темы не своя яркость: " + (await cloth()).fo);
+      await shot("01d-cloth-other");
+      await set(bright, "0");
+      await page.waitForFunction(() => !document.documentElement.classList.contains("cloth"), null, { timeout: T(3000) }).catch(() => { throw new Error("0 % — а флаг остался"); });
+      await page.evaluate(() => { LOOK.mode = LOOK_DEF.mode; applyLook(true); });
+    }
+    // Телефон — от 75 до 100 %: больший масштаб, сохранённый на ПК, здесь не применяется
+    const z = await page.$eval(".drawer.on input[aria-label='Масштаб']", (r) => [r.min, r.max]);
+    if (z.join() !== "75,100") throw new Error("масштаб на телефоне: " + z);
+    const big = await page.evaluate(() => { const was = LOOK.zoom; LOOK.zoom = 130; applyLook(); const v = document.documentElement.style.zoom; LOOK.zoom = was; applyLook(); return v; });
+    if (big !== "") throw new Error("на телефоне применился масштаб ПК: " + big);
+    await page.click(".drawer.on button:has-text('Сбросить')");
+    await page.click(".drawer.on button:has-text('Готово')");
+    if (profile !== "none") {
+      const c = await cloth();
+      if (c.fo !== own[c.mode] || !c.on) throw new Error("сброс не вернул яркость: " + JSON.stringify(c));
+      await nav("/clients", "#app h1");
+      await page.waitForFunction(() => !document.documentElement.classList.contains("cloth"), null, { timeout: T(3000) }).catch(() => { throw new Error("полотно видно не на «Обзоре»"); });
+    }
   });
 
   await step("«Ещё»: остальные разделы снизу", async () => {
@@ -1701,20 +1834,90 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
 
   // ── Диагностика ──
   section("diag");
-  await step("обзор: трафик за 14 дней — по клиентам и линией", async () => {
-    await nav("/", "[data-name=traffic] .chart");
-    await page.waitForSelector("[data-name=traffic] .chips button.on >> text=Все");
-    if (await page.locator("[data-name=traffic] .chart .bar").count() !== 2) throw new Error("«Все»: ждали столбцы двух клиентов");
-    const cap = await page.textContent("[data-name=traffic] .chart .cap");
-    if (!cap.startsWith("alice")) throw new Error("первым — клиент с наибольшим трафиком: " + cap);
+  await step("обзор: трафик за 14 дней — линией, чей — из списка, выбор запоминается", async () => {
+    const T = "[data-name=traffic]", P = "[data-name=traffic-pick]";
+    await nav("/", T + " .chart.line path.ln");
+    const all = await page.textContent(T + " .tfpick");
+    if (!/Все клиенты/.test(all) || !/больше всех alice, \d+%/.test(all)) throw new Error("подпись выбора: " + all);
+    if (await page.locator(T + " .tfall").count()) throw new Error("сбросить нечего, а крестик есть");
     await shot("01b-traffic-clients");
-    await page.click("[data-name=traffic] .chips button >> text=bob");
-    await page.waitForSelector("[data-name=traffic] .chart.line path.ln");
-    await nav("/", "[data-name=traffic] .chart.line");
-    if (!(await page.textContent("[data-name=traffic] .chips button.on")).includes("bob")) throw new Error("выбор клиента не запомнился");
+    await page.click(T + " .tfpick");
+    await page.waitForSelector(P);
+    const rows = await page.locator(P + " .tfrow b").allTextContents();
+    if (rows.join() !== "Все клиенты,alice,bob") throw new Error("в списке: " + rows.join());
+    if (await page.locator(P + " input").count()) throw new Error("два клиента, а поиск есть");
+    await page.click(P + " .tfrow >> text=bob");
+    await page.waitForSelector(P, { state: "detached" });
+    await page.waitForSelector(T + " .tfpick b >> text=bob");
+    await nav("/", T + " .chart.line path.ln");
+    if (!(await page.textContent(T + " .tfpick b")).includes("bob")) throw new Error("выбор клиента не запомнился");
     await shot("01c-traffic-client");
-    await page.click("[data-name=traffic] .chips button >> text=Все");
-    await page.waitForSelector("[data-name=traffic] .chart .bar");
+    await page.click(T + " .tfall");
+    await page.waitForSelector(T + " .tfpick b >> text=Все клиенты");
+    // Сорок клиентов: список с поиском, а на «Обзоре» — по-прежнему одна кнопка
+    const many = await page.evaluate(() => {
+      const list = Array.from({ length: 40 }, (_, i) => ({ name: "user-" + (i + 1), rx: 1e9 * (40 - i), tx: 1e7 })), got = [];
+      trafficPick(list, "", 9e11, (n) => got.push(n)); window.__pick = got;
+      return document.querySelectorAll("[data-name=traffic-pick] .tfrow").length;
+    });
+    if (many !== 41) throw new Error("строк в списке " + many + ", ждали 41");
+    await page.fill(P + " input", "USER-39");
+    if (await page.locator(P + " .tfrow").count() !== 1) throw new Error("поиск не сузил список");
+    await page.fill(P + " input", "нет такого");
+    await page.waitForSelector(P + " >> text=Такого клиента нет");
+    await page.fill(P + " input", "user-39");
+    await page.click(P + " .tfrow");
+    await page.waitForSelector(P, { state: "detached" });
+    if ((await page.evaluate(() => window.__pick)).join() !== "user-39") throw new Error("выбран не тот клиент");
+  });
+  await step("обзор: период трафика — от 7 дней до 6 месяцев, по неделям, выбор запоминается", async () => {
+    const T = "[data-name=traffic]", total = () => page.textContent(T + " header b");
+    const pick = async (n) => {
+      await page.click(`${T} .kpills button[data-days="${n}"]`);
+      await page.waitForSelector(`${T} .kpills button.on[data-days="${n}"]`);
+      await page.waitForSelector(T + " [aria-busy]", { state: "detached" });
+      await page.waitForSelector(T + " .chart");
+    };
+    // Перезагрузка, а не возврат с другого экрана: там сперва стоит прежний обзор, а в свежем
+    // график может опоздать — между ними его нет вовсе. nav дождётся свежего, остаётся график
+    const home = async () => { await nav("/", T); await page.waitForSelector(T + " .chart"); };
+    await home();
+    if (await page.locator(T + " .kpills button").count() !== 5) throw new Error("периодов не пять");
+    if (await page.getAttribute(T + " .kpills button.on", "data-days") !== "14") throw new Error("по умолчанию не 14 дней");
+    const t14 = await total();
+    await pick(182);
+    const all6 = await total();
+    if (all6 === t14) throw new Error("за полгода столько же, сколько за 14 дней: " + t14);
+    await page.waitForSelector(T + " [data-name=since] >> text=Данные с");
+    await shot("01d-traffic-6m");
+    await page.click(T + " .tfpick");
+    await page.click("[data-name=traffic-pick] .tfrow >> text=alice");
+    await page.waitForSelector(T + " .tfpick b >> text=alice");
+    await page.waitForSelector(T + " [aria-busy]", { state: "detached" });
+    if (await total() === all6) throw new Error("выбран один клиент, а итог — по всем");
+    const week = async () => ({ n: await page.locator(T + " .chart .hit").count(), cap: await page.textContent(T + " .chart .cap") });
+    let w = await week();
+    if (w.n !== 26 || !/^\d\d\.\d\d–\d\d\.\d\d · /.test(w.cap)) throw new Error("6 месяцев — не 26 недель: " + JSON.stringify(w));
+    await pick(91);
+    await page.waitForFunction((s) => document.querySelectorAll(s + " .chart .hit").length === 13, T);
+    if (await page.locator(T + " [data-name=since]").count()) throw new Error("три месяца заполнены, а пометка есть");
+    await shot("01e-traffic-3m");
+    await home();
+    if (await page.getAttribute(T + " .kpills button.on", "data-days") !== "91") throw new Error("период не запомнился");
+    await pick(7);
+    await page.waitForFunction((s) => document.querySelectorAll(s + " .chart .hit").length === 7, T);
+    await page.click(T + " .tfall");
+    await pick(14);
+    if (await total() !== t14) throw new Error("вернулись на 14 дней, а итог другой");
+  });
+  await step("карточка клиента: период графика", async () => {
+    await nav("/client/alice", ".kpills button.on[data-days='30']");
+    await page.waitForFunction(() => document.querySelectorAll(".chart .hit").length === 30);
+    await page.click(".kpills button[data-days='182']");
+    await page.waitForFunction(() => document.querySelectorAll(".chart .hit").length === 26);
+    await shot("01f-client-6m");
+    await page.click(".kpills button[data-days='30']");
+    await page.waitForFunction(() => document.querySelectorAll(".chart .hit").length === 30);
   });
   await step("обзор: опоздавший график дорисовывается без новых запросов сводки и клиентов", async () => {
     await nav("/clients", "[data-name]");
@@ -1967,7 +2170,7 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
   await step("обновление: счётчик установок — по умолчанию включён, выключается и включается, состояние в awg2", async () => {
     const row = ".card.item:has-text('Счётчик установок')";
     await nav("/update", row + " .switch.on");
-    await page.waitForSelector(row + " >> text=только канал и версия");
+    await page.waitForSelector(row + " >> text=только канал, версия и месяц");
     await page.click(row);
     await toastSeen("Счётчик установок выключен");
     await nav("/update", row + " .switch");
@@ -1990,6 +2193,8 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
     await page.waitForSelector(".chlog b >> text=Новое");
     await page.waitForSelector(".chlog code >> text=сборка");
     await page.waitForSelector(".chlog li >> text=со второй строкой");
+    await page.waitForSelector(".chlog h4 >> text=Туннели");
+    if (/#|---/.test(await page.textContent(".chlog"))) throw new Error("в списке изменений видна разметка: " + await page.textContent(".chlog"));
     if (await page.locator(".chlog-v >> text=v1.1.1").count()) throw new Error("в списке изменений — уже установленная версия");
     await shot("48-update-available");
   });
@@ -2011,8 +2216,8 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
     });
     try {
       await page.click("[data-name=update-go]");
-      // По умолчанию — кольцо; тонкой шкалы у «Обновить» нет
-      await page.waitForSelector("[data-name=upd-anim].ua--ring");
+      // По умолчанию — логотип; тонкой шкалы у «Обновить» нет
+      await page.waitForSelector("[data-name=upd-anim].ua--line");
       if (await page.$(".jobhead .jbar")) throw new Error("у «Обновить» и анимация, и шкала");
       await page.waitForFunction(() => +document.querySelector("[data-name=upd-anim]").getAttribute("aria-valuenow") >= 45, null, { timeout: T(15000) });
       await page.waitForSelector("[data-name=upd-anim].wait", { timeout: T(15000) });
@@ -2022,12 +2227,15 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
       await shot("48a-update-wait");
       await page.waitForSelector("[data-name=upd-anim].done[aria-valuenow='100']", { timeout: T(15000) });
       if (await page.$("[data-name=upd-anim].wait")) throw new Error("связь вернулась, а «жду связь» осталось");
-      // Конфетти по умолчанию — и у кольца
-      await page.waitForSelector("[data-name=upd-anim] .ua-conf i", { state: "attached" });
-      // Галочка — внутри кольца, а не во весь экран; процент — один (в анимации), в строке — только время
-      const geo = await page.evaluate(() => { const r = (s) => document.querySelector(s).getBoundingClientRect();
-        return { ic: r("[data-name=upd-anim] .ua-n svg").width, ring: r("[data-name=upd-anim] .ua-ring > svg").width }; });
-      if (!(geo.ic > 0 && geo.ic < geo.ring / 3)) throw new Error("галочка не по размеру: " + JSON.stringify(geo));
+      // Конфетти по умолчанию: холст поверх экрана, нажатий не ловит и сам уходит
+      const conf = await page.waitForSelector("body > canvas.fest:not(#ny-snow)", { state: "attached", timeout: T(5000) });
+      if (await conf.evaluate((c) => getComputedStyle(c).pointerEvents) !== "none") throw new Error("конфетти перехватывают нажатия");
+      // Знак налит целиком, полоса полная, процента нет, версия — в плашке вместо шагов
+      await page.waitForTimeout(900);
+      const geo = await page.evaluate(() => { const q = (s) => document.querySelector("[data-name=upd-anim] " + s), r = (s) => q(s).getBoundingClientRect(), o = (s) => +getComputedStyle(q(s)).opacity;
+        return { bar: r(".ua-bar i").width / r(".ua-bar").width, ink: parseFloat((q(".ua-ink").style.webkitMaskSize || q(".ua-ink").style.maskSize).split(" ")[1]), n: r(".ua-n").width, steps: o(".ua-steps"), chip: o(".ua-chip"), text: q(".ua-chip").textContent }; });
+      if (geo.bar < 0.99 || !(geo.ink >= 100) || geo.n > 0 || geo.steps > 0.05 || geo.chip < 0.95 || !geo.text.includes(ver)) throw new Error("конец обновления: " + JSON.stringify(geo));
+      await page.waitForSelector("body > canvas.fest:not(#ny-snow)", { state: "detached", timeout: T(9000) });
       await page.waitForFunction(() => /^[^%]*\d+\s*с$/.test(document.querySelector(".jobhead .jt").textContent.trim()), null, { timeout: T(5000) })
         .catch(async () => { throw new Error("строка времени: " + await page.textContent(".jobhead .jt")); });
       await shot("48a-update-done");
@@ -2041,24 +2249,46 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
     if (JSON.stringify(r) !== "[[30,75],[0,5],[45,52],[96,100]]") throw new Error("этапы обновления: " + JSON.stringify(r));
     await nav("/update", "text=Канал");
   });
-  await step("тема: анимация обновления — кольцо, конвейер или волна, с предпросмотром", async () => {
+  await step("тема: анимация обновления — логотип, кольцо или капля, с предпросмотром", async () => {
     await page.click(".top button[aria-label='Тема']");
     const pick = ".drawer.on [data-name=upd-anim-pick]";
-    await page.waitForSelector(pick + " button[data-v=ring].on");
-    await page.waitForSelector(".drawer.on .ua-prev .ua--ring");
+    await page.waitForSelector(pick + " button[data-v=line].on");
+    await page.waitForSelector(".drawer.on .ua-prev .ua--line");
+    // Прежнее «кольцо по умолчанию» из старых настроек — логотип; выбранное теперь — остаётся
+    const old = await page.evaluate(() => { const k = "awg-look", was = localStorage.getItem(k), r = [{ upd: "ring" }, { upd: "ring", uv: 1 }, { upd: "wave" }].map((v) => { localStorage.setItem(k, JSON.stringify(v)); return loadLook().upd; });
+      if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); return r.join(); });
+    if (old !== "line,ring,wave") throw new Error("вид из старых настроек: " + old);
     await page.click(pick + " button[data-v=wave]");
     await page.waitForSelector(".drawer.on .ua-prev .ua--wave");
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("awg-look") || "{}").upd);
     if (saved !== "wave") throw new Error("выбор не запомнился: " + saved);
     await page.click(pick + " button[data-v=line]");
     await page.waitForSelector(".drawer.on .ua-prev .ua--line");
-    // Конвейер с 0%: точка — на первом кружке, а не левее его, ещё до первого кадра
-    const off = await page.evaluate(() => {
-      const a = updAnim("line"); document.body.append(a.el);
-      const c = (s) => { const r = a.el.querySelector(s).getBoundingClientRect(); return r.left + r.width / 2; };
-      const d = Math.abs(c(".ua-tok") - c(".ua-st")); a.el.remove(); return d;
+    // Кольцо: галочка — внутри, процента под ней не видно
+    const ck = await page.evaluate(async () => { const a = updAnim("ring"); document.body.append(a.el); a.finish(true, "v1"); await new Promise((ok) => setTimeout(ok, 1900)); const q = (s) => a.el.querySelector(s);
+      const r = { ic: q(".ua-ck").getBoundingClientRect().width / q(".ua-ring > svg").getBoundingClientRect().width, ck: +getComputedStyle(q(".ua-ck")).opacity, n: +getComputedStyle(q(".ua-n")).opacity }; a.el.remove(); return r; });
+    if (!(ck.ic > 0 && ck.ic < 0.5) || ck.ck !== 1 || ck.n > 0.05) throw new Error("галочка в кольце: " + JSON.stringify(ck));
+    // Все три вида: 0% сразу, до первого кадра; ошибка — красная и без «готово»; после конца — плашка с версией
+    const kinds = await page.evaluate(async () => {
+      const bad = [], box = document.createElement("div"); document.body.append(box);
+      const wait = (ms) => new Promise((ok) => setTimeout(ok, ms)), acc = getComputedStyle(document.documentElement).getPropertyValue("--red").trim();
+      for (const k of ["ring", "line", "wave"]) {
+        const a = updAnim(k), e = updAnim(k), el = a.el, st = () => el.querySelectorAll(".ua-step.ok").length; box.append(el, e.el);
+        const pct = () => (k === "wave" ? "" : [...el.querySelectorAll(".ua-n .dg > i:last-child")].map((x) => x.textContent).join(""));
+        if (el.getAttribute("aria-valuenow") !== "0" || (k !== "wave" && pct() !== "0%") || st() !== 0) bad.push(k + ": начало " + pct() + "/" + st());
+        a.set(60); e.set(30); await wait(2600);
+        const v = +el.getAttribute("aria-valuenow");
+        if (v < 45 || v > 60 || (k !== "wave" && Math.abs(parseInt(pct(), 10) - v) > 1) || st() !== 1) bad.push(k + ": 60% → " + v + ", " + pct() + ", шагов " + st());
+        if (k === "line" && Math.abs(el.querySelector(".ua-bar i").offsetWidth / el.querySelector(".ua-bar").offsetWidth * 100 - v) > 3) bad.push("line: полоса не равна проценту");
+        if (k === "wave") { const c = el.querySelector("canvas"), d = c.getContext("2d").getImageData(c.width / 2, c.height * 0.9, 1, 1).data; if (d[3] < 200) bad.push("wave: шар пуст внизу"); }
+        e.finish(false); a.finish(true, "v9.9.9"); await wait(1500);
+        if (!e.el.classList.contains("bad") || e.el.classList.contains("done") || e.el.querySelector(".ua-chip").textContent) bad.push(k + ": ошибка выглядит как готово");
+        const part = e.el.querySelector(".ua-ring, .ua-bar, .ua-ball"); if (getComputedStyle(part).getPropertyValue("--acc").trim() !== acc) bad.push(k + ": ошибка не красная");
+        if (!el.classList.contains("done") || el.getAttribute("aria-valuenow") !== "100" || st() !== 3 || !el.querySelector(".ua-chip").textContent.includes("v9.9.9")) bad.push(k + ": конец " + el.className + " " + st());
+      }
+      box.remove(); return bad;
     });
-    if (off > 2) throw new Error("точка конвейера на 0% не на первом кружке: смещение " + off);
+    if (kinds.length) throw new Error(kinds.join("; "));
     await page.click(pick + " button[data-v=ring]");
     await page.waitForSelector(".drawer.on .ua-prev .ua--ring");
     // Раздел анимации — ниже «Клетки на фоне»
@@ -2570,6 +2800,7 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
     await page.waitForSelector("h1:has-text('Сертификат на IP') + .jobhead .pill.ok", { timeout: 60000 });
     // Сервер Mini App перезапускается через секунду после выпуска — дальше идём, когда он снова на месте
     await page.waitForTimeout(3000);
+    for (let i = 0; i < 100 && !await page.request.get(base + "icons.js").then((r) => r.ok(), () => false); i++) await page.waitForTimeout(200);
   });
   await step("все разделы — в нижней панели и «Ещё»", async () => {
     await nav("/", ".head h1");
@@ -2645,6 +2876,9 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
     await page.click(".kchs .kpills button:has-text('7 дн.')");
     await page.waitForSelector(".kchs .kpills button.on:has-text('7 дн.')");
     await page.waitForFunction(() => /последние 7/.test(document.querySelector(".kchs").textContent));
+    await page.click(".kchs .kpills button:has-text('6 мес.')");
+    await page.waitForFunction(() => /последние 6 мес/.test(document.querySelector(".kchs").textContent)
+      && document.querySelectorAll(".kchs .chart .hit").length === 26);
     await shot("84-cards-chart");
     await page.keyboard.press("Escape");
     await page.click(".kline button[aria-label='Выбрать несколько']");
@@ -2707,6 +2941,7 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
       const frames = (p) => p.evaluate(() => new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok))));
       await Promise.all([["toolza", 390, 844], ["cards", 390, 844], ["toolza", 320, 640]].map(async ([skin, w, hgt]) => {
         const c = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: w, height: hgt } });
+        await c.addInitScript(noGl);
         await c.route(/telegram\.org/, (r) => r.abort());
         await c.addInitScript(({ initData, theme, skin }) => {
           const noop = () => {};
@@ -2755,20 +2990,198 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
     });
   }
 
+  // ── Плавность (fx.js): жесты и переходы. Мышь ведёт так же, как палец ──
+  section("motion");
+  const drag = async (x0, y0, x1, y1, o = {}) => {
+    const n = o.steps || 12;
+    await page.mouse.move(x0, y0); await page.mouse.down();
+    for (let i = 1; i <= n; i++) { await page.mouse.move(x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n); await page.waitForTimeout(16); }
+    if (o.hold) await page.waitForTimeout(o.hold);
+    if (o.mid) await o.mid();
+    await page.mouse.up();
+  };
+  // Панель могла перерисоваться прямо в момент замера — рамки нет, берём ещё раз
+  const mid = async (sel) => { let b = null;
+    for (let i = 0; i < 20 && !b; i++) { b = await page.locator(sel).first().boundingBox(); if (!b) await page.waitForTimeout(50); }
+    return [b.x + b.width / 2, b.y + b.height / 2, b]; };
+  // Лист доехал: три замера подряд одинаковы
+  const still = async (sel) => { let was = null, n = 0;
+    for (let i = 0; i < 80 && n < 3; i++) { const b = JSON.stringify(await page.locator(sel).boundingBox()); n = b === was ? n + 1 : 0; was = b; await page.waitForTimeout(40); } };
+  const settled = () => page.waitForFunction(() => !document.querySelector(".fxg, .fxout") && !document.getElementById("app").style.transform, null, { timeout: T(5000) });
+  await step("плавность: лист тянется за пальцем, от короткого движения возвращается, от длинного закрывается", async () => {
+    await nav("/", ".head h1");
+    await page.evaluate(() => { const w = window.Telegram.WebApp; w.isVersionAtLeast = () => true; w.__v = [];
+      w.disableVerticalSwipes = () => w.__v.push("off"); w.enableVerticalSwipes = () => w.__v.push("on"); });
+    if (!await page.evaluate(() => document.documentElement.classList.contains("fx"))) throw new Error("слой плавности не включился");
+    const box = "[data-name=server-info]";
+    await page.click(".top .cflag");
+    await page.waitForSelector(box);
+    await still(box);
+    const [x, , b] = await mid(box);
+    // Первые 8 px жест решает, лист это или список; дальше — за пальцем один к одному
+    const at = async () => (await page.locator(box).boundingBox()).y;
+    let half = 0, full = 0;
+    await page.mouse.move(x, b.y + 14); await page.mouse.down();
+    for (let i = 1; i <= 16; i++) { await page.mouse.move(x, b.y + 14 + i * 5); await page.waitForTimeout(16); if (i === 6) half = await at(); }
+    await page.waitForTimeout(160);
+    full = await at();
+    await page.mouse.up();
+    if (Math.abs(full - half - 50) > 2 || half - b.y < 15) throw new Error(`палец прошёл 50 px, лист — ${full - half} (в начале ${half - b.y})`);
+    await still(box);
+    if (Math.abs((await page.locator(box).boundingBox()).y - b.y) > 1) throw new Error("после короткого движения лист не вернулся");
+    await drag(x, b.y + 14, x, b.y + b.height * 0.8, { steps: 6 });
+    await page.waitForSelector(box, { state: "detached", timeout: T(4000) });
+    const v = await page.evaluate(() => window.Telegram.WebApp.__v.join());
+    if (v !== "off,on") throw new Error("свайп Telegram на время листа: " + v);
+  });
+  await step("плавность: переход вглубь и назад, прежний экран не остаётся, прокрутка возвращается", async () => {
+    await nav("/", ".head h1");
+    await page.click("#tabbar a >> text=Клиенты");
+    await page.waitForSelector(".head h1 >> text=Клиенты");
+    await settled();
+    if (profile === "none") return;
+    await page.waitForSelector("#app:not(.reloading) [data-name=alice]");
+    await page.evaluate(() => { location.hash = "/client/alice"; });
+    await page.waitForFunction(() => document.querySelector(".fxg"), null, { timeout: T(3000), polling: 10 });
+    await page.waitForSelector("#app:not(.reloading) .actions");
+    await settled();
+    // Заголовок ушёл под шапку — его имя встаёт в неё
+    await page.evaluate(() => window.scrollTo(0, 400));
+    await page.waitForSelector(".top.fxn .fxt >> text=alice");
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForFunction(() => !document.querySelector(".top.fxn"));
+    // От левого края вправо — назад; короткое движение возвращает экран на место
+    await drag(8, 420, 90, 424, { hold: 160 });
+    await settled();
+    if (!/#\/client\/alice$/.test(page.url())) throw new Error("короткое движение увело с экрана: " + page.url());
+    await drag(8, 420, 330, 430);
+    await page.waitForURL(/#\/clients$/);
+    await settled();
+    await page.waitForSelector(".head h1 >> text=Клиенты");
+  });
+  await step("плавность: линзу нижней панели можно вести, отпустил — раздел открыт", async () => {
+    await nav("/", ".head h1");
+    await page.waitForSelector("#tabbar .lens");
+    const a = await mid("#tabbar a >> nth=0"), t = await mid("#tabbar a >> nth=2");
+    await drag(a[0], a[1], t[0], t[1], { hold: 160, mid: async () => {
+      if (await page.locator("#tabbar a.hot").textContent() !== "Туннели") throw new Error("под линзой не «Туннели»"); } });
+    await page.waitForURL(/#\/tunnels$/);
+    await settled();
+    await page.waitForFunction(() => !document.querySelector("#tabbar a.hot") && document.querySelectorAll("#tabbar a")[2].classList.contains("on"));
+  });
+  // Круг смены темы раньше рисовал скрипт — и Chromium время от времени ронял вкладку целиком
+  await step("плавность: тема меняется кругом от кнопки, десять раз подряд вкладка жива", async () => {
+    const p = await ctx.newPage();
+    try {
+      await p.goto(base + "#/", { waitUntil: "domcontentloaded" });
+      await p.waitForSelector(".head h1");
+      await p.click(".top button[aria-label='Тема']");
+      await p.waitForSelector(".drawer.on .even3");
+      if (!await p.evaluate(() => !!document.startViewTransition)) return;
+      let round = 0;
+      for (let i = 0; i < 10; i++) {
+        const mode = i % 2 ? "light" : "dark";
+        await p.click(`.drawer.on .even3 button:has-text('${i % 2 ? "Светлая" : "Тёмная"}')`);
+        await p.waitForFunction((m) => document.documentElement.dataset.theme === m, mode, { timeout: T(4000) });
+        await p.waitForTimeout(60 + i * 40);
+        round += await p.evaluate(() => document.getAnimations().filter((a) => a.animationName === "fxround").length);
+      }
+      if (!round) throw new Error("круга нет: тема сменилась рывком");
+    } finally { await p.close().catch(() => {}); }
+  });
+  await step("телефон: точка на углу флага, «Тема» листается мимо ползунков, действия сервера помещаются", async () => {
+    const c = await browser.newContext({ viewport: { width: 360, height: 780 }, hasTouch: true, isMobile: true, ignoreHTTPSErrors: true });
+    try {
+      await c.addInitScript(noGl);
+      await c.route(/telegram\.org/, (r) => r.abort());
+      await c.addInitScript(({ initData, theme }) => {
+        const noop = () => {};
+        window.Telegram = { WebApp: { initData, colorScheme: theme, ready: noop, expand: noop, onEvent: noop, close: noop,
+          BackButton: { show: noop, hide: noop, onClick: noop }, HapticFeedback: { notificationOccurred: noop },
+          showConfirm: (t, cb) => cb(false), showAlert: noop } };
+      }, { initData, theme });
+      const p = await c.newPage(), cdp = await c.newCDPSession(p);
+      const touch = (type, x, y) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
+      await p.goto(base + "#/", { waitUntil: "domcontentloaded" });
+      await p.waitForSelector(".top .cflag .pulse");
+      for (const z of [75, 100]) {
+        const d = await p.evaluate((z) => { LOOK.zoom = z; applyLook();
+          const f = document.querySelector(".top .fbox").firstChild.getBoundingClientRect(), e = document.querySelector(".top .cflag .pulse").getBoundingClientRect();
+          return [e.left + e.width / 2 - f.right, e.top + e.height / 2 - f.bottom]; }, z);
+        if (d.some((v) => Math.abs(v) > 1.5)) throw new Error(`масштаб ${z}: точка не на углу флага, мимо на ${d}`);
+      }
+      await p.evaluate(() => { LOOK.zoom = 75; applyLook(true); });
+      await p.click(".top button[aria-label='Тема']");
+      const sel = ".drawer.on input[aria-label='Масштаб']";
+      await p.waitForSelector(sel);
+      await p.waitForTimeout(700);
+      const swipe = async (dx, dy) => {
+        const [x, y] = await p.$eval(sel, (e) => { e.scrollIntoView({ block: "center" }); const r = e.getBoundingClientRect(); return [r.left + r.width * 0.6, r.top + r.height / 2]; });
+        await touch("touchStart", x, y);
+        for (let i = 1; i <= 12; i++) { await touch("touchMove", x + dx * i / 12, y + dy * i / 12); await p.waitForTimeout(16); }
+        await touch("touchEnd"); await p.waitForTimeout(400);
+        return p.evaluate((q) => [LOOK.zoom, +document.querySelector(q).value], sel);
+      };
+      for (const dy of [140, -140]) { const v = await swipe(2, dy); if (v.join() !== "75,75") throw new Error("панель листали, а масштаб сменился: " + v); }
+      const v = await swipe(40, 3);
+      if (v[0] < 80 || v[0] !== v[1]) throw new Error("ползунок не идёт за пальцем вбок: " + v);
+      await p.evaluate(() => { LOOK.zoom = 100; applyLook(true); go("/server"); });
+      await p.waitForSelector(".ecard[data-name=awg0] .acts button");
+      const a = await p.$eval(".ecard[data-name=awg0] .acts", (e) => e.scrollWidth - e.clientWidth);
+      if (a > 0) throw new Error(`действия сервера шире карточки на ${a}px`);
+      if (/(^|\s)none(\s|$)/.test(await p.innerText("#app"))) throw new Error("на экране сервера «none»");
+    } finally { await c.close().catch(() => {}); }
+  });
+  await step("плавность: «Уменьшить движение» в системе — переходы и листы без движения", async () => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    try {
+      await nav("/", ".head h1");
+      const r = await page.evaluate(() => { location.hash = "/server"; return new Promise((ok) => setTimeout(() => ok(!!document.querySelector(".fxg")), 40)); });
+      if (r) throw new Error("экран едет, хотя движение убрано");
+      await page.waitForSelector("#app:not(.reloading) >> text=" + (profile === "none" ? "Сервер" : "Endpoint"));
+      await page.click(".top .cflag");
+      await page.waitForSelector("[data-name=server-info]");
+      await page.waitForTimeout(30);
+      if (await page.evaluate(() => document.querySelector("[data-name=server-info]").style.transform)) throw new Error("лист едет, хотя движение убрано");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("[data-name=server-info]", { state: "detached" });
+    } finally { await page.emulateMedia({ reducedMotion: null }); }
+  });
+  await step("плавность: без color-mix или без самого fx.js панель работает по-прежнему", async () => {
+    for (const how of ["старый движок", "файл не загрузился"]) {
+      const p = await ctx.newPage(), errs = [];
+      p.on("pageerror", (e) => errs.push(String(e)));
+      if (how === "старый движок") await p.addInitScript(() => { const f = CSS.supports.bind(CSS); CSS.supports = (...a) => (/color-mix/.test(a.join()) ? false : f(...a)); });
+      else await p.route(/\/fx\.js/, (r) => r.abort());
+      await p.goto(base + "#/", { waitUntil: "domcontentloaded" });
+      await p.waitForSelector(".head h1");
+      if (await p.evaluate(() => document.documentElement.classList.contains("fx"))) throw new Error(how + ": слой включён");
+      await p.click(".top .cflag");
+      await p.waitForSelector("[data-name=server-info]");
+      await p.keyboard.press("Escape");
+      await p.waitForSelector("[data-name=server-info]", { state: "detached" });
+      await p.click("#tabbar a >> text=Клиенты");
+      await p.waitForSelector(".head h1 >> text=Клиенты");
+      if (errs.length) throw new Error(how + ": " + errs.join(" | "));
+      await p.close();
+    }
+  });
+
   section("newyear");
   // Новый год — по дате устройства (часы и пояс браузера подменены: Новосибирск, UTC+7 — даты
-  // у края суток не совпадают с UTC сервера): 29.12–8.01 гирлянда, снег
-  // на карточках и приветствие; снегопад — только 31 декабря и 1 января
-  await step("Новый год: гирлянда и сугробы 29.12–8.01, снегопад в новогоднюю ночь, приветствие; /api/me несёт часовой пояс", async () => {
+  // у края суток не совпадают с UTC сервера): 29.12–8.01 сугробы
+  // на карточках, отсчёт и лёгкий снег на «Обзоре»; на всех экранах снегопад — только 31 декабря и 1 января
+  await step("Новый год: сугробы и отсчёт 29.12–8.01, снегопад в новогоднюю ночь, приветствие; /api/me несёт часовой пояс", async () => {
     const bad = [];
     for (const [when, want] of [
       [new Date("2026-12-28T23:50:00+07:00"), { on: false }],
-      [new Date("2026-12-29T00:10:00+07:00"), { on: true, snow: false, text: "С наступающим 2027!" }],
-      [new Date("2026-12-31T23:50:00+07:00"), { on: true, snow: true, text: "С наступающим 2027!" }],
+      [new Date("2026-12-29T00:10:00+07:00"), { on: true, snow: false, text: "С наступающим 2027!", left: /^дня час(а|ов)? минут[аы]?$/ }],
+      [new Date("2026-12-31T23:50:00+07:00"), { on: true, snow: true, text: "С наступающим 2027!", left: /^часов минут секунд$/ }],
       [new Date("2027-01-01T00:30:00+07:00"), { on: true, snow: true, text: "С Новым 2027 годом!" }],
       [new Date("2027-01-08T23:50:00+07:00"), { on: true, snow: false, text: "С Новым 2027 годом!" }],
       [new Date("2027-01-09T00:05:00+07:00"), { on: false }]]) {
       const c = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 }, timezoneId: "Asia/Novosibirsk" });
+      await c.addInitScript(noGl);
       await c.clock.setFixedTime(when);
       await c.route(/telegram\.org/, (r) => r.abort());
       await c.addInitScript(({ initData, theme }) => {
@@ -2786,17 +3199,44 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
       await p.waitForSelector(".head h1");
       await p.waitForTimeout(300);
       const got = await p.evaluate(() => {
-        const card = document.querySelector("#app > .ny-card");
-        const kp = document.querySelector("#app > .kpis");
+        const card = document.querySelector("#app > .ny-card"), kp = document.querySelector("#app > .kpis"), caps = [...document.querySelectorAll("#app > .ny-caps svg")];
+        // Сугроб лежит ровно на верхнем крае плиток
+        const kr = kp && kp.getBoundingClientRect(), cap = !!kp && caps.some((c) => { const q = c.getBoundingClientRect(); return Math.abs(q.left - kr.left) < 1.5 && Math.abs(q.top - kr.top) < 1.5 && c.querySelector("path[d]"); });
         return { on: document.documentElement.classList.contains("ny-on"),
-          garland: document.querySelectorAll(".top .ny-garland i").length, snow: !!document.getElementById("ny-snow"),
-          text: card ? card.textContent : "", cap: kp ? getComputedStyle(kp).backgroundImage : "" };
+          snow: !!document.getElementById("ny-snow"),
+          text: card ? card.textContent : "", cap, caps: caps.length,
+          left: [...document.querySelectorAll(".ny-row .ny-u > span")].map((x) => x.textContent).join(" "), salute: document.querySelectorAll(".ny-night").length };
       });
       const tag = when.toLocaleString("ru-RU", { timeZone: "Asia/Novosibirsk" });
-      if (got.on !== want.on || (got.garland > 0) !== want.on) bad.push(`${tag}: оформление ${JSON.stringify(got)}`);
-      if (want.on && got.snow !== want.snow) bad.push(`${tag}: снегопад ${got.snow}, ждали ${want.snow}`);
+      if (got.on !== want.on) bad.push(`${tag}: оформление ${JSON.stringify(got)}`);
+      if (got.snow !== want.on) bad.push(`${tag}: снег на «Обзоре» ${got.snow}, ждали ${want.on}`);
+      if (want.left != null && !want.left.test(got.left)) bad.push(`${tag}: отсчёт «${got.left}»`);
       if (want.on ? !got.text.includes(want.text) || !got.text.includes("Спасибо, что ты с Тулзой") : got.text) bad.push(`${tag}: приветствие «${got.text}»`);
-      if (want.on !== /svg/.test(got.cap)) bad.push(`${tag}: снег на карточках ${got.cap.slice(0, 40)}`);
+      if (want.on !== got.cap || (!want.on && got.caps)) bad.push(`${tag}: снег на карточках ${got.cap}, сугробов ${got.caps}`);
+      // Салют сам — только в новом году и один раз на год
+      if (want.on) {
+        const auto = /С Новым/.test(want.text), sal = () => p.waitForSelector(".ny-night", { state: "attached", timeout: T(auto ? 4000 : 900) }).then(() => true, () => false);
+        if (await sal() !== auto) bad.push(`${tag}: салют сам — ${!auto}`);
+        if (auto) {
+          await p.waitForTimeout(400); await p.mouse.click(200, 5);       // касание гасит
+          await p.waitForSelector(".ny-night", { state: "detached", timeout: T(6000) }).catch(() => bad.push(`${tag}: салют не погас от касания`));
+          await p.reload({ waitUntil: "domcontentloaded" }); await p.waitForSelector("#app > .ny-card"); await p.waitForTimeout(1200);
+          if (await p.$(".ny-night")) bad.push(`${tag}: салют повторился после перезагрузки`);
+        }
+        // Кнопка «Салют»: до полуночи 1 января не нажимается, дальше — до 8 января
+        const dis = await p.isDisabled(".ny-card .ny-go");
+        if (dis === auto) bad.push(`${tag}: кнопка «Салют» ${dis ? "не " : ""}нажимается`);
+        await p.click(".ny-card .ny-go", { force: true });
+        const fired = await p.waitForSelector(".ny-night.on", { timeout: T(auto ? 3000 : 700) }).then(() => true, () => false);
+        if (fired !== auto) bad.push(`${tag}: салют по кнопке — ${fired}`);
+        if (fired) await p.waitForSelector(".ny-night", { state: "detached", timeout: T(20000) }).catch(() => bad.push(`${tag}: салют не закончился`));
+      }
+      // Обычный день праздников: снег только на «Обзоре», на других экранах — сугробы без снегопада
+      if (want.on && !want.snow) {
+        await p.evaluate(() => { location.hash = "/server"; });
+        await p.waitForSelector("text=Endpoint");
+        await p.waitForFunction(() => !document.getElementById("ny-snow"), null, { timeout: T(4000) }).catch(() => bad.push(`${tag}: снег идёт на «Сервере»`));
+      }
       if (!me.some((b) => b.includes('"tz":"Asia/Novosibirsk"'))) bad.push(`${tag}: /api/me без часового пояса: ${me.join(" | ")}`);
       // Снегопад не мешает нажатиям: «Проверить» нажимается сквозь снег
       if (want.snow) {
@@ -2804,8 +3244,7 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
         await p.waitForURL(/#\/diag$/).catch(() => bad.push(`${tag}: сквозь снег кнопка не нажалась`));
         await p.evaluate(() => { location.hash = "/server"; });
         await p.waitForSelector("text=Endpoint");
-        if (!await p.evaluate(() => document.querySelectorAll(".top .ny-garland").length === 1 && !!document.getElementById("ny-snow")
-          && document.querySelectorAll("#ny-snow").length === 1)) bad.push(`${tag}: при переходе гирлянда или снег задвоились`);
+        if (!await p.evaluate(() => document.querySelectorAll("#ny-snow").length === 1 && document.querySelectorAll("#app > .ny-caps").length === 1)) bad.push(`${tag}: при переходе снег или сугробы задвоились`);
       }
       await c.close();
     }
@@ -2813,6 +3252,7 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
     // включил заранее — украшения уже сейчас; выбор — до 9 января, потом снова само
     const tgl = async (when, want) => {
       const c = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 } });
+      await c.addInitScript(noGl);
       await c.clock.setFixedTime(when);
       await c.route(/telegram\.org/, (r) => r.abort());
       await c.addInitScript(({ initData, theme }) => {
@@ -2827,7 +3267,7 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
       await p.goto(base + "#/", { waitUntil: "domcontentloaded" });
       await p.waitForSelector(".head h1");
       const state = () => p.evaluate(() => ({ on: document.documentElement.classList.contains("ny-on"),
-        garland: !!document.querySelector(".top .ny-garland"), card: !!document.querySelector("#app > .ny-card") }));
+        card: !!document.querySelector("#app > .ny-card") }));
       const s0 = await state();
       await p.click(".top button[aria-label='Тема']");
       await p.waitForSelector(".drawer.on .tg[aria-label='Новогоднее настроение']");
@@ -2845,11 +3285,24 @@ const T = (ms) => ms * (Number(process.env.AWG_PANEL_SLOW) || 2);
       return { s0, sw0, s1, s2, until };
     };
     const off = await tgl(new Date("2026-12-30T12:00:00"), false);
-    if (!off.s0.on || off.sw0 !== "true" || off.s1.on || off.s1.garland || off.s1.card || off.s2.on || off.s2.card
+    if (!off.s0.on || off.sw0 !== "true" || off.s1.on || off.s1.card || off.s2.on || off.s2.card
       || off.until !== new Date(2027, 0, 9).getTime()) bad.push("тумблер выкл 30.12: " + JSON.stringify(off));
     const on = await tgl(new Date("2026-12-02T12:00:00"), true);
-    if (on.s0.on || on.sw0 !== "false" || !on.s1.on || !on.s1.garland || !on.s1.card || !on.s2.on || !on.s2.card)
+    if (on.s0.on || on.sw0 !== "false" || !on.s1.on || !on.s1.card || !on.s2.on || !on.s2.card)
       bad.push("тумблер вкл 2.12: " + JSON.stringify(on));
+    // «Меньше движения»: сугробы и отсчёт — на месте, холстов и кнопки «Салют» нет
+    {
+      const c = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 }, reducedMotion: "reduce", timezoneId: "Asia/Novosibirsk" });
+      await c.addInitScript(noGl); await c.clock.setFixedTime(new Date("2026-12-31T20:00:00+07:00")); await c.route(/telegram\.org/, (r) => r.abort());
+      await c.addInitScript(({ initData, theme }) => { const noop = () => {};
+        window.Telegram = { WebApp: { initData, colorScheme: theme, ready: noop, expand: noop, onEvent: noop, close: noop,
+          BackButton: { show: noop, hide: noop, onClick: noop }, HapticFeedback: { notificationOccurred: noop }, showConfirm: (t, cb) => cb(false), showAlert: noop } }; }, { initData, theme });
+      const p = await c.newPage(); p.on("pageerror", (e) => bad.push(`меньше движения: ${e}`));
+      await p.goto(base + "#/", { waitUntil: "domcontentloaded" }); await p.waitForSelector("#app > .ny-card"); await p.waitForTimeout(400);
+      const q = await p.evaluate(() => ({ caps: document.querySelectorAll(".ny-caps svg").length > 0, fest: document.querySelectorAll(".fest").length, go: document.querySelector(".ny-go").offsetWidth }));
+      if (!q.caps || q.fest || q.go) bad.push("меньше движения: " + JSON.stringify(q));
+      await c.close();
+    }
     if (bad.length) throw new Error(bad.join("; "));
   });
 

@@ -214,64 +214,45 @@ const kv = (k, v) => h("div", { class: "kv" }, h("span", {}, k), h("span", {}, v
 // Трафик по дням (awg2 api traffic daily): столбик — приём и отдача за день.
 // Касание или наведение — подпись дня над графиком; без выбора — последний день.
 const SVG_NS = "http://www.w3.org/2000/svg";
-function svg(tag, attrs) {
+function svg(tag, attrs, ...kids) {
   const el = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  el.append(...kids);
   return el;
 }
 const fmtDay = (d) => `${d.slice(8)}.${d.slice(5, 7)}`;
-// Столбцы (по дням или по клиентам): касание или наведение — подпись над
-// графиком; без выбора — столбец def. items: [{label, value, detail}].
-function barChart(items, { def = items.length - 1, axis = null } = {}) {
-  const n = items.length, max = Math.max(1, ...items.map((x) => x.value)), W = desk() ? 900 : 300, H = 96, gap = 2;
-  // Столбец в своей доле ширины, но не шире 1/8 графика — при двух-трёх клиентах не плиты
-  const slot = Math.max(1, (W - gap * (n - 1)) / n), bw = Math.min(slot, W / 8);
-  const box = h("div", { class: "chart", role: "img",
-    "aria-label": items.map((x) => `${x.label}: ${fmtBytes(x.value)}`).join(", ") });
-  const cap = h("div", { class: "cap" });
-  const plot = svg("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
-  const bars = [];
-  const show = (i, sel) => {
-    const x = items[i];
-    cap.textContent = `${x.label} · ${x.value ? fmtBytes(x.value) : "нет трафика"}` + (x.value && x.detail ? ` (${x.detail})` : "");
-    box.classList.toggle("sel", sel);
-    bars.forEach((el, j) => el && el.classList.toggle("on", sel && j === i));
-  };
-  items.forEach((it, i) => {
-    const x = i * (slot + gap) + (slot - bw) / 2, bh = it.value ? Math.max(2, (H - 2) * it.value / max) : 0, y = H - bh;
-    if (bh) {
-      // Скругление 4 px — только у верхнего края, основание прямое
-      const r = Math.min(4, bw / 2, bh);
-      bars[i] = svg("path", { class: "bar", d: `M${x},${H}V${y + r}Q${x},${y} ${x + r},${y}H${x + bw - r}`
-        + `Q${x + bw},${y} ${x + bw},${y + r}V${H}Z` });
-      plot.append(bars[i]);
-    }
-    const hit = svg("rect", { class: "hit", x: i * (slot + gap) - gap / 2, y: 0, width: slot + gap, height: H });
-    hit.addEventListener("pointerenter", () => show(i, true));
-    hit.addEventListener("click", () => show(i, true));
-    plot.append(hit);
-  });
-  plot.append(svg("line", { class: "base", x1: 0, x2: W, y1: H - 0.5, y2: H - 0.5 }));
-  plot.addEventListener("pointerleave", () => { if (n) show(def, false); });
-  if (n) show(def, false);
-  box.append(cap, plot, axis || h("div", { class: "ax" }, h("span", {}), h("span", {}, `макс ${fmtBytes(max)}`), h("span", {})));
-  return box;
+
+// Периоды графиков трафика (awg2 хранит DAYS_KEEP дней). 3 и 6 месяцев — ровно
+// 13 и 26 недель: точка там — неделя, в один день из 180 пальцем не попасть
+const TRAF_DAYS = [[7, "7 дн."], [14, "14 дн."], [30, "30 дн."], [91, "3 мес."], [182, "6 мес."]];
+const trafDays = (key, def) => { const n = Number(pref(key, def)); return TRAF_DAYS.some(([d]) => d === n) ? n : def; };
+const trafPills = (cur, pick) => h("div", { class: "kpills", role: "group", "aria-label": "Период" }, TRAF_DAYS.map(([n, label]) =>
+  h("button", { class: n === cur ? "on" : null, "aria-pressed": String(n === cur), "data-days": n, onclick: () => pick(n) }, label)));
+const sinceRow = (day) => h("div", { class: "muted small", "data-name": "since", style: "margin-top:8px" }, "Данные с " + fmtDay(day));
+const loadingRow = () => h("div", { class: "muted small", style: "padding:20px 0;text-align:center" }, "Загружаю…");
+
+// Ответ awg2 по дням → точки графика: до месяца — дни, дальше — недели;
+// последняя неделя кончается сегодня
+function trafPoints(d) {
+  const days = d.days || [], step = days.length > 31 ? 7 : 1, out = [];
+  const sum = (a, b, e) => (a || []).slice(b, e).reduce((x, y) => x + (y || 0), 0);
+  for (let e = days.length; e > 0; e -= step) {
+    const b = Math.max(0, e - step);
+    out.unshift({ label: fmtDay(days[b]) + (e - b > 1 ? "–" + fmtDay(days[e - 1]) : ""), rx: sum(d.rx, b, e), tx: sum(d.tx, b, e) });
+  }
+  return out;
 }
 
-const dayDetail = (d, i) => `↓ ${fmtBytes(d.rx[i])} · ↑ ${fmtBytes(d.tx[i])}`;
-const dayAxis = (d, max) => h("div", { class: "ax" }, h("span", {}, d.days.length ? fmtDay(d.days[0]) : ""),
-  h("span", {}, `макс ${fmtBytes(max)}`), h("span", {}, "сегодня"));
-
-// Трафик по дням линией (awg2 api traffic daily): приём и отдача вместе.
-// Касание или наведение — точка дня и подпись; без выбора — сегодня.
+// Трафик линией (awg2 api traffic daily): приём и отдача вместе.
+// Касание или наведение — точка и подпись; без выбора — последняя.
 function lineChart(d, { H = 80 } = {}) {
   // На ПК график растянут по ширине (своя высота): линии без утолщения, точка — HTML поверх
-  const days = d.days || [], n = days.length, W = desk() ? 900 : 300, P = 4;
-  const tot = days.map((_, i) => (d.rx[i] || 0) + (d.tx[i] || 0));
+  const days = d.days || [], pt = trafPoints(d), n = pt.length, W = desk() ? 900 : 300, P = 4;
+  const tot = pt.map((x) => x.rx + x.tx);
   const max = Math.max(1, ...tot);
   const X = (i) => (n > 1 ? P + i * (W - 2 * P) / (n - 1) : W / 2), Y = (v) => H - 1 - (H - 8) * v / max;
   const box = h("div", { class: "chart line", role: "img",
-    "aria-label": `Трафик за ${n} дн.: всего ${fmtBytes(tot.reduce((a, b) => a + b, 0))}` });
+    "aria-label": `Трафик за ${days.length} дн.: всего ${fmtBytes(tot.reduce((a, b) => a + b, 0))}` });
   const cap = h("div", { class: "cap" });
   const plot = svg("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
   const pts = tot.map((v, i) => `${X(i).toFixed(1)},${Y(v).toFixed(1)}`);
@@ -283,12 +264,12 @@ function lineChart(d, { H = 80 } = {}) {
   const cross = svg("line", { class: "cross", y1: 0, y2: H }), dot = h("i", { class: "pt" });
   plot.append(cross);
   const show = (i, sel) => {
-    cap.textContent = `${fmtDay(days[i])} · ${tot[i] ? fmtBytes(tot[i]) : "нет трафика"}` + (tot[i] ? ` (${dayDetail(d, i)})` : "");
+    cap.textContent = `${pt[i].label} · ` + (tot[i] ? `${fmtBytes(tot[i])} (↓ ${fmtBytes(pt[i].rx)} · ↑ ${fmtBytes(pt[i].tx)})` : "нет трафика");
     cross.setAttribute("x1", X(i)); cross.setAttribute("x2", X(i));
     dot.style.left = `${X(i) * 100 / W}%`; dot.style.top = `${Y(tot[i]) * 100 / H}%`;
     box.classList.toggle("sel", sel);
   };
-  days.forEach((_, i) => {
+  pt.forEach((_, i) => {
     const w = n > 1 ? (W - 2 * P) / (n - 1) : W;
     const hit = svg("rect", { class: "hit", x: X(i) - w / 2, y: 0, width: w, height: H });
     hit.addEventListener("pointerenter", () => show(i, true));
@@ -297,7 +278,10 @@ function lineChart(d, { H = 80 } = {}) {
   });
   plot.addEventListener("pointerleave", () => { if (n) show(n - 1, false); });
   if (n) show(n - 1, false);
-  box.append(cap, h("div", { class: "plotw" }, plot, n ? dot : null), dayAxis(d, max));
+  box.append(cap, h("div", { class: "plotw" }, plot, n ? dot : null), h("div", { class: "ax" }, h("span", {}, n ? fmtDay(days[0]) : ""),
+    h("span", {}, `макс ${fmtBytes(max)}` + (n < days.length ? " за неделю" : "")), h("span", {}, "сегодня")));
+  // Учёт (или сам клиент) моложе периода — пустое начало графика не «без трафика»
+  if (d.since && n && d.since > days[0]) box.append(sinceRow(d.since));
   return box;
 }
 
@@ -400,10 +384,13 @@ const setPref = (k, v) => { try { localStorage.setItem("awg-" + k, v); } catch (
 // skin — стиль: «Классика» (toolza, по умолчанию: нижняя панель разделов) или «Карточки»
 // (cards: шрифт Plex, меню в шапке, клиенты карточками). Экран туннелей — общий для обоих
 // ny — тумблер «Новогоднее настроение»: null — само (29.12–8.01), { on, until } — выбор до конца ближайшего сезона
-// upd — анимация экрана «Обновить»: ring (кольцо) | line (конвейер) | wave (волна); confetti — конфетти в конце
-const LOOK_DEF = { mode: "auto", hue: null, sat: 80, bgHue: null, tint: 22, rb: 16, zoom: 100, grid: false, tab: "logo", skin: "toolza",
-  ny: null, upd: "ring", confetti: true };
-const UPD_ANIMS = [["ring", "Кольцо"], ["line", "Конвейер"], ["wave", "Волна"]];
+// upd — анимация экрана «Обновить»: line (логотип, по умолчанию) | ring (кольцо) | wave (капля); confetti — конфетти в конце
+// uv — вид анимации сохранён уже при нынешнем значении по умолчанию (логотип)
+// zv — масштаб сохранён уже при нынешнем значении по умолчанию (75)
+// fd, fl — яркость флага страны на фоне «Обзора» в тёмной и светлой теме, %; 0 — без флага
+const LOOK_DEF = { mode: "auto", hue: null, sat: 80, bgHue: null, tint: 22, rb: 16, zoom: 75, zv: 1, fd: 30, fl: 60, grid: false, tab: "logo", skin: "toolza",
+  ny: null, upd: "line", uv: 1, confetti: true };
+const UPD_ANIMS = [["line", "Логотип"], ["ring", "Кольцо"], ["wave", "Капля"]];
 const SKIN_RB = { cards: 20, toolza: 16 };
 const ZOOM_MIN = 75, ZOOM_MAX = 130;
 function loadLook() {
@@ -411,8 +398,14 @@ function loadLook() {
   try { v = JSON.parse(pref("look", "") || "null"); } catch (_) { v = null; }
   // Прежний «Вид панели»: тема и размер переезжают сюда
   if (!v || typeof v !== "object") v = { mode: pref("theme", "") || "auto", zoom: Number(pref("scale", "100")) || 100 };
+  // Прежние 100 % — значение по умолчанию, сохранённое вместе с темой: один раз сменить на новое
+  if (!v.zv && Number(v.zoom) === 100) v.zoom = LOOK_DEF.zoom;
+  // Кольцо сохранялось вместе с любой настройкой, пока было видом по умолчанию
+  if (!v.uv && v.upd === "ring") v.upd = LOOK_DEF.upd;
   const L = Object.assign({}, LOOK_DEF, v);
-  L.zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Number(L.zoom) || 100));
+  L.zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Number(L.zoom) || LOOK_DEF.zoom));
+  L.zv = 1;
+  ["fd", "fl"].forEach((k) => { L[k] = Number.isFinite(Number(L[k])) ? Math.min(100, Math.max(0, Number(L[k]))) : LOOK_DEF[k]; });
   if (!["auto", "dark", "light"].includes(L.mode)) L.mode = "auto";
   if (!["logo", "flag"].includes(L.tab)) L.tab = "logo";
   if (!SKIN_RB[L.skin]) L.skin = LOOK_DEF.skin;
@@ -424,10 +417,27 @@ function loadLook() {
   return L;
 }
 let LOOK = loadLook();
+// На телефоне — до 100 %: крупнее панель не помещается. Своё значение ПК (до 130 %) при этом не теряется
+const zoomMax = () => (window.matchMedia && matchMedia("(max-width: 720px)").matches ? 100 : ZOOM_MAX);
+const zoomNow = () => Math.min(LOOK.zoom, zoomMax());
+// Масштаб — css zoom на <html>: отступы и offset* в своих точках, палец — в экранных, а vw/vh и рамку
+// элемента движки отдают по-разному. zoomRect — сколько точек рамки в одной своей
+const zoomK = () => zoomNow() / 100;
+const zoomRect = () => { const e = document.documentElement; return e.getBoundingClientRect().width / e.offsetWidth || 1; };
+// На сколько движок ужал vw/vh вместе с масштабом: 1 — не ужал. Стили делят на это (--z)
+function zoomView() {
+  if (zoomK() === 1) return 1;
+  const p = h("div", { style: "position:fixed;left:0;top:0;width:100vw;height:0;visibility:hidden" });
+  document.body.append(p);
+  const k = p.offsetWidth / document.documentElement.offsetWidth;
+  p.remove();
+  return Math.abs(k - zoomK()) < Math.abs(k - 1) ? zoomK() : 1;
+}
 const autoTheme = () => (WEB ? (window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
   : tg && tg.colorScheme === "light" ? "light" : "dark");
 const themeNow = () => (LOOK.mode === "dark" || LOOK.mode === "light" ? LOOK.mode : autoTheme());
 const cardsSkin = () => LOOK.skin === "cards";
+const clothPct = () => (themeNow() === "dark" ? LOOK.fd : LOOK.fl);
 const BG_VARS = ["--bg", "--bg2", "--panel", "--panel2", "--hover", "--line", "--line2"];
 const rgbHex = (rgb) => "#" + (rgb.match(/\d+/g) || [0, 0, 0]).slice(0, 3).map((x) => (+x).toString(16).padStart(2, "0")).join("");
 
@@ -506,7 +516,10 @@ function applyLook(save = false) {
   st.setProperty("--rb", LOOK.rb + "px");
   st.setProperty("--rc", Math.round(LOOK.rb * 0.62) + "px");
   // Масштаб — всей панели: кнопки и карточки сохраняют пропорции, подписи не переносятся
-  st.zoom = LOOK.zoom === 100 ? "" : String(LOOK.zoom / 100);
+  st.zoom = zoomK() === 1 ? "" : String(zoomK());
+  st.setProperty("--z", String(zoomView()));
+  st.setProperty("--zm", String(Math.min(1, zoomK())));
+  st.setProperty("--fo", String(clothPct() / 100));
   document.body.classList.toggle("grid-bg", !!LOOK.grid);
   try { tzRefresh(); } catch (_) { /* знак остаётся прежнего цвета */ }
   if (save) setPref("look", JSON.stringify(LOOK));
@@ -515,8 +528,11 @@ function applyLook(save = false) {
     if (tg && tg.setHeaderColor) tg.setHeaderColor(bg);
     if (tg && tg.setBackgroundColor) tg.setBackgroundColor(bg);
   } catch (_) { /* старый Telegram: цвета шапки не меняются */ }
+  window.dispatchEvent(new Event("awg-look"));
 }
 applyLook();
+// Окно перешло границу «телефон — ПК»: у масштаба другой потолок
+window.addEventListener("resize", () => { if ((document.documentElement.style.zoom || "1") !== String(zoomK())) applyLook(); });
 // Шрифт стиля «Карточки» грузится после первой отрисовки: знак-название в ленте
 // меряет буквы — перемерить, когда шрифт пришёл (в старом движке FontFaceSet нет)
 if (document.fonts && "onloadingdone" in document.fonts) {
@@ -550,14 +566,22 @@ function lookPanel() {
   closeMore(); closePal();
   const slider = (k, label, min, max, v, unit, cls = "") => {
     const val = h("b", {}, v + unit);
-    const inp = h("input", { type: "range", min, max, value: v, class: cls || null, "aria-label": label, oninput: () => {
+    // Палец листает панель и задевает ползунок — браузер сразу ставит значение под палец. Ждём, куда он
+    // пойдёт: вбок или нажали и отпустили — меняем, панель поехала (pointercancel) — возвращаем прежнее
+    let hold = null;
+    const settle = () => { if (hold) { hold = null; set(); } };
+    const inp = h("input", { type: "range", min, max, value: v, class: cls || null, "aria-label": label, oninput: () => { if (!hold) set(); },
+      onpointerdown: (ev) => { hold = ev.pointerType === "touch" ? { x: ev.clientX, y: ev.clientY, v: inp.value } : null; },
+      onpointermove: (ev) => { if (hold && Math.abs(ev.clientX - hold.x) > Math.max(6, Math.abs(ev.clientY - hold.y))) settle(); },
+      onpointerup: settle, onpointercancel: () => { if (hold) { inp.value = hold.v; hold = null; } } });
+    const set = () => {
       LOOK[k] = +inp.value;
       if (k === "sat" && LOOK.hue == null) LOOK.hue = 156;
       if (k === "tint" && LOOK.bgHue == null) LOOK.bgHue = 220;
       val.textContent = inp.value + unit;
       if (k === "hue") sw.querySelectorAll(".swt").forEach((b) => b.classList.toggle("on", +b.dataset.h === LOOK.hue));
       applyLook(true);
-    } });
+    };
     return h("label", { class: "sl" }, h("span", {}, label), val, inp);
   };
   let sw = null;
@@ -584,7 +608,7 @@ function lookPanel() {
         h("div", { class: "tg", role: "switch", "aria-checked": String(nyOn()), "aria-label": "Новогоднее настроение", "data-name": "newyear",
           onclick: () => { LOOK.ny = { on: !nyOn(), until: nyEnd() }; applyLook(true); drawTop(); draw(); if (curPath() === "/") render(); } },
         h("div", {}, h("b", {}, "🎄 Новогоднее настроение"),
-          h("span", {}, "гирлянда, снег на карточках, в новогоднюю ночь — снегопад; само — с 29 декабря по 8 января")),
+          h("span", {}, "снег на карточках и отсчёт на «Обзоре», в новогоднюю ночь — снегопад и салют; само — с 29 декабря по 8 января")),
         h("i", { class: "switch" + (nyOn() ? " on" : "") })),
         h("div", {}, h("div", { class: "eyebrow" }, "акцент · кнопки, меню, переключатели"), sw),
         slider("hue", "Оттенок акцента", 0, 360, LOOK.hue != null ? LOOK.hue : 156, "°", "hue"),
@@ -592,6 +616,10 @@ function lookPanel() {
         h("div", { class: "eyebrow tsep" }, "фон"),
         slider("bgHue", "Оттенок фона", 0, 360, LOOK.bgHue != null ? LOOK.bgHue : 220, "°", "hue"),
         slider("tint", "Тонировка", 0, 40, LOOK.tint, "%"),
+        h("div", { class: "eyebrow tsep" }, "флаг страны на «Обзоре»"),
+        clothPreview(),
+        slider(themeNow() === "dark" ? "fd" : "fl", "Яркость флага", 0, 100, clothPct(), "%"),
+        h("div", { class: "muted small", style: "margin-top:-4px" }, (themeNow() === "dark" ? "для тёмной темы, у светлой своя" : "для светлой темы, у тёмной своя") + "; 0 — без флага"),
         // Заголовок раздела — прямо в сетке, как у «фон» и «форма»: его отрицательный
         // нижний отступ рассчитан на зазор сетки, внутри обёртки кнопки наезжали на него
         WEB ? [h("div", { class: "eyebrow tsep" }, "значок вкладки браузера"), h("div", {}, h("div", { class: "even2", "data-name": "tab-icon" },
@@ -600,7 +628,7 @@ function lookPanel() {
         h("div", { class: "muted small", style: "margin-top:6px" }, "много вкладок с разными серверами — флаг страны и точка состояния awg0"))] : null,
         h("div", { class: "eyebrow tsep" }, "форма и размер"),
         slider("rb", "Скругление углов", 0, 24, LOOK.rb, " px"),
-        slider("zoom", "Масштаб", ZOOM_MIN, ZOOM_MAX, LOOK.zoom, "%"),
+        slider("zoom", "Масштаб", ZOOM_MIN, zoomMax(), zoomNow(), "%"),
         h("div", { class: "tg", role: "switch", "aria-checked": String(!!LOOK.grid), "aria-label": "Клетка на фоне",
           onclick: () => { LOOK.grid = !LOOK.grid; applyLook(true); draw(); } },
         h("div", {}, h("b", {}, "Клетка на фоне"), h("span", {}, "тонкая сетка, как на миллиметровке")), h("i", { class: "switch" + (LOOK.grid ? " on" : "") })),
@@ -942,6 +970,230 @@ function flagEl(cc, w) {
   el.innerHTML = flagBody(FLAGS[cc]);
   return el;
 }
+// Подробные рисунки для полотна на «Обзоре»: на значке в шапке такое не разглядеть, крупно — видно.
+// Остальные страны полотно берёт из FLAGS
+const FLAGS_BIG = (() => {
+  const f = (x) => +x.toFixed(3), R = (x, y, w, h, c) => `<rect x="${f(x)}" y="${f(y)}" width="${f(w)}" height="${f(h)}" fill="${c}"/>`, O = (x, y, r, c, o = "") => `<circle cx="${f(x)}" cy="${f(y)}" r="${f(r)}" fill="${c}" ${o}/>`;
+  const at = (x, y, r, a) => [f(x + r * Math.sin(a)), f(y - r * Math.cos(a))], P = (pts, c, o = "") => `<path d="M${pts.map((q) => q.join()).join("L")}Z" fill="${c}" ${o}/>`;
+  const star = (x, y, r, c, a = 0, n = 5, k = 0.382) => P(Array.from({ length: n * 2 }, (_, i) => at(x, y, i % 2 ? r * k : r, a + Math.PI * i / n)), c);
+  const rays = (x, y, r1, r2, n, w, c, a0 = 0) => Array.from({ length: n }, (_, i) => { const a = a0 + 2 * Math.PI * i / n; return P([at(x, y, r1, a - w), at(x, y, r2, a), at(x, y, r1, a + w)], c); }).join("");
+  const flip = (half) => half.concat(half.slice().reverse().map(([x, y]) => [-x, y])), G = (t, s) => `<g transform="${t}">${s}</g>`, moon = (x, y, r, dx, r2, c, bg) => O(x, y, r, c) + O(x + dx, y, r2, bg);
+  const Y = "#FFD500";
+  return {
+    US: () => { let s = R(0, 0, 30, 20, "#fff"); for (let i = 0; i < 13; i += 2) s += R(0, 20 * i / 13, 30, 20 / 13, "#B31942"); const w = 13.2, h = 20 * 7 / 13; s += R(0, 0, w, h, "#0A3161"); for (let r = 0; r < 9; r++) for (let c = r % 2; c < 11; c += 2) s += star(w * (c + 1) / 12, h * (r + 1) / 10, 0.62, "#fff"); return s; },
+    CA: () => R(0, 0, 30, 20, "#fff") + R(0, 0, 7.5, 20, "#D80621") + R(22.5, 0, 7.5, 20, "#D80621") + G("translate(15 10.2) scale(.72)", P(flip([[0, -10], [1.75, -6.75], [3.65, -7.75], [2.65, -2.5], [5.2, -5.1], [5.75, -3.75], [8.7, -4.3], [7.7, -1.25], [9.1, -0.55], [4.35, 3.35], [4.9, 5.3], [0.45, 4.55], [0.62, 9.4]]), "#D80621", 'stroke="#D80621" stroke-width=".5" stroke-linejoin="round"')),
+    GE: () => { const q = (x, y) => G(`translate(${x} ${y}) scale(1.05)`, [0, 90, 180, 270].map((a) => `<path d="M-.32,-.32C-.5,-1.1 -.62,-1.5 -.85,-2L.85,-2C.62,-1.5 .5,-1.1 .32,-.32Z" transform="rotate(${a})" fill="#F00"/>`).join("") + R(-0.4, -0.4, 0.8, 0.8, "#F00")); return R(0, 0, 30, 20, "#fff") + R(13, 0, 4, 20, "#F00") + R(0, 8, 30, 4, "#F00") + q(6.5, 4) + q(23.5, 4) + q(6.5, 16) + q(23.5, 16); },
+    SG: () => R(0, 0, 30, 20, "#fff") + R(0, 0, 30, 10, "#EE2536") + moon(6.3, 5, 3.65, 1.35, 3.65, "#fff", "#EE2536") + [0, 1, 2, 3, 4].map((i) => { const [x, y] = at(8.6, 5.1, 1.95, 2 * Math.PI * i / 5); return star(x, y, 0.82, "#fff"); }).join(""),
+    KZ: () => { const G1 = "#FFEC2D"; let s = R(0, 0, 30, 20, "#00ABC2") + O(16, 8, 3, G1) + Array.from({ length: 32 }, (_, i) => `<path d="M0,-3.25C.34,-3.7 .3,-4.2 0,-4.75C-.3,-4.2 -.34,-3.7 0,-3.25Z" transform="translate(16 8) rotate(${i * 11.25})" fill="${G1}"/>`).join("");
+      const w = "M0,1.9C-.5,1.9 -.8,2.2 -1.3,2.05C-2.6,1.7 -4.1,1.2 -5.2,-.2C-5.9,-1.1 -6.3,-2.3 -6.3,-3.6C-5.5,-2.1 -4.6,-1.2 -3.6,-.7C-2.6,-.2 -1.6,0 -.9,.1C-.7,-.4 -.3,-.6 0,-.6Z";
+      s += G("translate(16 12.4)", `<path d="${w}" fill="${G1}"/><path d="${w}" transform="scale(-1 1)" fill="${G1}"/><path d="M-1.1,1.7L-1.5,3.5L-.6,3.1L0,3.8L.6,3.1L1.5,3.5L1.1,1.7Z" fill="${G1}"/>`);
+      for (let i = 0; i < 5; i++) s += G(`translate(1.55 ${2 + i * 4})`, `<path d="M0,-1.75L.62,-.95L0,-.15L-.62,-.95ZM-.85,.15C-.85,1 -.3,1.2 0,1.75C.3,1.2 .85,1 .85,.15C.55,.6 .3,.55 0,.2C-.3,.55 -.55,.6 -.85,.15Z" fill="${G1}"/>`); return s; },
+    HK: () => R(0, 0, 30, 20, "#DE2910") + [0, 1, 2, 3, 4].map((i) => G(`translate(15 10.2) rotate(${i * 72})`, `<path d="M.15,-.7C-1.9,-1.7 -2.75,-3.7 -1.7,-5.3C-1,-6.35 .6,-6.7 1.75,-5.75C.95,-5.1 2.2,-4.4 1.5,-3.2C1,-2.3 .2,-1.9 .15,-.7Z" fill="#fff"/><path d="M.05,-1.2C-.9,-2.1 -.95,-3 -.55,-3.75" fill="none" stroke="#DE2910" stroke-width=".17"/>${star(-0.42, -4.25, 0.5, "#DE2910", 0.2)}`)).join(""),
+    KR: () => { const bar = (y, cut) => (cut ? R(-2.5, y, 2.29, 0.833, "#000") + R(0.21, y, 2.29, 0.833, "#000") : R(-2.5, y, 5, 0.833, "#000")), tri = (x, y, a, c) => G(`translate(${x} ${y}) rotate(${a})`, c.map((q, i) => bar(-1.667 + i * 1.25, q)).join(""));
+      return R(0, 0, 30, 20, "#fff") + G("translate(15 10) rotate(33.69)", O(0, 0, 5, "#0047A0") + `<path d="M-5,0A5,5 0 0 1 5,0A2.5,2.5 0 0 0 0,0A2.5,2.5 0 0 1 -5,0Z" fill="#CD2E3A"/>`) + tri(5, 3.33, -56.31, [0, 0, 0]) + tri(25, 3.33, 56.31, [1, 0, 1]) + tri(5, 16.67, 56.31, [0, 1, 0]) + tri(25, 16.67, -56.31, [1, 1, 1]); },
+    IN: () => R(0, 0, 30, 6.7, "#FF9933") + R(0, 6.67, 30, 6.7, "#fff") + R(0, 13.33, 30, 6.67, "#138808") + O(15, 10, 2.75, "none", 'stroke="#000080" stroke-width=".42"') + O(15, 10, 0.55, "#000080") + rays(15, 10, 0.4, 2.75, 24, 0.3, "#000080") + rays(15, 10, 2.6, 2.05, 24, 0.045, "#000080", Math.PI / 24),
+    UZ: () => { let s = R(0, 0, 30, 6.3, "#0099B5") + R(0, 6.3, 30, 0.5, "#CE1126") + R(0, 6.8, 30, 6.4, "#fff") + R(0, 13.2, 30, 0.5, "#CE1126") + R(0, 13.7, 30, 6.3, "#1EB53A") + moon(4.2, 3.15, 2.35, 0.75, 2.35, "#fff", "#0099B5"); [3, 4, 5].forEach((n, r) => { for (let i = 0; i < n; i++) s += star(14.2 - (n - 1 - i) * 1.55, 1.35 + r * 1.8, 0.62, "#fff"); }); return s; },
+    TW: () => R(0, 0, 30, 20, "#FE0000") + R(0, 0, 15, 10, "#000095") + rays(7.5, 5, 2.1, 3.75, 12, 0.2618, "#fff") + O(7.5, 5, 2.13, "#000095") + O(7.5, 5, 1.875, "#fff"),
+    MY: () => { let s = R(0, 0, 30, 20, "#fff"); for (let i = 0; i < 14; i += 2) s += R(0, 20 * i / 14, 30, 20 / 14, "#CC0001"); return s + R(0, 0, 15, 20 * 8 / 14, "#010066") + moon(5.6, 5.7, 3.9, 1.1, 3.45, Y, "#010066") + star(9.9, 5.7, 2.85, Y, 0, 14, 0.52); },
+    AR: () => { let s = R(0, 0, 30, 20, "#fff") + R(0, 0, 30, 6.67, "#6CACE4") + R(0, 13.33, 30, 6.67, "#6CACE4") + rays(15, 10, 1.3, 2.95, 16, 0.13, "#F6B40E") + rays(15, 10, 1.3, 2.55, 16, 0.11, "#D59A12", Math.PI / 16); return s + O(15, 10, 1.4, "#F6B40E", 'stroke="#85340A" stroke-width=".12"') + O(14.5, 9.75, 0.17, "#85340A") + O(15.5, 9.75, 0.17, "#85340A") + '<path d="M14.6,10.6H15.4" fill="none" stroke="#85340A" stroke-width=".15"/>'; },
+    PH: () => R(0, 0, 30, 10, "#0038A8") + R(0, 10, 30, 10, "#CE1126") + P([[0, 0], [17.3, 10], [0, 20]], "#fff") + [0, 1, 2, 3, 4, 5, 6, 7].map((i) => G(`translate(5.8 10) rotate(${i * 45})`, P([[-0.28, -1.5], [-0.28, -3.7], [0, -3.95], [0.28, -3.7], [0.28, -1.5]], "#FCD116") + P([[-0.75, -1.4], [-0.62, -3.1], [-0.42, -1.4]], "#FCD116") + P([[0.75, -1.4], [0.62, -3.1], [0.42, -1.4]], "#FCD116"))).join("") + O(5.8, 10, 1.75, "#FCD116") + star(1.6, 2.9, 0.95, "#FCD116", 0.5) + star(1.6, 17.1, 0.95, "#FCD116", 2.6) + star(15, 10, 0.95, "#FCD116", 1.57),
+    BR: () => R(0, 0, 30, 20, "#009739") + P([[2.6, 10], [15, 1.7], [27.4, 10], [15, 18.3]], "#FEDD00") + O(15, 10, 5, "#012169") + '<clipPath id="brc"><circle cx="15" cy="10" r="5"/></clipPath><path d="M9.6,8.9Q15.6,7.9 20.4,12.1" fill="none" stroke="#fff" stroke-width=".95" clip-path="url(#brc)"/>' + [[16.4, 7.3, 0.28], [11.3, 11, 0.42], [12.1, 12.1, 0.3], [11.7, 13, 0.24], [13.3, 11.6, 0.24], [13.9, 12.9, 0.3], [15, 11.4, 0.36], [15, 13.4, 0.36], [14.2, 12.2, 0.26], [15.75, 12.35, 0.3], [15.3, 12.8, 0.18], [15, 14.3, 0.18], [16.8, 13.1, 0.3], [17.4, 12.5, 0.26], [18, 12.1, 0.3], [18.5, 12.7, 0.36], [18.1, 13.2, 0.28], [17.5, 13.8, 0.28], [18.6, 11.8, 0.22]].map(([x, y, r]) => star(x, y, r, "#fff")).join(""),
+    PT: () => { const y = "#FFE900"; let s = R(0, 0, 12, 20, "#046A38") + R(12, 0, 18, 20, "#DA291C") + O(12, 10, 4.7, "none", `stroke="${y}" stroke-width=".55"`) + `<g fill="none" stroke="${y}" stroke-width=".48"><ellipse cx="12" cy="10" rx="4.7" ry="1.7"/><ellipse cx="12" cy="10" rx="4.7" ry="1.6" transform="rotate(38 12 10)"/><ellipse cx="12" cy="10" rx="2.2" ry="4.7"/><path d="M8,7.4Q12,8.9 16,7.4M8,12.6Q12,11.1 16,12.6"/></g>`; const sh = (w, h) => `M${12 - w},${10 - h}H${12 + w}V${10 + h * 0.2}A${w},${w} 0 0 1 ${12 - w},${10 + h * 0.2}Z`; s += `<path d="${sh(2.7, 3.1)}" fill="#DA291C" stroke="#fff" stroke-width=".2"/><path d="${sh(1.75, 2.05)}" fill="#fff"/>`; [[0, 0], [0, -1.3], [0, 1.25], [-1.05, 0], [1.05, 0]].forEach(([x, z]) => { s += `<path d="M${12 + x - 0.38},${9.9 + z - 0.45}h.76v.5a.38,.38 0 0 1 -.76,0Z" fill="#003DA5"/>`; }); [[-2.2, -2.5], [0, -2.6], [2.2, -2.5], [-2.2, -0.2], [2.2, -0.2], [-1.6, 1.9], [1.6, 1.9]].forEach(([x, z]) => { s += R(12 + x - 0.28, 10 + z - 0.32, 0.56, 0.64, y); }); return s; },
+    HR: () => { let s = R(0, 0, 30, 6.7, "#FF0000") + R(0, 6.67, 30, 6.7, "#fff") + R(0, 13.33, 30, 6.67, "#171796") + '<clipPath id="hrc"><path d="M11.75,5.6H18.25V11.2A3.25,3.5 0 0 1 11.75,11.2Z"/></clipPath><g clip-path="url(#hrc)">'; for (let r = 0; r < 6; r++) for (let c = 0; c < 5; c++) s += R(11.75 + c * 1.3, 5.6 + r * 1.55, 1.32, 1.57, (r + c) % 2 ? "#fff" : "#FF0000"); s += '</g><path d="M11.75,5.6H18.25V11.2A3.25,3.5 0 0 1 11.75,11.2Z" fill="none" stroke="#FF0000" stroke-width=".22"/>'; ["#6CB9E6", "#171796", "#6CB9E6", "#171796", "#6CB9E6"].forEach((c, i) => { const x = 11.75 + i * 1.3, d = Math.abs(i - 2) * 0.12; s += `<path d="M${f(x)},5.6L${f(x - (2 - i) * 0.07)},${f(3.75 + d)}L${f(x + 0.65)},${f(3.45 + d)}L${f(x + 1.3 + (i - 2) * 0.07)},${f(3.75 + d)}L${f(x + 1.3)},5.6Z" fill="${c}" stroke="#fff" stroke-width=".12"/>`; }); return s + star(12.4, 4.7, 0.42, "#FFD500", 0, 6, 0.5) + R(13.1, 4.2, 1.2, 0.28, "#FF0000") + R(13.1, 4.85, 1.2, 0.28, "#FF0000") + O(15, 4.6, 0.32, "#FFD500") + O(16.3, 4.6, 0.32, "#FFD500") + R(16.98, 4.55, 1.2, 0.35, "#FF0000"); },
+    MD: () => { const b = "#8C4A1E", w = "M-.9,-1.6C-1.6,-3.2 -3.1,-3.9 -4.4,-3.5C-4.1,-3 -4.6,-2.6 -4.9,-2.3C-4.3,-2 -4.7,-1.3 -4.9,-.9C-4.2,-.8 -4.4,0 -4.5,.5C-3.8,.4 -3.8,1.1 -3.7,1.6C-3.1,1.3 -2.8,1.9 -2.6,2.3C-2.2,1.8 -1.4,1.7 -.9,1.2Z"; return R(0, 0, 10.1, 20, "#0046AE") + R(10, 0, 10.1, 20, "#FFD200") + R(20, 0, 10, 20, "#CC092F") + G("translate(15 10.3) scale(.98)", `<path d="${w}" fill="${b}"/><path d="${w}" transform="scale(-1 1)" fill="${b}"/><path d="M-1,-2C-1,-3.6 -.9,-4.3 -.2,-4.7C.3,-5 .9,-4.8 1,-4.3L1.7,-4L.9,-3.7C.9,-3 1,-2.6 1,-2L1,2.4L1.5,4.6L.5,4.1L0,4.9L-.5,4.1L-1.5,4.6L-1,2.4Z" fill="${b}"/><path d="M2.1,-5V-3.3M1.6,-4.5H2.6" stroke="${b}" stroke-width=".28"/><path d="M-1.75,-1.7H1.75V.1H-1.75Z" fill="#CC092F"/><path d="M-1.75,.1H1.75V1.4Q1.5,2.6 0,3.2Q-1.5,2.6 -1.75,1.4Z" fill="#0046AE"/><path d="M-.6,-.1L-1.05,-1.2L-.35,-.75H.35L1.05,-1.2L.6,-.1L.35,1.5L0,1.8L-.35,1.5Z" fill="#FFD200"/>${star(0, -1.2, 0.32, "#FFD200")}`); },
+  };
+})();
+
+// ── Флаг страны полотном: фон шапки и заголовка «Обзора» ──
+// Рисунок — в родных пропорциях, в стороны продолжаются цвета его краёв: ничего не растянуто и не
+// обрезано. Ткань рисует видеокарта, холст один на все виды; без неё — та же картинка без движения.
+// Яркость — в «Теме», у тёмной и светлой темы своя
+const cloth = (() => {
+  // Рельеф из трёх волн, свет — по наклону складки. L — где кончается текст (под ним яркое приглушается),
+  // F — откуда и докуда полосы размываются вбок, G — место рисунка в полосе
+  const FS = `#ifdef GL_FRAGMENT_PRECISION_HIGH
+    precision highp float;
+    #else
+    precision mediump float;
+    #endif
+    varying vec2 p; uniform sampler2D t; uniform float T, N; uniform vec2 L, F; uniform vec3 G;
+    vec3 tx(vec2 w, float m) { return texture2D(t, clamp(w, .004, .996), m).rgb; }
+    float wave(vec2 q) { return (.55 * sin(q.x * 6.2 - T * 2.1 + q.y * 1.7) + .3 * sin(q.x * 10.7 - T * 3.1 - q.y * 2.3 + 1.3)
+      + .15 * sin(q.x * 17. + q.y * 4.6 - T * 4.4)) * mix(1., smoothstep(-.02, .5, q.x), .2); }
+    void main() {
+      float e = .01, h = wave(p), dx = (wave(p + vec2(e, 0.)) - h) / e, dy = (wave(p + vec2(0., e)) - h) / e, A = .056 + .014 * sin(T * .41);
+      vec2 uv = p + vec2(dx * A * .035 * min(1., 3.2 / G.y), h * A), w = vec2((uv.x - G.x) * G.y, uv.y * G.z);
+      vec3 c = tx(w, -.4);
+      float g = F.y > 0. ? .46 * smoothstep(F.x, F.y, p.x) : 0.;
+      if (g > .003) {
+        vec3 a = vec3(0.); float n = 0.;
+        for (int i = -8; i <= 8; i++) { float z = float(i) / 8., k = exp(-3. * z * z); a += tx(w + vec2(0., z * g), 3.5 * min(1., g * 6.)) * k; n += k; }
+        c = a / n;
+      }
+      float l = (dx * .075 + dy * .05) * 1.4;
+      c = clamp(c * (1. - .5 * (1. - exp(min(l, 0.) * 2.3))) + max(l, 0.) * (.16 + .3 * c), 0., 1.);
+      float k = smoothstep(L.x, L.y, p.x), y = dot(c * c, vec3(.2126, .7152, .0722));
+      if (N > .5) { float m = mix(.1, 1., k); if (y > m) c *= sqrt(m / y); }
+      else { float a = sqrt(y), z = sqrt(mix(.8, 0., k)); if (a < z) c = mix(c, vec3(1.), (z - a) / (1. - a)); }
+      float al = 1. - smoothstep(.87, 1., w.y);
+      gl_FragColor = vec4(c * al, al);
+    }`;
+  const VS = "attribute vec2 a; varying vec2 p; void main() { p = vec2(a.x * .5 + .5, .5 - a.y * .5); gl_Position = vec4(a, 0., 1.); }";
+  const night = () => themeNow() === "dark", still = () => !!window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let gl = null, glc = null, U = {}, tried = false, tex = {}, views = [], raf = 0, last = 0, T = 3, lag = 33, weak = false;
+  function init() {
+    if (tried) return;
+    tried = true;
+    try {
+      glc = document.createElement("canvas");
+      gl = glc.getContext("webgl", { premultipliedAlpha: true, alpha: true, antialias: false });
+      if (!gl) return;
+      const sh = (kind, src) => { const o = gl.createShader(kind); gl.shaderSource(o, src); gl.compileShader(o);
+        if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o) || "shader"); return o; };
+      const pr = gl.createProgram();
+      gl.attachShader(pr, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(pr);
+      if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error("link");
+      gl.useProgram(pr);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+      const at = gl.getAttribLocation(pr, "a");
+      gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at, 2, gl.FLOAT, false, 0, 0);
+      "TNLFG".split("").forEach((k) => { U[k] = gl.getUniformLocation(pr, k); });
+      // Система забрала видеокарту (сон, много вкладок): картинки пересоздаются с новым холстом
+      glc.addEventListener("webglcontextlost", () => { gl = null; tex = {}; tried = false; kick(true); });
+    } catch (_) { gl = null; }
+  }
+  function texture(cc) {
+    if (tex[cc]) return tex[cc];
+    const o = (tex[cc] = { ok: false, cv: document.createElement("canvas"), t: null }), im = new Image();
+    im.onload = () => {
+      o.cv.width = 1024; o.cv.height = 512;
+      o.cv.getContext("2d").drawImage(im, 0, 0, 1024, 512);
+      if (gl) {
+        o.t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, o.t);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, o.cv);
+        // Стороны — степени двойки: иначе уменьшенных копий не сделать, и края рисунка на ПК рябят
+        gl.generateMipmap(gl.TEXTURE_2D);
+        [[gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]
+          .forEach(([k, v]) => gl.texParameteri(gl.TEXTURE_2D, k, v));
+      }
+      o.ok = true; kick(true);
+    };
+    im.src = "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 20" width="768" height="512">`
+      + `${FLAGS_BIG[cc] ? FLAGS_BIG[cc]() : flagBody(FLAGS[cc])}</svg>`);
+    return o;
+  }
+  // Вид — обычный холст: кадр ему приносит общий рисовальщик; не виден — не рисуется
+  const io = window.IntersectionObserver ? new IntersectionObserver((xs) => {
+    xs.forEach((x) => { const v = views.find((q) => q.cv === x.target); if (v) v.see = x.isIntersecting; });
+    kick();
+  }) : null;
+  // w, z — размер холста; b — высота полосы флага; nx — левый край рисунка; tx — правый край текста; far — где полотно кончается (ПК)
+  function view(cv, cc, w, z, b, nx, tx, far) {
+    const d = Math.min(2, (window.devicePixelRatio || 1) * zoomK()), nw = b * 1.5;
+    cv.width = Math.round(w * d); cv.height = Math.round(z * d);
+    cv.style.width = w + "px"; cv.style.height = z + "px";
+    cv.style.setProperty("--tx", Math.round(tx) + "px");
+    if (far) { cv.style.setProperty("--e1", Math.round(nx + nw * 0.7) + "px"); cv.style.setProperty("--e2", Math.round(far) + "px"); }
+    const v = { cv, cc, g: cv.getContext("2d"), see: true, dirty: true, nx: nx / w, nw: nw / w, G: [nx / w, w / nw, z / b],
+      L: [(tx - 30) / w, (tx + 70) / w], F: far ? [(nx + nw * 0.8) / w, far / w] : [0, 0] };
+    views = views.filter((q) => q.cv !== cv).concat([v]);
+    if (io) io.observe(cv);
+    kick(true);
+  }
+  function paint(v) {
+    const t = texture(v.cc), W = v.cv.width, Y = v.cv.height, g = v.g;
+    if (!t.ok) return;
+    g.clearRect(0, 0, W, Y);
+    if (gl && t.t) {
+      if (glc.width !== W || glc.height !== Y) { glc.width = W; glc.height = Y; }
+      gl.viewport(0, 0, W, Y); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); gl.bindTexture(gl.TEXTURE_2D, t.t);
+      gl.uniform1f(U.T, T); gl.uniform1f(U.N, night() ? 1 : 0);
+      gl.uniform2f(U.L, v.L[0], v.L[1]); gl.uniform2f(U.F, v.F[0], v.F[1]); gl.uniform3f(U.G, v.G[0], v.G[1], v.G[2]);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      g.drawImage(glc, 0, 0);
+      return;
+    }
+    // Без видеокарты: рисунок на месте, края продолжены, под текстом — тон фона
+    const b = Y / v.G[2], x = v.nx * W, w = v.nw * W;
+    if (x > 0) g.drawImage(t.cv, 0, 0, 2, 512, 0, 0, x + 1, b);
+    if (x + w < W) g.drawImage(t.cv, 1022, 0, 2, 512, x + w - 1, 0, W - x - w + 1, b);
+    g.drawImage(t.cv, x, 0, w, b);
+    const s = g.createLinearGradient(v.L[0] * W, 0, v.L[1] * W, 0), c = night() ? "0, 0, 0" : "255, 255, 255";
+    s.addColorStop(0, `rgba(${c}, .6)`); s.addColorStop(1, `rgba(${c}, 0)`);
+    g.fillStyle = s; g.fillRect(0, 0, W, b);
+  }
+  function kick(all) {
+    if (all) views.forEach((v) => { v.dirty = true; });
+    if (!raf) raf = requestAnimationFrame(loop);
+  }
+  function loop(now) {
+    raf = 0;
+    views = views.filter((v) => document.documentElement.contains(v.cv) || (io && io.unobserve(v.cv), false));
+    const act = clothPct() > 0 ? views.filter((v) => v.see) : [];
+    if (!act.length) { last = 0; return; }
+    init();
+    const go = !!gl && !weak && !still(), dt = last ? now - last : 33;
+    // Около 30 кадров в секунду: волне хватает, батарее легче
+    if (dt > 30 || act.some((v) => v.dirty)) {
+      if (go) T += Math.min(dt, 60) / 1000;
+      // Машина без видеокарты (виртуалка, удалённый стол) не тянет — флаг замирает и панель не тормозит
+      if (go && last && dt < 400) { lag += (dt - lag) * 0.06; if (lag > 64) weak = true; }
+      last = now;
+      act.forEach((v) => { if (go || v.dirty) paint(v); if (texture(v.cc).ok) v.dirty = false; });
+    }
+    if (go) raf = requestAnimationFrame(loop);
+  }
+
+  // ── Место на «Обзоре»: от верха страницы до низа заголовка ──
+  const bg = h("div", { id: "cloth", "aria-hidden": "true" }), H = document.documentElement;
+  let key = "", soon = false;
+  const country = () => { const cc = (S.status && S.status.country) || ""; return FLAGS[cc] ? cc : ""; };
+  function top() { H.classList.toggle("cloth-top", !!key && window.scrollY < 6); }
+  function sync() {
+    soon = false;
+    const cc = country(), hd = inApp() && root.dataset.path === "/" ? root.querySelector(".head") : null, h1 = hd && hd.querySelector("h1"), eb = hd && hd.querySelector(".eyebrow");
+    let need = "";
+    if (cc && h1 && clothPct() > 0) {
+      if (!document.body.contains(bg)) document.body.insertBefore(bg, document.body.firstChild);
+      const k = zoomRect(), o = bg.getBoundingClientRect(), W = bg.clientWidth, // Приписка «· обновляю…» у даты — на секунду: рисунок из-за неё не сдвигается
+        box = (el) => { const q = document.createRange(), n = el.textContent.indexOf(" · обновляю"); q.selectNodeContents(el);
+          if (n > 0 && el.firstChild.nodeType === 3 && el.firstChild.length >= n) q.setEnd(el.firstChild, n);
+          return q.getBoundingClientRect(); };
+      const t = box(h1), e = eb ? box(eb) : t, tx = Math.round((Math.max(t.right, e.right) - o.left) / k), pc = H.clientWidth > 720;
+      // Нижний край колышется над подписью и её не задевает
+      const b = Math.round((Math.max(t.bottom - 9 * k, e.bottom - 6 * k) - o.top) / k), z = b + 12, nw = b * 1.5;
+      need = [cc, themeNow(), zoomK(), W, tx, b].join("|");
+      if (need !== key) {
+        // Справа — кнопки шапки: рисунок стоит между ними и текстом
+        const nx = pc ? tx + 70 : Math.min(W - nw, Math.max(W - nw - 66, tx + 6)), far = pc ? Math.min(W, nx + nw + 640) : 0, cv = h("canvas", {});
+        bg.style.height = z + "px";
+        bg.replaceChildren(cv);
+        view(cv, cc, far || W, z, b, nx, tx, far);
+      }
+    }
+    key = need;
+    H.classList.toggle("cloth", !!need);
+    bg.classList.toggle("bad", srvPulse(S.status || {}) === "bad");
+    top();
+    if (need) kick();
+  }
+  const plan = () => { if (!soon) { soon = true; Promise.resolve().then(sync); } };
+  window.addEventListener("scroll", top, { passive: true });
+  window.addEventListener("resize", plan);
+  window.addEventListener("awg-look", () => { plan(); kick(true); });
+  // Шрифт панели подгрузился — заголовок стал другой ширины
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(plan);
+  return { plan, view, country };
+})();
+// Образец в «Теме»: на телефоне окно закрывает «Обзор», яркость видно здесь
+function clothPreview() {
+  const cc = cloth.country();
+  if (!cc) return h("div", { class: "muted small" }, "Страна сервера не определена — флага нет.");
+  const cv = h("canvas", {}), el = h("div", { class: "clothp", "data-name": "cloth-prev", "aria-hidden": "true" }, cv, h("div", { class: "eyebrow" }, countryName(cc)), h("b", {}, "Всё работает"));
+  Promise.resolve().then(() => { const w = el.clientWidth; if (w) cloth.view(cv, cc, w, 84, 78, w - 78 * 1.5 - 14, 126, 0); });
+  return el;
+}
 // Страна сервера вручную: геобазы бывают дружно неправы (сервер в Вене, а адрес
 // «нидерландский»). «Автоматически» — снова по геосервисам; выбор хранит awg2,
 // поэтому он один для бота, Mini App и веб-панели
@@ -1026,9 +1278,9 @@ function serverInfo(anchor) {
   fill();
   close = sheetOpen(box);
   // На широком экране — выпадает из кнопки, а не окном посреди экрана или снизу
-  const vw = document.documentElement.clientWidth;
-  if (anchor && box.parentNode && (railOn() || vw > 720)) {
-    const r = anchor.getBoundingClientRect();
+  const vw = document.documentElement.offsetWidth;
+  if (anchor && box.parentNode && (railOn() || document.documentElement.clientWidth > 720)) {
+    const q = anchor.getBoundingClientRect(), k = zoomRect(), r = { left: q.left / k, right: q.right / k, bottom: q.bottom / k, width: q.width / k };
     box.parentNode.classList.add("pop-bg");
     box.classList.add("pop");
     box.style.top = Math.round(r.bottom + 8) + "px";
@@ -1038,9 +1290,11 @@ function serverInfo(anchor) {
 }
 
 // ── Новый год ─────────────────────────────────────────────
-// По дате на устройстве: 29 декабря – 8 января гирлянда под шапкой, снег на
-// карточках и приветствие на «Обзоре»; в новогоднюю ночь (31 декабря и
-// 1 января) — ещё и снегопад. Без анимаций в системе — без снегопада и мигания.
+// По дате на устройстве: 29 декабря – 8 января сугробы на карточках, лёгкий снег и
+// обратный отсчёт на «Обзоре»; в новогоднюю ночь (31 декабря и 1 января) —
+// снегопад на всех экранах, в полночь и при первом заходе в новом году — салют;
+// кнопка «Салют» до полуночи 1 января не нажимается, дальше работает до 8 января. Снег, сугробы и
+// салют рисует fx.js. «Меньше движения» в системе — без снега и салюта.
 // Тумблер в «Теме» действует до конца ближайшего сезона (до 9 января), потом — снова само:
 // выключил — без украшений в эти праздники; включил заранее — украшения уже сейчас.
 const nyAfter = (d) => d.getMonth() === 0 && d.getDate() <= 8;
@@ -1055,25 +1309,51 @@ function nySeason(d = new Date()) {
 }
 
 function nyApply() {
-  const ny = nySeason();
-  document.documentElement.classList.toggle("ny-on", !!ny);
-  if (ny) topEl.append(h("div", { class: "ny-garland", "aria-hidden": "true" }, Array.from({ length: 80 }, () => h("i"))));
-  let snow = document.getElementById("ny-snow");
-  if (ny && ny.snow && !snow) {
-    snow = h("div", { id: "ny-snow", "aria-hidden": "true" });
-    for (let i = 0; i < 36; i++) {
-      const sz = 3 + Math.random() * 4.5, dur = 9 + Math.random() * 9;
-      snow.append(h("i", { style: `left:${(Math.random() * 100).toFixed(1)}%;width:${sz.toFixed(1)}px;height:${sz.toFixed(1)}px;`
-        + `opacity:${(0.45 + Math.random() * 0.5).toFixed(2)};animation-duration:${dur.toFixed(1)}s;animation-delay:-${(Math.random() * dur).toFixed(1)}s` }));
-    }
-    document.body.append(snow);
-  } else if (!(ny && ny.snow) && snow) snow.remove();
+  document.documentElement.classList.toggle("ny-on", !!nySeason());
 }
 
+// До Нового года: дни, часы, минуты; в последние сутки — с секундами
+function nyLeft(year) {
+  const end = new Date(year, 0, 1).getTime(), box = h("div", { class: "ny-row", role: "timer", "data-name": "ny-left" }), u = {};
+  const unit = (k, n, names) => {
+    if (!u[k]) box.append(u[k] = h("div", { class: "ny-u" }, h("b", { class: "ua-n" }), h("span", {})));
+    rollText(u[k].firstChild, String(n)); u[k].lastChild.textContent = plural(n, ...names);
+  };
+  const draw = () => {
+    const s = Math.max(0, Math.ceil((end - Date.now()) / 1000)), d = Math.floor(s / 86400);
+    if (d) unit("d", d, ["день", "дня", "дней"]); else if (u.d) { u.d.remove(); delete u.d; }
+    unit("h", Math.floor(s / 3600) % 24, ["час", "часа", "часов"]); unit("m", Math.floor(s / 60) % 60, ["минута", "минуты", "минут"]);
+    if (!d) unit("s", s % 60, ["секунда", "секунды", "секунд"]);
+    return s;
+  };
+  draw();
+  const t = setInterval(() => {
+    if (box.isConnected === false) { clearInterval(t); return; }
+    if (draw() > 0) return;
+    clearInterval(t);
+    if (curPath() === "/") render();
+    if (window.fest) window.fest.salute(year);
+  }, 1000);
+  return box;
+}
+const nyToy = () => {
+  const box = h("div", { class: "ny-toy", "aria-hidden": "true" });
+  // Рисунок свой, без данных с сервера
+  box.innerHTML = `<svg viewBox="0 0 78 112"><defs><radialGradient id="nyb" cx=".36" cy=".3" r=".78"><stop offset="0" stop-color="#ffd7d2"/><stop offset=".22" stop-color="#ff6b5e"/><stop offset=".62" stop-color="#e0261f"/><stop offset="1" stop-color="#7d0b14"/></radialGradient>
+<linearGradient id="nyg" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="#b9832b"/><stop offset=".4" stop-color="#ffe6a3"/><stop offset="1" stop-color="#a8701c"/></linearGradient><clipPath id="nyc"><circle cx="39" cy="77" r="29"/></clipPath></defs>
+<path d="M39 0V40" stroke="#ffe6a3" stroke-opacity=".7" stroke-width="1.2"/><circle cx="39" cy="42" r="4" fill="none" stroke="url(#nyg)" stroke-width="1.8"/><rect x="32" y="45" width="14" height="7" rx="2" fill="url(#nyg)"/>
+<circle cx="39" cy="77" r="29" fill="url(#nyb)"/><g clip-path="url(#nyc)" fill="none" stroke-linecap="round"><path d="M6 70Q39 88 72 70M6 84Q39 102 72 84" stroke="#fff" stroke-opacity=".34" stroke-width="1.6"/><path d="M6 77Q39 95 72 77" stroke="#ffe6a3" stroke-width="3.4" stroke-dasharray=".1 7.6"/></g>
+<ellipse cx="28" cy="63" rx="8.5" ry="5.2" transform="rotate(-38 28 63)" fill="#fff" fill-opacity=".62"/><path d="M60 88A24 24 0 0 1 46 100" fill="none" stroke="#fff" stroke-opacity=".3" stroke-width="2.4" stroke-linecap="round"/></svg>`;
+  return box;
+};
 const nyCard = () => {
   const ny = nySeason();
-  return ny ? h("div", { class: "ny-card", "data-name": "newyear" }, h("div", { class: "ny-ico" }, ny.before ? "🎄" : "🎆"),
-    h("div", {}, h("b", {}, ny.before ? `С наступающим ${ny.year}!` : `С Новым ${ny.year} годом!`), h("span", {}, "Спасибо, что ты с Тулзой"))) : null;
+  if (!ny) return null;
+  const go = h("button", { class: "ny-go", disabled: ny.before, onclick: () => window.fest && window.fest.salute(ny.year) }, icon("sparkles"), "Салют");
+  const left = ny.before ? nyLeft(ny.year) : h("div", { class: "ny-row" });
+  left.append(go);
+  return h("div", { class: "ny-card", "data-name": "newyear" }, h("div", { class: "ny-sky", "aria-hidden": "true" }, h("i"), h("i"), h("i")),
+    h("div", { class: "ny-t" }, h("b", { class: "ny-h" }, ny.before ? `С наступающим ${ny.year}!` : `С Новым ${ny.year} годом!`), h("span", {}, "Спасибо, что ты с Тулзой"), left), nyToy());
 };
 
 function drawTop() {
@@ -1087,7 +1367,7 @@ function drawTop() {
   // Страна и состояние awg0 — и в подписи для чтения с экрана: точка состояния цветом ничего не говорит
   const tip = ["О сервере", cc ? countryName(cc) : null, srvState(st)].filter(Boolean).join(" · ");
   const flag = app && S.status ? h("button", { class: "cflag", "aria-label": tip, title: tip, onclick: (ev) => serverInfo(ev.currentTarget) },
-  flagEl(cc, 24) || h("span", { class: "cc" }, cc || icon("globe")), h("i", { class: "pulse " + srvPulse(st) })) : null;
+  h("span", { class: "fbox" }, flagEl(cc, 24) || h("span", { class: "cc" }, cc || icon("globe")), h("i", { class: "pulse " + srvPulse(st) }))) : null;
   const upd = hasUpd();
   // «Карточки» на телефоне и в узком окне: знак и версия «таблеткой», справа — значки
   // без рамок и меню-«бутерброд» (нижней панели разделов нет)
@@ -1117,6 +1397,7 @@ function drawTop() {
     app ? null : supportButton()].filter(Boolean));
   nyApply();
   drawNav();
+  cloth.plan();
   // Флаг в шапке — новый: окно, открытое по флагу, вернёт фокус ему, а не в пустоту
   const nf = topEl.querySelector(".cflag");
   traps.forEach((t) => { if (nf && t.back && t.back.classList && t.back.classList.contains("cflag") && !document.body.contains(t.back)) t.back = nf; });
@@ -1504,6 +1785,7 @@ async function show(path, target, my) {
     target.classList.remove("reloading");
     target.replaceChildren(...egrid(nodes.flat(Infinity).filter((n) => n != null && n !== false)));
     if (rec && !spin && !rec.first) rec.first = Math.round(performance.now() - t0);
+    if (!inDrawer) cloth.plan();
   }, live, drawer: inDrawer };
   // Тот же экран обновляется после действия — прежнее остаётся на месте (без
   // «Загрузка…» и прыжка наверх), пока не придёт новое; нажать в нём нельзя
@@ -1520,7 +1802,7 @@ async function show(path, target, my) {
     else {
       if (inDrawer) target.scrollTop = 0;
       else { window.scrollTo(0, 0); S.listShown = false; S.listRedraw = null; }
-      if (snap) { target.replaceChildren(...snap); target.classList.add("reloading"); }
+      if (snap) { target.replaceChildren(...snap); target.classList.add("reloading"); if (!inDrawer) cloth.plan(); }
       else { spin = true; ctx.put(h("div", { class: "spin" }, "Загрузка…")); spin = false; }
     }
     try {
@@ -1587,59 +1869,116 @@ const tidy = (l) => {
 };
 
 // ── Анимация «Обновить» ───────────────────────────────────
-// Один компонент, три вида (LOOK.upd). Цвет — акцент темы. Доля — та же, что у
-// шкалы по журналу; показанное число догоняет её плавно (вернулась связь —
-// пройденное «добегает» за секунду, а не прыгает). wait — связи нет: бот и панель
-// перезапускаются, задача на сервере идёт дальше.
+// Один компонент, три вида (LOOK.upd): кольцо; знак Тулзы, который наливается цветом, и тонкая полоса
+// под ним; шар с жидкостью. Цвет — акцент темы. Доля — та же, что у шкалы по журналу; показанное число
+// догоняет её плавно (вернулась связь — пройденное «добегает», а не прыгает). wait — связи нет: бот и
+// панель перезапускаются, задача на сервере идёт дальше.
 const UA_STEPS = ["awg2", "бот и панель", "перезапуск"];
 const uaStep = (p) => (p < 45 ? 0 : p < 92 ? 1 : 2);
+const stillUi = () => !!window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+// Цифры сменяются по одной: прежняя уходит вверх, новая приходит снизу. quick — без движения
+function rollText(el, text, quick) {
+  if (el.dataset.v === text) return;
+  const was = el.dataset.v || "", now = performance.now();
+  quick = quick || was.length !== text.length || !el.animate || stillUi() || now - (el.__at || 0) < 110;
+  el.dataset.v = text; el.__at = now;
+  if (quick) { el.replaceChildren(...[...text].map((c) => h("span", { class: /\d/.test(c) ? "dg" : "dg s" }, h("i", {}, c)))); return; }
+  [...text].forEach((c, i) => {
+    if (was[i] === c) return;
+    const box = el.children[i], old = box.lastChild, nw = h("i", {}, c), o = { duration: 340, easing: "cubic-bezier(.22, 1, .36, 1)" };
+    [...box.children].forEach((x) => { if (x !== old) x.remove(); });
+    old.className = "bye"; box.append(nw);
+    old.animate([{ transform: "none", opacity: 1 }, { transform: "translateY(-55%) scale(.8)", opacity: 0 }], o).onfinish = () => old.remove();
+    nw.animate([{ transform: "translateY(55%) scale(.8)", opacity: 0 }, { transform: "none", opacity: 1 }], o);
+  });
+}
+// Шар с жидкостью: уровень — доля, волна живёт от прибавки и затихает; текст светлеет там, где залит
+function uaOrb() {
+  const cv = h("canvas", { class: "ua-orb", "aria-hidden": "true" }), g = cv.getContext("2d");
+  let p = 0, kick = 0, t = 0, last = 0, raf = 0, num = "0%", sub = "", fin = 0, wait = false, col = null, age = 9, bub = [];
+  const colors = () => { const s = getComputedStyle(cv), v = (k, d) => (s.getPropertyValue(k) || d).trim();
+    col = { acc: s.color, ink: v("--acc-ink", "#fff"), text: v("--text", "#fff"), sans: v("--sans", "sans-serif") }; age = 0; };
+  function draw(now) {
+    raf = 0;
+    if (cv.isConnected === false) { last = 0; return; }
+    const dt = last ? Math.min(0.05, (now - last) / 1000) : 0.016, still = stillUi(); last = now; t += dt; age += dt;
+    if (!col || age > 0.5) colors();
+    const D = cv.clientWidth || 190, k = Math.min(2.5, (window.devicePixelRatio || 1) * zoomRect());
+    if (cv.width !== Math.round(D * k)) cv.width = cv.height = Math.round(D * k);
+    kick *= Math.exp(-dt * 1.1);
+    if (fin && fin < 1) fin = Math.min(1, fin + dt / 0.6);
+    const R = D / 2, lvl = D - (D + 14) * p / 100 + 4 + (wait && !still ? Math.sin(t * 2) * 2.5 : 0), amp = still ? 0 : (2.2 + kick * 8) * Math.min(1, p / 8) * (p > 97 ? 0.3 : 1);
+    const surf = (a, w, ph) => (x) => lvl + a * Math.sin(x / D * 7 + t * w + ph) + a * 0.5 * Math.sin(x / D * 12 - t * w * 0.7 + ph);
+    const body = (f) => { g.beginPath(); g.moveTo(0, D); for (let x = 0; x <= D; x += 4) g.lineTo(x, f(x)); g.lineTo(D, D); g.closePath(); };
+    g.setTransform(k, 0, 0, k, 0, 0); g.clearRect(0, 0, D, D); g.save();
+    g.beginPath(); g.arc(R, R, R - 1, 0, 7); g.clip();
+    g.fillStyle = col.acc; g.globalAlpha = 0.1; g.fillRect(0, 0, D, D);
+    g.globalAlpha = 0.38; body(surf(amp * 1.25, -1.7, 2)); g.fill();
+    const front = surf(amp, 2.3, 0), text = (c) => {
+      g.fillStyle = g.strokeStyle = c; g.textAlign = "center"; g.textBaseline = "alphabetic"; g.globalAlpha = 1;
+      if (fin) {                              // галочка рисуется одним движением
+        const q = [[-0.17, 0.02], [-0.045, 0.145], [0.19, -0.12]].map(([a, b]) => [R + a * D, R - D * 0.05 + b * D]), e = 1 - Math.pow(1 - fin, 3), l1 = 0.38;
+        g.lineWidth = D * 0.055; g.lineCap = g.lineJoin = "round"; g.beginPath(); g.moveTo(...q[0]);
+        const m = (a, b, u) => [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u];
+        g.lineTo(...m(q[0], q[1], Math.min(1, e / l1))); if (e > l1) g.lineTo(...m(q[1], q[2], (e - l1) / (1 - l1))); g.stroke();
+      } else { g.font = `750 ${D * 0.225}px ${col.sans}`; g.fillText(num, R, R + D * 0.05); }
+      g.font = `500 ${Math.max(11, D * 0.07)}px ${col.sans}`; g.globalAlpha = 0.85; g.fillText(sub, R, R + D * (fin ? 0.235 : 0.175)); };
+    text(col.text);
+    body(front); g.save(); g.clip();
+    g.globalAlpha = 1; g.fillStyle = col.acc; g.fillRect(0, 0, D, D);
+    const sh = g.createLinearGradient(0, lvl, 0, D); sh.addColorStop(0, "rgba(255,255,255,.26)"); sh.addColorStop(0.35, "rgba(255,255,255,0)"); sh.addColorStop(1, "rgba(0,0,0,.2)");
+    g.fillStyle = sh; g.fillRect(0, 0, D, D);
+    if (!still && !fin && p > 12 && bub.length < 7 && Math.random() < dt * 1.6) bub.push({ x: R + (Math.random() - 0.5) * D * 0.7, y: D, r: 1 + Math.random() * 2.4, s: Math.random() * 6 });
+    bub = bub.filter((b) => { b.y -= (16 + b.r * 9) * dt; b.x += Math.sin(t * 2.4 + b.s) * 6 * dt; g.globalAlpha = 0.34; g.fillStyle = "#fff"; g.beginPath(); g.arc(b.x, b.y, b.r, 0, 7); g.fill(); return b.y > lvl + 4; });
+    text(col.ink); g.restore(); g.restore();
+    if (!still && !(fin >= 1 && kick < 0.02)) raf = requestAnimationFrame(draw); else last = 0;
+  }
+  const go = () => { if (!raf) raf = requestAnimationFrame(draw); };
+  return { el: cv, set(v) { kick = Math.min(1, kick + Math.max(0, v - p) * 0.12); p = v; go(); }, text(n, s) { num = n; sub = s; go(); },
+    wait(on) { wait = on; go(); }, done() { fin = 0.001; kick = Math.max(kick, 0.6); go(); }, recolor() { col = null; go(); } };
+}
+let uaId = 0;
 function updAnim(kind, mini = false) {
-  const svgEl = (tag, a) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); Object.entries(a).forEach(([k, v]) => e.setAttribute(k, v)); return e; };
   const root = h("div", { class: `ua ua--${kind}` + (mini ? " mini" : ""), "data-name": "upd-anim", role: "progressbar",
     "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": "0", "aria-label": "Ход обновления" });
-  const num = h("b", { class: "ua-n" }, "0%"), sub = h("small", { class: "ua-s" }, UA_STEPS[0]);
-  const center = h("div", { class: "ua-c" }, h("div", {}, num, sub));
-  let arc = null, fill = null, tok = null, sts = [], steps = [], liquid = null, conf = null, chip = null;
+  const num = h("b", { class: "ua-n" }), sub = h("small", { class: "ua-s" }, UA_STEPS[0]);
+  const chip = h("div", { class: "ua-chip" });
   const C = 2 * Math.PI * 80;
+  let arc = null, head = null, fill = null, ink = null, orb = null;
+  const check = () => svg("path", { class: "ua-ck", d: "M70 101 L91 122 L131 79", fill: "none", "stroke-width": 11, "stroke-linecap": "round", "stroke-linejoin": "round" });
   if (kind === "ring") {
-    const s = svgEl("svg", { viewBox: "0 0 200 200", "aria-hidden": "true" });
-    s.append(svgEl("circle", { class: "ua-orbit", cx: 100, cy: 100, r: 94, fill: "none", "stroke-width": 2, "stroke-dasharray": "2 9" }),
-      svgEl("circle", { class: "ua-track", cx: 100, cy: 100, r: 80, fill: "none", "stroke-width": 11 }),
-      arc = svgEl("circle", { class: "ua-arc", cx: 100, cy: 100, r: 80, fill: "none", "stroke-width": 11, "stroke-linecap": "round",
-        transform: "rotate(-90 100 100)", "stroke-dasharray": C.toFixed(2), "stroke-dashoffset": C.toFixed(2) }));
-    root.append(h("div", { class: "ua-ring" }, s, center));
-    if (!mini) root.append(h("div", { class: "ua-steps" }, steps = UA_STEPS.map((t) => h("div", { class: "ua-step" }, h("i"), t))));
-    root.append(conf = h("div", { class: "ua-conf" }));
+    const id = "uag" + (++uaId), ring = (cls, more) => svg("circle", Object.assign({ class: cls, cx: 100, cy: 100, r: 80, fill: "none", "stroke-width": 15, "stroke-linecap": "round", transform: "rotate(-90 100 100)" }, more));
+    head = svg("circle", { class: "ua-head", cx: 100, cy: 20, r: 3 });
+    root.append(h("div", { class: "ua-ring" }, h("i", { class: "ua-aura" }), svg("svg", { viewBox: "0 0 200 200", "aria-hidden": "true" },
+      svg("defs", {}, svg("linearGradient", { id, x1: 0, y1: 0, x2: 1, y2: 1 }, svg("stop", { offset: 0, class: "ua-g0" }), svg("stop", { offset: 1, class: "ua-g1" }))),
+      ring("ua-halo", {}), ring("ua-track", {}), arc = ring("ua-arc", { stroke: `url(#${id})`, "stroke-dasharray": C.toFixed(2), "stroke-dashoffset": C.toFixed(2) }), head,
+      svg("g", { class: "ua-comet" }, ring("", { stroke: `url(#${id})`, "stroke-dasharray": `${(C * 0.2).toFixed(1)} ${C.toFixed(1)}` })), check()),
+    h("div", { class: "ua-c" }, h("div", {}, num, sub))));
   } else if (kind === "line") {
-    fill = h("div", { class: "ua-fill" }); tok = h("div", { class: "ua-tok" });
-    sts = UA_STEPS.map((t, i) => h("div", { class: "ua-st", style: `left:${["22px", "50%", "calc(100% - 22px)"][i]}` }, h("em", {}, String(i + 1)), h("span", {}, t)));
-    chip = h("div", { class: "ua-chip" });
-    root.append(h("div", { class: "ua-line" }, h("div", { class: "ua-rail" }), fill, ...sts, tok), h("div", { class: "ua-mid" }, num, sub), chip,
-      conf = h("div", { class: "ua-conf" }));
+    ink = h("img", { class: "ua-ink", src: tzIcon(true), alt: "" });
+    root.append(h("div", { class: "ua-logo" }, h("i", { class: "ua-aura" }), h("img", { class: "ua-gray", src: tzIcon(true), alt: "" }), ink),
+      h("div", { class: "ua-bar" }, fill = h("i")), h("div", { class: "ua-mid" }, num, sub));
   } else {
-    const wave = (cls, d) => { const s = svgEl("svg", { class: "ua-wave " + cls, viewBox: "0 0 400 18", preserveAspectRatio: "none", "aria-hidden": "true" });
-      s.append(svgEl("path", { d })); return s; };
-    liquid = h("div", { class: "ua-liq" }, wave("a", "M0 9 Q25 0 50 9 T100 9 T150 9 T200 9 T250 9 T300 9 T350 9 T400 9 V18 H0Z"),
-      wave("b", "M0 9 Q25 18 50 9 T100 9 T150 9 T200 9 T250 9 T300 9 T350 9 T400 9 V18 H0Z"));
-    conf = h("div", { class: "ua-conf" });
-    root.append(h("div", { class: "ua-tank" }, liquid, center, conf));
+    orb = uaOrb();
+    root.append(h("div", { class: "ua-ball" }, h("i", { class: "ua-aura" }), orb.el, h("i", { class: "ua-glass" })));
   }
+  const steps = mini ? [] : UA_STEPS.map((t) => h("div", { class: "ua-step" }, h("i", {}, icon("check")), h("span", {}, t)));
+  if (!mini) root.append(h("div", { class: "ua-foot" }, h("div", { class: "ua-steps" }, steps), chip));
   let shown = 0, target = 0, raf = 0, step = -1, done = false, fin = false, last = 0;
+  const say = (s) => { sub.textContent = s; if (orb) orb.text(Math.floor(shown) + "%", s); };
   const paint = () => {
     const p = Math.max(0, Math.min(100, shown));
     root.setAttribute("aria-valuenow", String(Math.round(p)));
-    if (!done) num.textContent = Math.floor(p) + "%";
-    if (arc) arc.setAttribute("stroke-dashoffset", (C * (1 - p / 100)).toFixed(2));
-    if (fill) { const w = `calc((100% - 44px) * ${(p / 100).toFixed(4)})`; fill.style.width = w; tok.style.left = `calc(22px + ${w})`; }
-    if (liquid) liquid.style.height = (p * 0.86).toFixed(1) + "%";
+    if (!done) rollText(num, Math.floor(p) + "%", fin);
+    if (arc) { arc.setAttribute("stroke-dashoffset", (C * (1 - p / 100)).toFixed(2)); head.setAttribute("transform", `rotate(${(p * 3.6).toFixed(2)} 100 100)`); arc.style.opacity = head.style.opacity = p < 0.6 ? 0 : ""; }
+    if (fill) { fill.style.width = p.toFixed(2) + "%"; ink.style.webkitMaskSize = ink.style.maskSize = `100% ${(p * 1.12).toFixed(1)}%`; }
+    if (orb) { orb.set(p); orb.text(Math.floor(p) + "%", sub.textContent); }
     // Шаги загораются по одному, даже если журнал принёс сразу два
     const st = done ? 3 : uaStep(p);
     if (st !== step) {
       step = st;
-      if (!done) sub.textContent = UA_STEPS[st];
-      const mark = (els, cls) => els.forEach((e, i) => { e.className = cls + (i < st ? " ok" : i === st ? " on" : ""); });
-      mark(steps, "ua-step"); mark(sts, "ua-st");
-      sts.forEach((e, i) => { e.firstChild.replaceChildren(i < st ? icon("check") : String(i + 1)); });
+      if (!done) say(UA_STEPS[st]);
+      steps.forEach((e, i) => { e.className = "ua-step" + (i < st ? " ok" : i === st ? " on" : ""); });
     }
   };
   // Плавно, по времени кадра: цель растёт раз в полторы секунды понемногу —
@@ -1656,26 +1995,20 @@ function updAnim(kind, mini = false) {
     else { raf = 0; last = 0; }
   };
   const go = () => { if (!raf) raf = requestAnimationFrame(loop); };
-  paint();                        // положение точки, шаги и 0% — сразу, до первого кадра
+  paint();                        // положение, шаги и 0% — сразу, до первого кадра
   return {
     el: root,
     set(p) { target = Math.max(target, Math.min(100, p)); go(); },
-    wait(on) { root.classList.toggle("wait", !!on); if (!done) sub.textContent = on ? "жду связь…" : UA_STEPS[Math.max(0, step)]; },
+    wait(on) { root.classList.toggle("wait", !!on); if (orb) orb.wait(!!on); if (!done) say(on ? "жду связь…" : UA_STEPS[Math.max(0, step)]); },
     finish(ok, ver) {
-      root.classList.remove("wait");
-      if (!ok) { root.classList.add("bad"); sub.textContent = "ошибка"; return; }
+      root.classList.remove("wait"); if (orb) orb.wait(false);
+      if (!ok) { root.classList.add("bad"); say("ошибка"); if (orb) orb.recolor(); return; }
       target = 100; fin = true; go();
       setTimeout(() => {
-        done = true; root.classList.add("done"); step = -1; paint();
-        // Галочка — значок в стиле остальных, а не символ шрифта
-        num.replaceChildren(kind === "wave" && ver ? ver : icon("check")); sub.textContent = "обновлено";
-        if (chip) chip.textContent = ver ? "Готово: " + ver : "Готово";
-        if (conf && LOOK.confetti !== false && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-          let seed = 7; const rnd = () => (seed = seed * 16807 % 2147483647) / 2147483647;
-          const cols = ["var(--acc)", "var(--amber)", "var(--blue)", "var(--violet)", "var(--red)"];
-          conf.replaceChildren(...Array.from({ length: 30 }, (_, i) => h("i", { style:
-            `left:${(rnd() * 100).toFixed(1)}%;background:${cols[i % cols.length]};animation-delay:${(rnd() * 0.5).toFixed(2)}s` })));
-        }
+        done = true; root.classList.add("done"); step = -1; shown = target; paint(); say("обновлено");
+        if (orb) orb.done();
+        chip.replaceChildren(icon("check"), ver ? `AWG Toolza ${ver}` : "Готово");
+        if (LOOK.confetti !== false && window.fest) window.fest.confetti(root);
       }, 700);
     },
   };
@@ -2333,7 +2666,7 @@ function swiper(slides, tabs, i0, onGo) {
     }
     if (!horiz) return;
     if (ev.cancelable) ev.preventDefault();
-    dx = x - x0;
+    dx = (x - x0) / zoomK();
     // За крайним окном лента тянется туго
     const edge = (cur === 0 && dx > 0) || (cur === slides.length - 1 && dx < 0);
     track.style.transform = `translateX(${-cur * track.clientWidth + (edge ? dx / 3 : dx)}px)`;
@@ -2493,41 +2826,146 @@ function homeAlerts(d) {
   ].filter(Boolean);
 }
 
-// Трафик за 14 дней: у «Все» при нескольких клиентах — столбцы по клиентам,
-// у одного клиента — линия по дням
-function trafficBox(t) {
-  if (!t || !t.total) return null;
-  const rows = (t.clients || []).slice(0, 15), per = {};
-  const body = h("div"), chips = h("div", { class: "chips", style: "margin-bottom:6px" });
-  const box = h("section", { class: "box", "data-name": "traffic" }, h("header", {}, h("h3", {}, "Трафик · 14 дней"),
-    h("div", { class: "r" }, h("b", { class: "mono", style: "color:var(--text)" }, fmtBytes(t.total)))), h("div", { class: "in" }, chips, body));
+// Трафик за период (кнопками, запоминается): линия по дням или неделям — всего сервера
+// или одного клиента. Чей — выбирается в листе с поиском: ряд кнопок на сорок имён
+// занимал весь экран. first — что загрузил обзор (homeExtraLoad); другой период и
+// клиент — по нажатию
+function trafficBox(first) {
+  if (!first || !(first.total || first.since)) return null;
+  const got = {}, wait = {}, key = (days, sel) => days + "|" + sel, sum = (c) => c.rx + c.tx;
+  got[key(first.want || 14, "")] = first;
+  const pills = h("div"), who = h("div", { class: "tfwho" }), body = h("div");
+  const total = h("b", { class: "mono", style: "color:var(--text)" });
+  const box = h("section", { class: "box", "data-name": "traffic" }, h("header", {}, h("h3", {}, "Трафик"),
+    h("div", { class: "r" }, total)), h("div", { class: "in" }, pills, who, body));
+  const now = () => trafDays("traffic-days", 14), pick = (name) => { setPref("traffic-client", name); draw(); };
+  // Ответ на прежний выбор кладётся в got, а рисуется только нынешний; прежний график до ответа — бледный
+  function load(days, sel) {
+    const k = key(days, sel);
+    if (!body.querySelector(".chart")) body.replaceChildren(loadingRow());
+    body.setAttribute("aria-busy", "true");
+    if (wait[k]) return;
+    wait[k] = true;
+    call("traffic", "daily", sel || "all", days).then((d) => { got[k] = d || {}; wait[k] = false; draw(); })
+      .catch((e) => {
+        wait[k] = false;
+        if (now() !== days) return;
+        if (!got[key(days, "")]) total.textContent = "—";
+        body.removeAttribute("aria-busy");
+        body.replaceChildren(h("div", { class: "bad" }, "❌ " + e.message));
+      });
+  }
   function draw() {
-    let sel = pref("traffic-client", "");
-    if (sel && !rows.some((c) => c.name === sel)) sel = "";
-    const pick = (name) => { setPref("traffic-client", name); draw(); };
-    chips.replaceChildren(...(rows.length > 1 ? [["", "Все"], ...rows.map((c) => [c.name, c.name])].map(([k, label]) =>
-      h("button", { class: k === sel ? "on" : null, onclick: () => pick(k) }, label)) : []));
-    if (!sel && rows.length > 1) {
-      const labels = rows.length <= 8 ? h("div", { class: "bl", style: `grid-template-columns:repeat(${rows.length},1fr)` },
-        rows.map((c) => h("span", {}, c.name))) : null;
-      body.replaceChildren(barChart(rows.map((c) => ({ label: c.name, value: c.rx + c.tx,
-        detail: `↓ ${fmtBytes(c.rx)} · ↑ ${fmtBytes(c.tx)}` })), { def: 0, axis: labels }));
-    } else if (!sel) {
-      body.replaceChildren(lineChart(t, { H: 64 }));
-    } else if (per[sel]) {
-      body.replaceChildren(lineChart(per[sel], { H: 64 }));
-    } else {
-      body.replaceChildren(h("div", { class: "muted small", style: "padding:20px 0;text-align:center" }, "Загружаю…"));
-      call("traffic", "daily", sel, 14).then((d) => { per[sel] = d; draw(); }).catch(() => { setPref("traffic-client", ""); draw(); });
-    }
+    const days = now(), t = got[key(days, "")];
+    pills.replaceChildren(trafPills(days, (n) => { setPref("traffic-days", n); draw(); }));
+    if (!t) { total.textContent = "…"; return load(days, ""); }
+    const rows = t.clients || [], mine = rows.find((c) => c.name === pref("traffic-client", "")), sel = mine ? mine.name : "";
+    total.textContent = fmtBytes(mine ? sum(mine) : t.total);
+    const pct = (c) => { const p = sum(c) * 100 / (t.total || 1); return p && p < 1 ? "меньше 1%" : Math.round(p) + "%"; };
+    who.replaceChildren(...(rows.length > 1 && t.total ? [
+      h("button", { class: "tfpick", "aria-haspopup": "dialog", onclick: () => trafficPick(rows, sel, t.total, pick) }, icon(mine ? "user" : "users"),
+        h("span", {}, h("b", {}, mine ? mine.name : "Все клиенты"),
+          h("small", {}, mine ? pct(mine) + " трафика сервера" : `больше всех ${rows[0].name}, ${pct(rows[0])}`)),
+        h("em", {}, String(rows.length)), icon("chevron-down")),
+      mine ? h("button", { class: "tfall", title: "Все клиенты", "aria-label": "Показать всех клиентов", onclick: () => pick("") }, icon("x")) : null].filter(Boolean) : []));
+    const one = got[key(days, sel)];
+    if (t.total && !one) return load(days, sel);
+    body.removeAttribute("aria-busy");
+    body.replaceChildren(t.total ? lineChart(one, { H: 64 }) : h("div", { class: "muted small" }, "За этот период трафика не было."));
   }
   draw();
+  return box;
+}
+// Чей трафик показать: все клиенты с объёмом и долей от самого большого, сверху поиск
+function trafficPick(rows, sel, all, pick) {
+  const sum = (c) => c.rx + c.tx, max = Math.max(1, ...rows.map(sum)), list = h("div", { class: "tflist" });
+  const q = rows.length > 8 ? h("input", { type: "search", placeholder: "Имя клиента", "aria-label": "Найти клиента", autocomplete: "off" }) : null;
+  let close = null;
+  const row = (name, title, v, part) => h("button", { class: "tfrow" + (name === sel ? " on" : ""), "aria-pressed": String(name === sel), onclick: () => { close(); pick(name); } },
+    h("b", {}, title), h("span", { class: "mono" }, v ? fmtBytes(v) : "нет"),
+    part == null ? null : h("i", { "aria-hidden": "true" }, h("i", { style: `width:${v ? Math.max(1, part * 100).toFixed(1) : 0}%` })));
+  const fill = () => {
+    const s = (q ? q.value : "").trim().toLowerCase(), hits = rows.filter((c) => c.name.toLowerCase().indexOf(s) >= 0);
+    list.replaceChildren(...[s ? null : row("", "Все клиенты", all), ...hits.map((c) => row(c.name, c.name, sum(c), sum(c) / max)),
+      hits.length ? null : h("div", { class: "muted small", style: "padding:14px 6px" }, "Такого клиента нет")].filter(Boolean));
+  };
+  if (q) q.oninput = fill;
+  fill();
+  const box = h("div", { class: "sheet tfsheet", tabindex: "-1", "data-name": "traffic-pick" }, h("h3", {}, "Чей трафик показать"),
+    q ? h("div", { class: "search" }, icon("search"), q) : null, list);
+  close = sheetOpen(box);
+  if (q && !desk()) box.focus({ preventScroll: true });      // на телефоне клавиатура сама не выскакивает
+}
+
+// События: две последних строки, по кнопке — до четырёх. «Очистить» прячет прежние на этом
+// устройстве, журнал на сервере цел. Отметка — минута самого нового события и сколько их в ней
+// было: пришедшее позже в ту же минуту не потеряется
+function eventsBox(events) {
+  const SHOW = 2, MAX = 4, at = (e) => e.day + " " + e.time;
+  const feed = h("div", { class: "feed" }), foot = h("div", { class: "evfoot" });
+  const clr = h("button", { class: "lnk", onclick: () => slide(() => {
+    const k = at(events[0]);
+    setPref("events-cut", k + "|" + events.filter((e) => at(e) === k).length); S.evOpen = false;
+  }) }, "очистить");
+  const el = box("События", [clr, linkTo("журнал →", "/log/expire")], feed, foot);
+  el.setAttribute("data-name", "events");
+  function fresh() {
+    const [k, n] = pref("events-cut", "").split("|");
+    if (!k) return events;
+    const same = events.filter((e) => at(e) === k);
+    return events.filter((e) => at(e) > k).concat(same.slice(0, Math.max(0, same.length - Number(n || 1))));
+  }
+  function paint() {
+    const v = fresh(), top = Math.min(MAX, v.length), n = S.evOpen ? top : Math.min(SHOW, top);
+    feed.replaceChildren(...v.slice(0, n).map(evRow));
+    feed.hidden = !n; clr.hidden = !v.length;
+    foot.replaceChildren(...(!events.length ? [h("span", { class: "muted small" }, "Блокировок по сроку и лимиту ещё не было.")]
+      : !v.length ? [h("span", { class: "muted small" }, "Новых событий нет"), h("button", { class: "lnk", onclick: () => slide(() => setPref("events-cut", "")) }, "вернуть")]
+        : top > SHOW ? [h("button", { class: "lnk", "aria-expanded": String(!!S.evOpen), onclick: () => slide(() => { S.evOpen = !S.evOpen; }) }, S.evOpen ? "свернуть" : `ещё ${top - SHOW}`)] : []));
+    foot.hidden = !foot.childElementCount;
+  }
+  // Высота меняется плавно (на ПК блоки в ряд одной высоты — менять нечего); нажатая кнопка перерисована — фокус на её месте
+  function slide(change) {
+    const a = el.offsetHeight;
+    change(); paint();
+    const b = el.offsetHeight, f = foot.querySelector("button") || (clr.hidden ? null : clr);
+    if (f && !el.contains(document.activeElement)) f.focus({ preventScroll: true });
+    if (a !== b && !desk() && el.animate && !matchMedia("(prefers-reduced-motion: reduce)").matches)
+      el.animate([{ height: a + "px", overflow: "hidden" }, { height: b + "px", overflow: "hidden" }], { duration: 320, easing: "cubic-bezier(.22, 1, .36, 1)" });
+  }
+  paint();
+  return el;
+}
+
+// График одного клиента в его карточке: период — кнопками, запоминается
+function clientTraffic(name) {
+  const box = h("div"), pills = h("div", { style: "margin-top:12px" }), body = h("div");
+  let gen = 0;
+  async function load(first) {
+    const my = ++gen, days = trafDays("client-days", 30);
+    pills.replaceChildren(trafPills(days, (n) => { setPref("client-days", n); load(false); }));
+    if (!first) body.replaceChildren(loadingRow());
+    try {
+      const t = await call("traffic", "daily", name, days);
+      if (my !== gen) return;
+      if (first && !(t && (t.total || t.since))) return;      // трафика ещё не было — и графика нет
+      body.replaceChildren(t.total ? lineChart(t) : h("div", { class: "muted small" }, "За этот период трафика не было."));
+      if (first) box.append(pills, body);
+    } catch (e) { if (my === gen && !first) body.replaceChildren(h("div", { class: "bad" }, "❌ " + e.message)); }
+  }
+  load(true);
   return box;
 }
 
 const head = (eyebrow, h1, sub, acts) => h("div", { class: "head" },
   h("div", {}, eyebrow ? h("div", { class: "eyebrow" }, eyebrow) : null, h("h1", {}, h1), sub ? h("div", { class: "sub" }, sub) : null),
   acts && acts.length ? h("div", { class: "hacts" }, acts) : null);
+// «Обзор»: день и время — под заголовком
+function headDay(day, ...rest) {
+  const el = head(null, ...rest);
+  el.querySelector("h1").after(h("div", { class: "eyebrow day" }, day));
+  return el;
+}
 const box = (title, right, ...kids) => h("section", { class: "box" }, h("header", {}, h("h3", {}, title), right ? h("div", { class: "r" }, right) : null),
   h("div", { class: "in" }, kids));
 const linkTo = (text, path) => h("a", { onclick: () => go(path) }, text);
@@ -2554,7 +2992,7 @@ function setStatus(d, gen) {
   favRefresh();
 }
 
-// Вторичное на главной (график за 14 дней, события, клиенты Phobos) экран не
+// Вторичное на главной (график трафика, события, клиенты Phobos) экран не
 // держит: сводку и клиентов рисуем, как только пришли, а это ждём не дольше
 // HOME_EXTRA_WAIT — опоздавшее дорисуется само, тем, что пришло. Дорисовка — со
 // сводкой и клиентами, что уже на экране: без новых запросов (раньше она заново
@@ -2564,7 +3002,8 @@ const HOME_EXTRA_WAIT = 250;
 let homeExtra = null, homeRedraw = null;
 function homeExtraLoad() {
   if (homeExtra && !homeExtra.v) return homeExtra;
-  const p = Promise.all([call("traffic", "daily", "all", 14).catch(() => null), callR(["log", "expire", "80"]).catch(() => null),
+  const want = trafDays("traffic-days", 14);
+  const p = Promise.all([call("traffic", "daily", "all", want).then((t) => t && Object.assign({ want }, t)).catch(() => null), callR(["log", "expire", "80"]).catch(() => null),
     call("wgobf", "clients").catch(() => null)]);
   const x = homeExtra = { p, v: null };
   p.then((v) => { x.v = v; });
@@ -2641,7 +3080,8 @@ route(/^\/$/, async (ctx) => {
   const won = wrows.filter((c) => c.online).length;
   for (const c of rows) c.online = liveOnline(c, S.live);
   const now = new Date();
-  const eyebrow = now.toLocaleDateString("ru-RU", { weekday: "long", day: "numeric", month: "long" }) + " · "
+  const day = now.toLocaleDateString("ru-RU", { weekday: "long", day: "numeric", month: "long" });
+  const eyebrow = day.charAt(0).toUpperCase() + day.slice(1) + " · "
     + now.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })
     + (stale ? " · обновляю…" + (staleAge >= 120000 ? ` данные ${fmtDur(staleAge / 1000)} назад` : "") : "");
   const online = rows.filter((c) => c.online).length, byLimit = rows.filter((c) => c.blocked && c.blocked_by === "traffic").length;
@@ -2656,7 +3096,7 @@ route(/^\/$/, async (ctx) => {
 
   if (!s.exists) {
     // Сервера ещё нет: компоненты и мастер создания
-    return ctx.put(head(eyebrow, "Сервер не создан", comp.installed ? "Компоненты стоят — осталось создать сервер: те же вопросы, что в меню awg2"
+    return ctx.put(headDay(eyebrow, "Сервер не создан", comp.installed ? "Компоненты стоят — осталось создать сервер: те же вопросы, что в меню awg2"
       : "Сначала компоненты AmneziaWG, затем сервер", [btn("✨ Создать сервер", () => go("/server/create"), "btn-primary"),
       btn("🖥 Сервер", () => go("/server"))]),
     alertCard(alerts),
@@ -2754,7 +3194,7 @@ route(/^\/$/, async (ctx) => {
   const sub = h("span", {}, subText()), kOnline = h("span", {}, String(online));
 
   ctx.put(
-    head(eyebrow, !s.up ? "awg0 не поднят" : alerts.length ? "Нужно внимание" : "Всё работает", sub, [
+    headDay(eyebrow, !s.up ? "awg0 не поднят" : alerts.length ? "Нужно внимание" : "Всё работает", sub, [
       btn("🩺 Проверить", () => go("/diag")), btn("➕ Новый клиент", () => go("/add"), "btn-primary")]),
     nyCard(),
     alertCard(alerts),
@@ -2763,7 +3203,7 @@ route(/^\/$/, async (ctx) => {
       kpi("в сети", kOnline, `/ ${rows.length}`, h("span", {}, tun ? `${tun} через ${via}` : "все напрямую"), () => go("/clients")),
       kpi("сейчас", speedV, speedU, speedD),
       kpi("сегодня", ...fmtBytes(today).split(" "), h("span", {}, `за месяц ${fmtBytes(month)}`)),
-      kpi("аптайм сервера", h("span", {}, uD, h("small", {}, uDu), uH != null ? " " + uH : "", uH != null ? h("small", {}, uHu) : null), null,
+      kpi("аптайм сервера", h("span", {}, uD, h("small", { class: uDu === "д" ? "dd" : null }, uDu), uH != null ? " " + uH : "", uH != null ? h("small", {}, uHu) : null), null,
         h("span", {}, [comp.module ? "модуль " + comp.module : null, d.kernel ? "ядро " + String(d.kernel).split("-")[0] : null].filter(Boolean).join(" · ")))),
     h("div", { class: "g ov1" },
       h("section", { class: "box", "data-name": "routes" }, h("header", {}, h("h3", {}, "Маршруты трафика"), rhLink), routesBody),
@@ -2773,6 +3213,7 @@ route(/^\/$/, async (ctx) => {
           topToday.length ? h("div", { class: "talk" }, topToday.map((c) => h("div", { class: "trow", onclick: () => go("/client/" + encodeURIComponent(c.name)) },
             h("span", { class: "n" }, c.name), h("div", { class: "tbar" }, h("i", { style: `width:${(c.today * 100 / tmax).toFixed(1)}%;background:${mdl.get(mdl.of[c.name]).c}` })),
             h("span", { class: "s mono" }, fmtBytes(c.today))))) : h("div", { class: "muted small" }, "сегодня трафика ещё не было")))),
+    trafficBox(traffic),
     h("div", { class: "g ov2" },
       box("Лимиты", lims.length ? `${lims.length} ${plural(lims.length, "клиент", "клиента", "клиентов")}` : null,
         clErr ? h("div", { class: "muted small" }, "Клиенты не загрузились — лимиты неизвестны.")
@@ -2789,10 +3230,7 @@ route(/^\/$/, async (ctx) => {
             h("span", { class: "s mono", style: warn ? "color:var(--amber)" : null }, expShort(c.expires)));
         })) : h("div", { class: "muted small" }, "В ближайшие 30 дней ни у кого срок не истекает."),
         h("div", { class: "muted small", style: "margin-top:14px" }, "Истёкший клиент не удаляется — блокируется; новый срок возвращает его.")),
-      box("События", linkTo("журнал →", "/log/expire"),
-        events.length ? h("div", { class: "feed" }, events.slice(0, 6).map(evRow))
-          : h("div", { class: "muted small" }, "Блокировок по сроку и лимиту ещё не было."))),
-    trafficBox(traffic),
+      eventsBox(events)),
     box("Сервер", linkTo("подробнее →", "/server"), h("div", { class: "params" }, [
       ["протокол", "AWG " + (s.proto || "?")], ["профиль", s.profile_label || s.profile || "—"], ["порт", (s.port || "?") + "/udp"],
       ["MTU", String(s.mtu || "—")], ["мимикрия", s.mimicry && s.mimicry !== "none" ? s.mimicry : "без I1-I5"],
@@ -3011,24 +3449,25 @@ function areaSvg(vals, W, H) {
 // Окно графика клиента: период кнопками, итоги (трафик, пик, в среднем), график по дням
 function clientChart(name) {
   let days = 14, close = null, gen = 0;
-  const pills = h("div", { class: "kpills", role: "group", "aria-label": "Период" }), period = kchip("", "", "calendar-clock");
+  const pills = h("div"), period = kchip("", "", "calendar-clock");
   const body = h("div", { class: "kch-b" });
   const box = h("div", { class: "sheet kchs", "aria-label": "Трафик " + name, "data-name": "client-chart" },
     h("div", { class: "kch-h" }, h("h3", {}, "Трафик"), h("button", { class: "tbtn", "aria-label": "Закрыть", title: "Закрыть", onclick: () => close() }, icon("x"))),
     h("div", { class: "kc-s" }, kchip(name, "acc", "user"), period), pills, body);
   async function load() {
     const my = ++gen;
-    pills.replaceChildren(...[7, 14, 30].map((n) => h("button", { class: n === days ? "on" : null, "aria-pressed": String(n === days),
-      onclick: () => { days = n; load(); } }, n + " дн.")));
-    period.lastChild.textContent = `последние ${days} дн.`;
+    pills.replaceChildren(trafPills(days, (n) => { days = n; load(); }));
+    period.lastChild.textContent = "последние " + TRAF_DAYS.find(([n]) => n === days)[1];
     body.replaceChildren(h("div", { class: "spin" }, "Загрузка…"));
     try {
       const t = await call("traffic", "daily", name, days);
       if (my !== gen) return;
       const sum = (a) => (a || []).reduce((x, y) => x + y, 0), rx = sum(t.rx), tx = sum(t.tx);
       const tot = (t.days || []).map((_, i) => (t.rx[i] || 0) + (t.tx[i] || 0)), peak = Math.max(0, ...tot);
+      // Среднее — по дням с начала данных: клиенту неделя, а период полгода — занизило бы в 26 раз
+      const cnt = (t.days || []).filter((d) => !t.since || d >= t.since).length;
       body.replaceChildren(h("div", { class: "ksum" }, [["трафик", `↓ ${fmtBytes(rx)} · ↑ ${fmtBytes(tx)}`], ["пик за день", fmtBytes(peak)],
-        ["в среднем", fmtBytes(tot.length ? Math.round((rx + tx) / tot.length) : 0) + "/день"]]
+        ["в среднем", fmtBytes(cnt ? Math.round((rx + tx) / cnt) : 0) + "/день"]]
         .map(([k, v]) => h("div", {}, h("span", {}, k), h("b", {}, v)))), lineChart(t, { H: 120 }));
     } catch (e) { if (my === gen) body.replaceChildren(h("div", { class: "bad" }, "❌ " + e.message)); }
   }
@@ -3281,8 +3720,7 @@ route(/^\/client\/([^/]+)$/, async (ctx, name) => {
   if (!c) return ctx.put(h("div", { class: "empty" }, `Клиента ${name} нет`), h("button", { class: "btn-block", onclick: () => replace("/clients") }, "К списку"));
   const r = S.clients.route || {};
   const enc = encodeURIComponent(name);
-  const chartBox = h("div");
-  call("traffic", "daily", name, 30).then((t) => t && t.total && chartBox.replaceChildren(lineChart(t))).catch(() => {});
+  const chartBox = clientTraffic(name);
   // Точка входа (каскад) — выбор в карточке, если входы есть или клиент на входе
   const entryBox = h("div");
   call("entry", "list").then((ents) => {
@@ -3802,7 +4240,7 @@ route(/^\/server$/, async (ctx) => {
       [String(d.clients || 0), "Клиентов", "конфигов на сервере", () => go("/clients")],
       [String(d.port), "UDP-порт", d.domain ? "домен " + d.domain : "IP в конфигах"],
       [d.net || "—", "Подсеть", "адреса клиентов"],
-      [(d.mimicry || "none"), "Мимикрия", d.mimicry_domain || (d.mimicry && d.mimicry !== "none" ? "пакеты I1-I5" : "без I1-I5")],
+      [d.mimicry && d.mimicry !== "none" ? d.mimicry : "нет", "Мимикрия", d.mimicry_domain || (d.mimicry && d.mimicry !== "none" ? "пакеты I1-I5" : "без I1-I5")],
     ]) : null,
     // Сервер Amnezia на этом VPS: перенос лучше создания — клиенты остаются со своими конфигами
     !d.exists && amz && amz.container && !amz.migrated ? ecard({ name: "Найден сервер Amnezia", attrs: { "data-name": "amnezia" },
@@ -5943,8 +6381,8 @@ function updateBot(ctx) {
       btn("🔄 Открыть панель заново", () => location.reload(), "btn-primary btn-block")]);
 }
 
-// Список изменений из CHANGELOG.md канала: **жирный**, `код`, пункты «- »,
-// остальное — абзацы. Только DOM-узлы — текст из GitHub не идёт в innerHTML
+// Список изменений из CHANGELOG.md канала: «### подзаголовок», **жирный**, `код`,
+// пункты «- », остальное — абзацы. Только DOM-узлы — текст из GitHub не идёт в innerHTML
 function mdInline(text) {
   return text.split(/(\*\*[^*]+\*\*|`[^`]+`)/).filter(Boolean).map((t) =>
     (t.length > 4 && t.startsWith("**") && t.endsWith("**") ? h("b", {}, t.slice(2, -2))
@@ -5954,7 +6392,8 @@ function mdBlocks(md) {
   const blocks = [];
   for (const raw of (md || "").split("\n")) {
     const line = raw.trim(), last = blocks[blocks.length - 1], li = raw.match(/^[-•]\s+(.*)$/);
-    if (!line) blocks.push(["gap"]);
+    if (!line || /^-{3,}$/.test(line)) blocks.push(["gap"]);
+    else if (/^#{1,6}\s/.test(line)) blocks.push(["h", line.replace(/^#+\s+/, "")]);
     else if (li) blocks.push(["li", li[1].trim()]);
     else if (last && last[0] === "li" && /^\s/.test(raw)) last[1] += " " + line;
     else if (last && last[0] === "p") last[1] += " " + line;
@@ -5969,6 +6408,7 @@ function mdBlocks(md) {
     } else {
       ul = null;
       if (kind === "p") out.push(h("p", {}, mdInline(text)));
+      if (kind === "h") out.push(h("h4", {}, mdInline(text)));
     }
   }
   return out;
@@ -6069,8 +6509,8 @@ route(/^\/update$/, async (ctx) => {
       + "«Переустановить» — всё заново из текущего канала, даже без новой версии."),
     // awg2 старее счётчика поля stats не знает — переключателя нет
     d.stats == null ? null : switchRow("Счётчик установок",
-      "Раз на версию сервер скачивает пустой файл с GitHub — так в README видно, сколько серверов с Тулзой. "
-        + "Передаются только канал и версия.",
+      "Сервер скачивает пустые файлы с GitHub — так видно, сколько серверов с Тулзой. "
+        + "Передаются только канал, версия и месяц.",
       !!d.stats, async (on) => {
         await call("update", "stats", on ? "on" : "off");
         toast(on ? "Счётчик установок включён" : "Счётчик установок выключен");
@@ -6704,7 +7144,7 @@ const LOGS = { manager: "awg2 — действия", install: "Компонен�
 
 route(/^\/log\/([a-z0-9-]+)$/, async (ctx, name) => {
   const r = await callR(["log", name, "150"]);
-  const pre = h("pre", { style: "max-height:70vh" }, (r.log || "").trim() || "пусто");
+  const pre = h("pre", { style: "max-height:calc(70vh / var(--z, 1))" }, (r.log || "").trim() || "пусто");
   ctx.put(title("📜 " + (LOGS[name] || name)), pre, btn("🔄 Обновить", () => render(), "btn-block"));
   pre.scrollTop = pre.scrollHeight;
 });
