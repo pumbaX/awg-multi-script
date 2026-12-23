@@ -1,7 +1,10 @@
 # aiogram 3.31 — Bot API 10.3: events_isolation у Dispatcher, outer_middleware,
 # ErrorEvent и типовые исключения aiogram.exceptions. 4.x будет с ломающими
 # изменениями — отсюда верхняя граница.
-aiogram>=3.31,<4
+# Python 3.11 (Debian 12): aiogram 3.33+ падает при импорте — «unhashable type:
+# 'FailFast'»: ранний typing не принимает такую разметку. Там — 3.32.
+aiogram>=3.31,<3.33; python_version < "3.12"
+aiogram>=3.31,<4; python_version >= "3.12"
 qrcode[pil]>=7.4
 # Нужен, когда BOT_PROXY указывает на socks5/socks4: без него aiogram не
 # умеет socks-схемы. Для http-прокси хватает самого aiohttp.
