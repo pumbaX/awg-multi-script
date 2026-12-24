@@ -1,0 +1,25 @@
+[Unit]
+Description=AWG/WGOBF client policy rules for secondary-IP egress (different gateways)
+After=systemd-networkd.service network-online.target
+Before=awg-quick@awg0.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# 89: Toolza "RU direct" marks with fwmark 0x52550000/0xffff0000 and sends RU
+# destinations to main (priority 90); for clients behind secondary-IP egress
+# they must go to table 178 (via B), otherwise the packet leaves via the first
+# gateway A with source B and Russian sites hang.
+ExecStart=-/usr/sbin/ip rule add from 10.23.45.0/24 fwmark 0x52550000/0xffff0000 lookup 178 priority 89
+ExecStart=-/usr/sbin/ip rule add from 10.24.46.0/24 fwmark 0x52550000/0xffff0000 lookup 178 priority 89
+# 297: keep server containers/local networks and VPN peers reachable via main,
+# while suppressing main's default route so internet traffic reaches table 178.
+ExecStart=-/usr/sbin/ip rule add from 10.23.45.0/24 lookup main suppress_prefixlength 0 priority 297
+ExecStart=-/usr/sbin/ip rule add from 10.24.46.0/24 lookup main suppress_prefixlength 0 priority 297
+ExecStop=-/usr/sbin/ip rule del from 10.23.45.0/24 fwmark 0x52550000/0xffff0000 lookup 178 priority 89
+ExecStop=-/usr/sbin/ip rule del from 10.24.46.0/24 fwmark 0x52550000/0xffff0000 lookup 178 priority 89
+ExecStop=-/usr/sbin/ip rule del from 10.23.45.0/24 lookup main suppress_prefixlength 0 priority 297
+ExecStop=-/usr/sbin/ip rule del from 10.24.46.0/24 lookup main suppress_prefixlength 0 priority 297
+
+[Install]
+WantedBy=multi-user.target

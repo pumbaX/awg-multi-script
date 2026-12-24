@@ -1,0 +1,14 @@
+[Unit]
+Description=AWG direct IPv4 egress through secondary address
+After=systemd-modules-load.service
+Before=awg-quick@awg0.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/awg-egress.nft
+ExecReload=/usr/sbin/nft -f /etc/awg-egress.nft
+ExecStop=/usr/sbin/nft delete table inet toolza_awg_egress
+
+[Install]
+WantedBy=multi-user.target
