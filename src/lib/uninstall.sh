@@ -27,6 +27,7 @@ _clients_clean_run() {
   for ip in ${ips[@]+"${ips[@]}"}; do _tunnel_peer_drop "$ip"; done
   : > "$WARP_PEERS" 2>/dev/null || true
   [[ -f "$XRAY_PEERS" ]] && : > "$XRAY_PEERS"
+  [[ -f "$T2S_PEERS" ]] && : > "$T2S_PEERS"
   [[ -f "$EXITS_PEERS" ]] && : > "$EXITS_PEERS"
   server_apply
   speed_check

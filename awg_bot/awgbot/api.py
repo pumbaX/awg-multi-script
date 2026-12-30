@@ -151,7 +151,7 @@ async def call(*args: Any, stdin: str | bytes | None = None, timeout: float = DE
 # Секрет в аргументе виден всем в списке процессов, пока awg2 работает: пароль
 # прокси, ключ Warp+, ссылка выхода Xray. Вместо него — «-», а сам он первой
 # строкой stdin. Ключ — слова команды, секрет — сразу после них.
-SECRET_ARGS = (("bot", "proxy", "set"), ("warp", "license"), ("xray", "add"))
+SECRET_ARGS = (("bot", "proxy", "set"), ("warp", "license"), ("xray", "add"), ("t2s", "up"), ("job", "start", "t2s", "up"))
 _secret_stdin = False               # awg2 умеет «-» (поле secret_stdin в version); True — до перезапуска бота
 
 

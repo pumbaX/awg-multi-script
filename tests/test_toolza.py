@@ -791,7 +791,7 @@ with open(os.path.join(TMP, "warp0.conf"), "w") as f:
 rc, out, err = bash(f'''
 WARP_CONF="{TMP}/warp0.conf"
 _dns_emit_helpers && _cascade_persist && _exits_write_unit && expire_install >/dev/null
-emit_script "$T2S_ROUTING_SCRIPT" 't2s_routing_run "$@"' T2S_IF T2S_TABLE T2S_ADDR "${{RT_FUNCS[@]}}" t2s_routing_run
+emit_script "$T2S_ROUTING_SCRIPT" 't2s_routing_run "$@"' T2S_IF T2S_TABLE T2S_ADDR T2S_PEERS "${{RT_FUNCS[@]}}" t2s_routing_run
 _xray_emit_routing
 _wgobf_emit_fw
 emit_script "$WARP_AUTOSTART_SCRIPT" 'warp_wg_bringup' WARP_CONF WARP_IF WARP_TABLE WARP_PEERS "${{RT_FUNCS[@]}}" warp_awg_params warp_wg_bringup
@@ -5893,6 +5893,94 @@ rc, out, _ = bash(WSPRE + "api_main warp status")
 chk("api warp status: версия сканера (scout)", '"scout": "0.16.1"' in out, out[-300:])
 rc, out, _ = bash(WSPRE + "api_main warp")
 chk("api warp: scout-update, obfs и autopilot в списке команд", "scout-update" in out and "obfs" in out and "autopilot" in out, out[-300:])
+
+# ── tun2socks: авторизация SOCKS5 и выбор клиентов ──
+T2S_PRE = '''
+rm -rf "$T2S_DIR" "$T2S_YAML" "$T2S_PEERS" "$T2S_CONF" "$T2S_ROUTING_SCRIPT"
+mkdir -p "$T2S_DIR"
+'''
+rc, out, err = bash(T2S_PRE + '''
+echo "norm=$(t2s_proxy_norm 'socks5://user:pass@5.6.7.8:1080')"
+echo "normh=$(t2s_proxy_norm 'socks5h://user:pass@5.6.7.8:1080')"
+echo "mask=$(t2s_proxy_mask 'user:pass@5.6.7.8:1080')"
+echo "mask0=$(t2s_proxy_mask '5.6.7.8:1080')"
+for okp in '5.6.7.8:1080' 'user:pass@5.6.7.8:1080' 'u:p:2@host.example:65535'; do
+  t2s_proxy_valid "$okp" && echo "OK:$okp" || echo "BAD:$okp"
+done
+for badp in '' ':pass@1.2.3.4:1080' 'a@b@1.2.3.4:1080' '127.0.0.1:1080;touch x' '1.2.3.4:0' '1.2.3.4:70000' 'u:p@1.2.3.4:1080 ' 'u:p/x@1.2.3.4:1080'; do
+  t2s_proxy_valid "$badp" && echo "OKB:$badp" || echo "BADB:$badp"
+done
+t2s_yaml_write 'user:pass@5.6.7.8:1080'
+echo "MODE=$(stat -c %a "$T2S_YAML")"
+cat "$T2S_YAML"
+''')
+chk("tun2socks: нормализация, валидация, маскирование и config.yaml (600)",
+    "norm=user:pass@5.6.7.8:1080" in out and "normh=user:pass@5.6.7.8:1080" in out
+    and "mask=***@5.6.7.8:1080" in out and "mask0=5.6.7.8:1080" in out
+    and "OK:5.6.7.8:1080" in out and "OK:user:pass@5.6.7.8:1080" in out and "OK:u:p:2@host.example:65535" in out
+    and "OKB:" not in out and out.count("BADB:") == 8
+    and "MODE=600" in out and "proxy: 'socks5://user:pass@5.6.7.8:1080'" in out, out + err)
+
+rc, out, err = bash(T2S_PRE + f'''
+server_exists() {{ return 0; }}
+server_net() {{ echo 10.23.45.0/24; }}
+t2s_install_bin() {{ return 0; }}
+socks_probe() {{ echo "PROBE:$1" >&2; return 0; }}
+systemctl() {{ return 0; }}
+t2s_is_up() {{ return 1; }}
+tunnel_guard() {{ return 0; }}
+tunnel_fallen_off() {{ return 0; }}
+_tunfail_units() {{ return 0; }}
+clients_name_ip() {{ printf 'alice|10.23.45.2\\nbob|10.23.45.3\\n'; }}
+printf 'user:pass@5.6.7.8:1080\\n' | api_main t2s up -
+echo "---UNIT---"
+cat "{ROOT}/units/$T2S_UNIT"
+echo "---STATUS---"
+api_main t2s status
+echo "---PEERS---"
+cat "$T2S_PEERS"
+echo "---CLIENTS_API---"
+api_main tunnels clients tun2socks
+api_main tunnels client tun2socks bob off >/dev/null
+echo "---AFTER_OFF---"
+cat "$T2S_PEERS"
+api_main tunnels client tun2socks bob on >/dev/null
+echo "---AFTER_ON---"
+wc -l < "$T2S_PEERS"
+api_main tunnels client tun2socks none >/dev/null
+echo "---AFTER_NONE---"
+wc -l < "$T2S_PEERS"
+api_main tunnels client tun2socks all >/dev/null
+echo "---AFTER_ALL---"
+wc -l < "$T2S_PEERS"
+''')
+chk("tun2socks: t2s up через stdin, юнит без пароля, маскирование в status, выбор клиентов",
+    f"--config {os.path.join(ROOT, 'etc/tun2socks/config.yaml')}" in out
+    and "user:pass@" not in out.split("---UNIT---")[1].split("---STATUS---")[0]
+    and '"proxy": "***@5.6.7.8:1080"' in out
+    and "10.23.45.2" in out.split("---PEERS---")[1].split("---CLIENTS_API---")[0]
+    and "10.23.45.3" in out.split("---PEERS---")[1].split("---CLIENTS_API---")[0]
+    and "10.23.45.3" not in out.split("---AFTER_OFF---")[1].split("---AFTER_ON---")[0]
+    and "---AFTER_ON---\n2\n" in out and "---AFTER_NONE---\n0\n" in out and "---AFTER_ALL---\n2\n" in out, out + err)
+
+reset_calls()
+rc, out, err = bash(T2S_PRE + '''
+emit_script "$T2S_ROUTING_SCRIPT" 't2s_routing_run "$@"' T2S_IF T2S_TABLE T2S_ADDR T2S_PEERS "${RT_FUNCS[@]}" t2s_routing_run
+echo "10.23.45.2" > "$T2S_PEERS"
+''')
+with open(LINKS, "w") as f:
+    f.write("tun0\n")
+run_and_check("tun2socks: с T2S_PEERS маршрутизируются только выбранные клиенты", "T2S_ROUTING_SCRIPT", "start",
+              must=[r"ip rule add from 10\.23\.45\.2 lookup 100 priority 100"],
+              must_not=[r"ip rule add from 10\.23\.45\.0/24 lookup 100"])
+
+t2s_srv = os.path.join(ROOT, "etc/amnezia/amneziawg/awg0.conf")
+os.makedirs(os.path.dirname(t2s_srv), exist_ok=True)
+with open(t2s_srv, "w") as f:
+    f.write(OLD20)
+rc, out, err = bash('server_exists && py clients-json "$SERVER_CONF" /dev/null "$CLIENT_DIR" "" "" "" "" "$T2S_PEERS"')
+t2s_rows = {r["ip"]: r.get("tun2socks") for r in json.loads(out)} if rc == 0 else {}
+chk("clients-json: включает поле tun2socks", t2s_rows.get("10.23.45.2") is True and t2s_rows.get("10.23.45.3") is False, out[-300:] + err)
 
 # ══ часть: общее
 summary()

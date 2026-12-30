@@ -615,6 +615,8 @@ XRAY_CHECK_URL="https://www.gstatic.com/generate_204"
 T2S_BIN="/usr/local/bin/tun2socks"
 T2S_DIR="/etc/tun2socks"
 T2S_CONF="$T2S_DIR/proxy.txt"
+T2S_YAML="$T2S_DIR/config.yaml"
+T2S_PEERS="$T2S_DIR/peers.list"
 T2S_IF="tun0"
 T2S_ADDR="10.30.1.1/24"
 T2S_UNIT="awg-tun2socks.service"
@@ -1454,7 +1456,7 @@ domain_points_here() {
 # проверки бывает закрыт у выхода. Вместе — до 33 с: «api xray probe» ждут 40 с.
 # Адреса — здесь, а не в константе: функция вшивается в службу маршрутов.
 socks_probe() {
-  local addr="$1" code try t opt url at=0
+  local addr="$1" code try t opt url at=0 scheme v
   command -v curl &>/dev/null || return 0
   for try in "8 --socks5-hostname http://cp.cloudflare.com/generate_204" \
              "6 --socks5-hostname https://www.gstatic.com/generate_204" \
@@ -1463,7 +1465,14 @@ socks_probe() {
              "5 --socks5-hostname http://cp.cloudflare.com/generate_204"; do
     if (( at )); then sleep $(( $(date +%s) - at < 2 ? 3 : 1 )); fi
     read -r t opt url <<< "$try"; at=$(date +%s)
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$t" "$opt" "$addr" "$url" 2>/dev/null || true)
+    if [[ "$addr" == *@* ]]; then
+      scheme=$([[ "$opt" == --socks5 ]] && echo socks5 || echo socks5h)
+      v="${addr//\\/\\\\}"
+      code=$(printf 'proxy = "%s://%s"\n' "$scheme" "${v//\"/\\\"}" \
+        | curl -s -o /dev/null -w '%{http_code}' --max-time "$t" --config - "$url" 2>/dev/null || true)
+    else
+      code=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$t" "$opt" "$addr" "$url" 2>/dev/null || true)
+    fi
     [[ "$code" == 204 || "$code" == 200 ]] && return 0
   done
   echo "${code:-нет ответа}"
@@ -6177,7 +6186,7 @@ tunnel_peers_forget() {  # ip
 }
 _tunnel_peer_drop() {  # ip
   local ip="$1" f
-  for f in "$WARP_PEERS" "$XRAY_PEERS" "$EXITS_PEERS"; do peers_del "$f" "$ip"; done
+  for f in "$WARP_PEERS" "$XRAY_PEERS" "$T2S_PEERS" "$EXITS_PEERS"; do peers_del "$f" "$ip"; done
   while ip rule del from "$ip" 2>/dev/null; do :; done
 }
 
@@ -6516,7 +6525,8 @@ tunnel_client() {
   case "$1" in
     warp) file="$WARP_PEERS"; dev="$WARP_IF"; table="$WARP_TABLE" ;;
     xray) file="$XRAY_PEERS"; dev="$XRAY_IF"; table="$XRAY_TABLE" ;;
-    *) err "Туннель: warp | xray"; return 1 ;;
+    t2s|tun2socks) file="$T2S_PEERS"; dev="$T2S_IF"; table="$T2S_TABLE" ;;
+    *) err "Туннель: warp | xray | tun2socks"; return 1 ;;
   esac
   mkdir -p "$(dirname "$file")"
   peers_sync "$file"
@@ -10326,12 +10336,47 @@ do_xray_menu() {
 }
 
 # ═════ tun2socks ═════
-# tun2socks: все клиенты AWG уходят через внешний SOCKS5-прокси.
+# tun2socks: выбранные клиенты AWG уходят через внешний SOCKS5-прокси.
 # tun0 поднимает tun2socks, маршруты ставит скрипт из ExecStartPost —
 # поэтому после перезагрузки туннель восстанавливается целиком.
-# Маршрутизируется вся подсеть клиентов (таблица 100), без выбора клиентов.
+# Список клиентов — в $T2S_PEERS (таблица 100); если файла ещё нет
+# (обновление со старой версии), маршрутизируется вся подсеть клиентов.
 
 t2s_proxy() { head -1 "$T2S_CONF" 2>/dev/null | tr -d '[:space:]'; }
+
+t2s_proxy_norm() {
+  local p="${1//[[:space:]]/}"
+  if [[ "$p" =~ ^[Ss][Oo][Cc][Kk][Ss]5[Hh]?://(.+)$ ]]; then
+    p="${BASH_REMATCH[1]}"
+  fi
+  printf '%s' "$p"
+}
+
+t2s_proxy_valid() {
+  local p="$1" creds hp bad_re="[@/?#\\\\'\";]"
+  [[ -n "$p" ]] || return 1
+  [[ "$p" == *$'\n'* || "$p" == *$'\r'* || "$p" =~ [[:space:][:cntrl:]] ]] && return 1
+  if [[ "$p" == *@* ]]; then
+    creds="${p%@*}"
+    hp="${p##*@}"
+    [[ "$creds" == ?*:* ]] || return 1
+    [[ "$creds" =~ $bad_re ]] && return 1
+  else
+    hp="$p"
+  fi
+  [[ "$hp" =~ ^[A-Za-z0-9._-]+:[0-9]{1,5}$ ]] && valid_port "${hp##*:}"
+}
+
+t2s_proxy_mask() {
+  if [[ "$1" == *@* ]]; then echo "***@${1##*@}"; else echo "$1"; fi
+}
+
+t2s_yaml_write() {
+  local p="$1" esc
+  esc="${p//\'/\'\'}"
+  mkdir -p "$T2S_DIR"
+  printf "loglevel: warn\ndevice: tun://%s\nproxy: 'socks5://%s'\n" "$T2S_IF" "$esc" | write_file "$T2S_YAML" 600
+}
 
 _t2s_arch() {
   case "$(uname -m)" in
@@ -10372,29 +10417,37 @@ t2s_routing_run() {
   ip addr add "$T2S_ADDR" dev "$T2S_IF" 2>/dev/null || true
   ip link set "$T2S_IF" up
   sysctl -qw net.ipv4.ip_forward=1 2>/dev/null || true
-  rt_up "$T2S_IF" "$T2S_TABLE" -
+  if [[ -f "$T2S_PEERS" ]]; then
+    rt_up "$T2S_IF" "$T2S_TABLE" "$T2S_PEERS"
+  else
+    rt_up "$T2S_IF" "$T2S_TABLE" -
+  fi
 }
 
 t2s_up() {
-  local proxy="${1:-$(t2s_proxy)}" why i
+  local proxy shown why i
+  proxy=$(t2s_proxy_norm "${1:-$(t2s_proxy)}")
+  shown=$(t2s_proxy_mask "$proxy")
   server_exists || { err "Сначала создай сервер"; return 1; }
-  [[ "$proxy" =~ ^[A-Za-z0-9._-]+:[0-9]+$ ]] || { err "Нужен адрес вида IP:ПОРТ (сейчас: ${proxy:-пусто})"; return 1; }
+  t2s_proxy_valid "$proxy" || { err "Нужен адрес вида [логин:пароль@]IP:ПОРТ (сейчас: ${shown:-пусто})"; return 1; }
   t2s_is_up && { info "tun2socks уже включён"; return 0; }
   tunnel_guard tun2socks || return 1
   t2s_install_bin || return 1
   [[ -c /dev/net/tun ]] || modprobe tun 2>/dev/null || true
   # Настоящий запрос через прокси до того, как трогать маршруты: мёртвый
   # прокси иначе оставил бы всех клиентов без интернета.
-  info "Проверяю SOCKS5 $proxy..."
+  info "Проверяю SOCKS5 $shown..."
   if ! why=$(socks_probe "$proxy"); then
-    err "Через $proxy трафик не идёт (ответ: $why) — туннель не включаю"
+    err "Через $shown трафик не идёт (ответ: $why) — туннель не включаю"
     [[ "$proxy" == "$XRAY_SOCKS" || "$proxy" == "localhost:${XRAY_SOCKS##*:}" ]] \
       && info "Это SOCKS-вход Xray — Xray включается в своём разделе (Туннели → Xray)"
     return 1
   fi
   mkdir -p "$T2S_DIR"
+  peers_sync "$T2S_PEERS"; peers_seed "$T2S_PEERS"
   echo "$proxy" | write_file "$T2S_CONF" 600
-  emit_script "$T2S_ROUTING_SCRIPT" 't2s_routing_run "$@"' T2S_IF T2S_TABLE T2S_ADDR \
+  t2s_yaml_write "$proxy" || return 1
+  emit_script "$T2S_ROUTING_SCRIPT" 't2s_routing_run "$@"' T2S_IF T2S_TABLE T2S_ADDR T2S_PEERS \
     "${RT_FUNCS[@]}" t2s_routing_run || return 1
   write_unit "$T2S_UNIT" <<EOF
 [Unit]
@@ -10403,7 +10456,7 @@ After=network-online.target awg-quick@awg0.service
 Wants=network-online.target
 
 [Service]
-ExecStart=$T2S_BIN --device tun://$T2S_IF --proxy socks5://$proxy --loglevel warn
+ExecStart=$T2S_BIN --config $T2S_YAML
 ExecStartPost=$T2S_ROUTING_SCRIPT start
 ExecStopPost=$T2S_ROUTING_SCRIPT stop
 Restart=on-failure
@@ -10422,7 +10475,7 @@ EOF
   for i in $(seq 1 10); do grep -q "lookup $T2S_TABLE" <<< "$(ip rule show)" && break; sleep 0.5; done
   tunnel_fallen_off tun2socks
   _tunfail_units || true
-  ok "tun2socks включён: все клиенты идут через $proxy"
+  ok "tun2socks включён ($shown): клиентов через туннель — $(grep -c . "$T2S_PEERS" || true)"
 }
 
 t2s_down() {
@@ -10448,26 +10501,32 @@ t2s_uninstall() {
 }
 
 do_tun2socks_menu() {
-  local c p saved
+  local c p saved shown n total
   while true; do
     saved=$(t2s_proxy)
+    shown=$(t2s_proxy_mask "$saved")
+    total=$(clients_name_ip | wc -l)
+    if [[ -f "$T2S_PEERS" ]]; then n="$(grep -c . "$T2S_PEERS" 2>/dev/null || true) из $total"; else n="все ($total)"; fi
     echo ""
-    hdr "tun2socks (все клиенты через SOCKS5)"
-    if t2s_is_up; then echo -e "  Статус : ${G}● включён${N}   Прокси: ${W}$saved${N}"
-    else echo -e "  Статус : ${D}○ выключен${N}${saved:+   Прокси: $saved}"; fi
+    hdr "tun2socks (SOCKS5)"
+    if t2s_is_up; then echo -e "  Статус : ${G}● включён${N}   Прокси: ${W}$shown${N}"
+    else echo -e "  Статус : ${D}○ выключен${N}${shown:+   Прокси: $shown}"; fi
+    echo -e "  Клиенты: ${W}$n${N}"
     echo ""
     echo -e "  ${C}1)${N} Включить"
     echo -e "  ${C}2)${N} Выключить"
-    echo -e "  ${C}3)${N} Журнал"
+    echo -e "  ${C}3)${N} Клиенты ${D}(выбрать кто через tun2socks)${N}"
+    echo -e "  ${C}4)${N} Журнал"
     echo -e "  ${R}d)${N} Удалить"
     echo -e "  ${W}0)${N} ← Назад"
-    read_choice c "${C}  Выбор: ${N}" 0 3 0 "d"
+    read_choice c "${C}  Выбор: ${N}" 0 4 0 "d"
     case "$c" in
-      1) echo -e "  ${D}Адрес SOCKS5-прокси, например 127.0.0.1:1080 или 5.6.7.8:1080${N}"
-         read_line p "${C}  IP:ПОРТ${saved:+ (Enter = $saved)}: ${N}"
+      1) echo -e "  ${D}Адрес SOCKS5-прокси, например 127.0.0.1:1080 или user:pass@5.6.7.8:1080${N}"
+         read_line p "${C}  [логин:пароль@]IP:ПОРТ${shown:+ (Enter = $shown)}: ${N}"
          t2s_up "${p:-$saved}" || true ;;
       2) t2s_down ;;
-      3) journalctl -u "$T2S_UNIT" -n 50 --no-pager 2>/dev/null || true ;;
+      3) peers_seed "$T2S_PEERS"; tunnel_peers_menu "Клиенты в tun2socks" "$T2S_PEERS" "$T2S_IF" "$T2S_TABLE"; continue ;;
+      4) journalctl -u "$T2S_UNIT" -n 50 --no-pager 2>/dev/null || true ;;
       d) t2s_remove || true ;;
       0) return 0 ;;
     esac
@@ -13721,7 +13780,7 @@ _BACKUP_TUNNEL_PATHS=()
 _backup_tunnel_paths() {
   local p
   _BACKUP_TUNNEL_PATHS=()
-  for p in "$XRAY_DIR" "$EXITS_STATE" "$EXITS_PEERS" "$EXITS_PEERS.wgobf" "$CASCADE_RULES" "$T2S_CONF" "$DNS_PROXY_CONF" \
+  for p in "$XRAY_DIR" "$EXITS_STATE" "$EXITS_PEERS" "$EXITS_PEERS.wgobf" "$CASCADE_RULES" "$T2S_CONF" "$T2S_PEERS" "$T2S_PEERS.wgobf" "$DNS_PROXY_CONF" \
            "$EXITS_DIR"/awg-exit-*.conf "$RUDIRECT_USER"/direct.list "$RUDIRECT_USER"/tunnel.list "$TUNFAIL_CONF"; do
     [[ -e "$p" ]] && _BACKUP_TUNNEL_PATHS+=("${p#/}")
   done
@@ -14063,7 +14122,7 @@ _restore_tunnels() {  # каталог бэкапа
       _restore_xray_subs "$x$XRAY_DIR"
     else warn "Конфиг Xray из бэкапа не разобран — пропущен"; fi
   fi
-  for f in "$XRAY_PEERS" "$XRAY_PEERS.wgobf" "$EXITS_STATE" "$EXITS_PEERS" "$EXITS_PEERS.wgobf"; do
+  for f in "$XRAY_PEERS" "$XRAY_PEERS.wgobf" "$T2S_PEERS" "$T2S_PEERS.wgobf" "$EXITS_STATE" "$EXITS_PEERS" "$EXITS_PEERS.wgobf"; do
     [[ -f "$x$f" ]] && install -D -m 600 "$x$f" "$f"
   done
   for f in "$x$EXITS_DIR"/awg-exit-*.conf; do
@@ -14075,8 +14134,8 @@ _restore_tunnels() {  # каталог бэкапа
   done
   [[ -f "$x$CASCADE_RULES" ]] && _restore_cascade_rules "$x$CASCADE_RULES"
   if [[ -f "$x$T2S_CONF" ]]; then
-    n=$(head -1 "$x$T2S_CONF" | tr -d '[:space:]')
-    [[ "$n" =~ ^[A-Za-z0-9._-]+:[0-9]{1,5}$ ]] && echo "$n" | write_file "$T2S_CONF" 600
+    n=$(t2s_proxy_norm "$(head -1 "$x$T2S_CONF")")
+    t2s_proxy_valid "$n" && echo "$n" | write_file "$T2S_CONF" 600
   fi
   if [[ -f "$x$DNS_PROXY_CONF" ]]; then
     names=$(sed -n 's/^server_names[[:space:]]*=[[:space:]]*//p' "$x$DNS_PROXY_CONF" | tr -d "[]'\"" | head -1)
@@ -15086,7 +15145,7 @@ _helpers_refresh_run() {  # отметка штамп
     _cascade_persist && cascade_apply_all
   fi
   [[ -f "$T2S_ROUTING_SCRIPT" ]] && emit_script "$T2S_ROUTING_SCRIPT" 't2s_routing_run "$@"' \
-    T2S_IF T2S_TABLE T2S_ADDR "${RT_FUNCS[@]}" t2s_routing_run
+    T2S_IF T2S_TABLE T2S_ADDR T2S_PEERS "${RT_FUNCS[@]}" t2s_routing_run
   # Сторож exit-нод — и у тех, кто включил ноды до его появления
   if [[ -f "$EXITS_SCRIPT" ]]; then
     _exits_write_unit && exits_is_up && systemctl enable --now "$EXITS_HEALTH_TIMER" &>/dev/null
@@ -15380,7 +15439,7 @@ bot_proxy_menu() {
   case "$c" in
     1) info "Ищу прокси и туннели на сервере..."
        mapfile -t cands < <(_bot_proxy_candidates)
-       for i in "${!cands[@]}"; do echo -e "  ${C}$((i + 1)))${N} ${W}${cands[$i]%%|*}${N} ${D}${cands[$i]#*|}${N}"; done
+       for i in "${!cands[@]}"; do echo -e "  ${C}$((i + 1)))${N} ${W}$(bot_proxy_mask "${cands[$i]%%|*}")${N} ${D}${cands[$i]#*|}${N}"; done
        url=""
        if (( ${#cands[@]} )); then
          read_choice c "${C}  Выбор (0 — ввести адрес): ${N}" 0 "${#cands[@]}" 0
@@ -15409,7 +15468,13 @@ bot_proxy_menu() {
 # только если Telegram через прокси отвечает (нет — код 5: бот и панель тогда
 # предлагают сохранить всё равно; на других ошибках — нет). Бот перезапускается.
 bot_proxy_set() {
-  local url="${1//[[:space:]]/}"
+  local url="${1//[[:space:]]/}" t2s
+  if [[ "$url" == socks5://\*\*\*@* ]]; then
+    t2s=$(t2s_proxy)
+    if [[ "$t2s" == *@* && "$url" == "socks5://$(t2s_proxy_mask "$t2s")" ]]; then
+      url="socks5://$t2s"
+    fi
+  fi
   if [[ -n "$url" ]]; then
     bot_proxy_valid "$url" || { err "Нужна схема: ${BOT_PROXY_SCHEMES// /, }"; return 1; }
     if bot_proxy_probe "$url"; then ok "Через прокси Telegram отвечает"
@@ -18314,7 +18379,8 @@ _tunfail_want() {  # имя
   case "$name" in
     warp) rt_rules_want "$WARP_PEERS" "$table" ;;
     xray) rt_rules_want "$XRAY_PEERS" "$table" ;;
-    t2s) net=$(server_net) && echo "$net $table" ;;
+    t2s) if [[ -f "$T2S_PEERS" ]]; then rt_rules_want "$T2S_PEERS" "$table"
+         else net=$(server_net) && echo "$net $table"; fi ;;
     exits)
       rules=$(ip rule show 2>/dev/null)
       if [[ "$(sed -n 's/^mode=//p' "$EXITS_STATE" 2>/dev/null | head -1)" == peers ]]; then
@@ -18454,7 +18520,7 @@ tunfail_held() {  # имя
 
 # ── Установка ─────────────────────────────────────────────
 _tunfail_emit() {
-  emit_script "$TUNFAIL_SCRIPT" 'tunfail_guard_timer' WARP_PEERS XRAY_PEERS EXITS_PEERS TUNFAIL_NAMES \
+  emit_script "$TUNFAIL_SCRIPT" 'tunfail_guard_timer' WARP_PEERS XRAY_PEERS T2S_PEERS EXITS_PEERS TUNFAIL_NAMES \
     STATE_DIR TUNFAIL_RUN XRAY_UNIT XRAY_TUN_UNIT XRAY_ROUTING_UNIT \
     "${RT_FUNCS[@]}" _tunfail_table tunfail_label _tunfail_log _tunfail_rule_tables _tunfail_is_exit_table \
     _tunfail_other_live _tunfail_want _tunfail_tables _tunfail_rules _tunfail_hold _tunfail_release _tunfail_revive \
@@ -18635,6 +18701,7 @@ _clients_clean_run() {
   for ip in ${ips[@]+"${ips[@]}"}; do _tunnel_peer_drop "$ip"; done
   : > "$WARP_PEERS" 2>/dev/null || true
   [[ -f "$XRAY_PEERS" ]] && : > "$XRAY_PEERS"
+  [[ -f "$T2S_PEERS" ]] && : > "$T2S_PEERS"
   [[ -f "$EXITS_PEERS" ]] && : > "$EXITS_PEERS"
   server_apply
   speed_check
@@ -19064,7 +19131,7 @@ diag_route() {  # клиент адрес
         dev=$(awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}' <<< "$out")
         case "$dev" in
           "$WARP_IF") kind=warp note="через WARP" ;;
-          "$T2S_IF") kind=t2s note="через tun2socks ($(t2s_proxy))" ;;
+          "$T2S_IF") kind=t2s note="через tun2socks ($(t2s_proxy_mask "$(t2s_proxy)"))" ;;
           "$XRAY_IF")
             kind=xray
             xo=$(grep -E "^${cip//./\\.}\|" "$XRAY_PEERS" 2>/dev/null | head -1 | cut -d'|' -f2)
@@ -19318,7 +19385,7 @@ _api_wants_stdin() {
     "xray sub") local w=("${@:3}"); [[ "${w[0]:-}" =~ ^[1-9]$ ]] && w=("${w[@]:1}")
                 [[ "${w[0]:-}" == set || "${w[0]:-}" == skip || "${w[0]:-} ${w[1]:-}" == "app custom" ]] ;;
     # Секреты «-»: значение — первой строкой stdin (_api_secret)
-    "warp license"|"xray add") [[ "${3:-}" == - ]] ;;
+    "warp license"|"xray add"|"t2s up") [[ "${3:-}" == - ]] ;;
     "bot proxy") [[ "${3:-} ${4:-}" == "set -" ]] ;;
     *) return 1 ;;
   esac
@@ -19569,7 +19636,7 @@ _api_clients() {
       server_exists || { echo '[]' > "$API_DATA"; return 0; }
       mktmp dump || return 1
       awg show "$AWG_IF" dump > "$dump" 2>/dev/null || true
-      py clients-json "$SERVER_CONF" "$dump" "$CLIENT_DIR" "$WARP_PEERS" "$XRAY_PEERS" "$EXITS_PEERS" "$TRAFFIC_DB" > "$API_DATA" ;;
+      py clients-json "$SERVER_CONF" "$dump" "$CLIENT_DIR" "$WARP_PEERS" "$XRAY_PEERS" "$EXITS_PEERS" "$TRAFFIC_DB" "$T2S_PEERS" > "$API_DATA" ;;
     bulk) _api_clients_bulk "$@" ;;
     del) _api_clients_del "$@" ;;
     export)
@@ -19860,8 +19927,8 @@ _api_tunnels() {
     panic) tunnels_panic_reset quiet; ok "Туннели выключены — клиенты идут напрямую" ;;
     clients)
       case "${2:-}" in
-        warp) file="$WARP_PEERS" ;; xray) file="$XRAY_PEERS" ;;
-        *) _api_usage "tunnels clients warp|xray"; return ;;
+        warp) file="$WARP_PEERS" ;; xray) file="$XRAY_PEERS" ;; t2s|tun2socks) file="$T2S_PEERS" ;;
+        *) _api_usage "tunnels clients warp|xray|tun2socks"; return ;;
       esac
       # Списка ещё нет — туннель при включении возьмёт всех клиентов
       clients_name_ip | while IFS='|' read -r name ip; do
@@ -19869,7 +19936,7 @@ _api_tunnels() {
         printf '%s\t%s\t%s\n' "$name" "$ip" "$on"
       done | api_rows name ip on:b ;;
     client)
-      [[ -n "${3:-}" ]] || { _api_usage "tunnels client warp|xray ИМЯ|all|none [on|off]"; return; }
+      [[ -n "${3:-}" ]] || { _api_usage "tunnels client warp|xray|tun2socks ИМЯ|all|none [on|off]"; return; }
       tunnel_client "$2" "$3" "${4:-}" ;;
     fail)
       case "${2:-}" in
@@ -19879,7 +19946,7 @@ _api_tunnels() {
           tunfail_set "$3" "$4" ;;
         *) _api_usage "tunnels fail [list]|set warp|xray|t2s|exits|all direct|block" ;;
       esac ;;
-    *) _api_usage "tunnels status|panic|clients warp|xray|client warp|xray ИМЯ|all|none [on|off]|fail [list|set ...]" ;;
+    *) _api_usage "tunnels status|panic|clients warp|xray|tun2socks|client warp|xray|tun2socks ИМЯ|all|none [on|off]|fail [list|set ...]" ;;
   esac
 }
 
@@ -20100,11 +20167,13 @@ _api_xray_sub() {
 
 _api_t2s() {
   case "${1:-}" in
-    status) { _kv up:b "$(_b t2s_is_up)"; _kv proxy "$(t2s_proxy)"; } | api_obj ;;
-    up) t2s_up "${2:-}" ;;
+    status) { _kv up:b "$(_b t2s_is_up)"; _kv proxy "$(t2s_proxy_mask "$(t2s_proxy)")"; } | api_obj ;;
+    up)
+      _api_secret "${2:-}"
+      t2s_up "$REPLY" ;;
     down) t2s_down ;;
     remove) t2s_uninstall ;;
-    *) _api_usage "t2s status|up [IP:ПОРТ]|down|remove" ;;
+    *) _api_usage "t2s status|up [[логин:пароль@]IP:ПОРТ|-]|down|remove" ;;
   esac
 }
 
@@ -20457,7 +20526,7 @@ _api_bot() {
           else err "Через прокси Telegram не отвечает"; return 1; fi ;;
         candidates)
           while IFS= read -r line; do
-            printf '%s\t%s\t%s\n' "${line%%|*}" "${line#*|}" "$([[ "$line" == *"НЕ отвечает" ]] && echo 0 || echo 1)"
+            printf '%s\t%s\t%s\n' "$(bot_proxy_mask "${line%%|*}")" "${line#*|}" "$([[ "$line" == *"НЕ отвечает" ]] && echo 0 || echo 1)"
           done < <(_bot_proxy_candidates) | api_rows url label ok:b ;;
         set)
           _api_secret "${2:-}"
@@ -23040,7 +23109,7 @@ if __name__ == "__main__":
 '
 # CPS_GENERATOR_END v2
 
-_PY_HELPER_SUM=28d96e8b13d94c00
+_PY_HELPER_SUM=629c104a7d193360
 IFS= read -r -d '' _PY_HELPER <<'__AWG2_PY_HELPER__' || true
 """Встроенный помощник awg2: разбор и атомарная правка конфигов, JSON Xray,
 расчёты подсетей, разбор pcap. Вызывается как `py <команда> [аргументы]`.
@@ -26468,7 +26537,7 @@ def _first_ip(value):
     return value.split(",")[0].split("/")[0].strip()
 
 
-def cmd_clients_json(conf, dump, client_dir, warp, xray, exits, db=""):
+def cmd_clients_json(conf, dump, client_dir, warp, xray, exits, db="", t2s=""):
     """Клиенты awg0 со статистикой `awg show dump`, туннелями и трафиком за
     месяц и по лимиту — для бота."""
     head, peers = split_peers(read(conf))
@@ -26486,7 +26555,7 @@ def cmd_clients_json(conf, dump, client_dir, warp, xray, exits, db=""):
         traffic.apply({k: (int(f[5]), int(f[6])) for k, f in stats.items() if f[5].isdigit() and f[6].isdigit()})
     today = time.strftime("%Y-%m-%d")
     now = int(time.time())
-    tunnels = {"warp": _peers_list(warp), "xray": _peers_list(xray), "exit": _peers_list(exits)}
+    tunnels = {"warp": _peers_list(warp), "xray": _peers_list(xray), "tun2socks": _peers_list(t2s), "exit": _peers_list(exits)}
     rows = []
     for b in peers:
         pub = peer_field(b, "PublicKey")
@@ -27950,5 +28019,5 @@ if __name__ == "__main__":
     main()
 __AWG2_PY_HELPER__
 
-_BUILD_SUM=c2d43aa366fa718f
+_BUILD_SUM=ac337bf6d421f21e
 main "$@"

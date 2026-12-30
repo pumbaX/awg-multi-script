@@ -75,7 +75,7 @@ _api_wants_stdin() {
     "xray sub") local w=("${@:3}"); [[ "${w[0]:-}" =~ ^[1-9]$ ]] && w=("${w[@]:1}")
                 [[ "${w[0]:-}" == set || "${w[0]:-}" == skip || "${w[0]:-} ${w[1]:-}" == "app custom" ]] ;;
     # Секреты «-»: значение — первой строкой stdin (_api_secret)
-    "warp license"|"xray add") [[ "${3:-}" == - ]] ;;
+    "warp license"|"xray add"|"t2s up") [[ "${3:-}" == - ]] ;;
     "bot proxy") [[ "${3:-} ${4:-}" == "set -" ]] ;;
     *) return 1 ;;
   esac
@@ -326,7 +326,7 @@ _api_clients() {
       server_exists || { echo '[]' > "$API_DATA"; return 0; }
       mktmp dump || return 1
       awg show "$AWG_IF" dump > "$dump" 2>/dev/null || true
-      py clients-json "$SERVER_CONF" "$dump" "$CLIENT_DIR" "$WARP_PEERS" "$XRAY_PEERS" "$EXITS_PEERS" "$TRAFFIC_DB" > "$API_DATA" ;;
+      py clients-json "$SERVER_CONF" "$dump" "$CLIENT_DIR" "$WARP_PEERS" "$XRAY_PEERS" "$EXITS_PEERS" "$TRAFFIC_DB" "$T2S_PEERS" > "$API_DATA" ;;
     bulk) _api_clients_bulk "$@" ;;
     del) _api_clients_del "$@" ;;
     export)
@@ -617,8 +617,8 @@ _api_tunnels() {
     panic) tunnels_panic_reset quiet; ok "Туннели выключены — клиенты идут напрямую" ;;
     clients)
       case "${2:-}" in
-        warp) file="$WARP_PEERS" ;; xray) file="$XRAY_PEERS" ;;
-        *) _api_usage "tunnels clients warp|xray"; return ;;
+        warp) file="$WARP_PEERS" ;; xray) file="$XRAY_PEERS" ;; t2s|tun2socks) file="$T2S_PEERS" ;;
+        *) _api_usage "tunnels clients warp|xray|tun2socks"; return ;;
       esac
       # Списка ещё нет — туннель при включении возьмёт всех клиентов
       clients_name_ip | while IFS='|' read -r name ip; do
@@ -626,7 +626,7 @@ _api_tunnels() {
         printf '%s\t%s\t%s\n' "$name" "$ip" "$on"
       done | api_rows name ip on:b ;;
     client)
-      [[ -n "${3:-}" ]] || { _api_usage "tunnels client warp|xray ИМЯ|all|none [on|off]"; return; }
+      [[ -n "${3:-}" ]] || { _api_usage "tunnels client warp|xray|tun2socks ИМЯ|all|none [on|off]"; return; }
       tunnel_client "$2" "$3" "${4:-}" ;;
     fail)
       case "${2:-}" in
@@ -636,7 +636,7 @@ _api_tunnels() {
           tunfail_set "$3" "$4" ;;
         *) _api_usage "tunnels fail [list]|set warp|xray|t2s|exits|all direct|block" ;;
       esac ;;
-    *) _api_usage "tunnels status|panic|clients warp|xray|client warp|xray ИМЯ|all|none [on|off]|fail [list|set ...]" ;;
+    *) _api_usage "tunnels status|panic|clients warp|xray|tun2socks|client warp|xray|tun2socks ИМЯ|all|none [on|off]|fail [list|set ...]" ;;
   esac
 }
 
@@ -857,11 +857,13 @@ _api_xray_sub() {
 
 _api_t2s() {
   case "${1:-}" in
-    status) { _kv up:b "$(_b t2s_is_up)"; _kv proxy "$(t2s_proxy)"; } | api_obj ;;
-    up) t2s_up "${2:-}" ;;
+    status) { _kv up:b "$(_b t2s_is_up)"; _kv proxy "$(t2s_proxy_mask "$(t2s_proxy)")"; } | api_obj ;;
+    up)
+      _api_secret "${2:-}"
+      t2s_up "$REPLY" ;;
     down) t2s_down ;;
     remove) t2s_uninstall ;;
-    *) _api_usage "t2s status|up [IP:ПОРТ]|down|remove" ;;
+    *) _api_usage "t2s status|up [[логин:пароль@]IP:ПОРТ|-]|down|remove" ;;
   esac
 }
 
@@ -1214,7 +1216,7 @@ _api_bot() {
           else err "Через прокси Telegram не отвечает"; return 1; fi ;;
         candidates)
           while IFS= read -r line; do
-            printf '%s\t%s\t%s\n' "${line%%|*}" "${line#*|}" "$([[ "$line" == *"НЕ отвечает" ]] && echo 0 || echo 1)"
+            printf '%s\t%s\t%s\n' "$(bot_proxy_mask "${line%%|*}")" "${line#*|}" "$([[ "$line" == *"НЕ отвечает" ]] && echo 0 || echo 1)"
           done < <(_bot_proxy_candidates) | api_rows url label ok:b ;;
         set)
           _api_secret "${2:-}"

@@ -8,7 +8,7 @@ _BACKUP_TUNNEL_PATHS=()
 _backup_tunnel_paths() {
   local p
   _BACKUP_TUNNEL_PATHS=()
-  for p in "$XRAY_DIR" "$EXITS_STATE" "$EXITS_PEERS" "$EXITS_PEERS.wgobf" "$CASCADE_RULES" "$T2S_CONF" "$DNS_PROXY_CONF" \
+  for p in "$XRAY_DIR" "$EXITS_STATE" "$EXITS_PEERS" "$EXITS_PEERS.wgobf" "$CASCADE_RULES" "$T2S_CONF" "$T2S_PEERS" "$T2S_PEERS.wgobf" "$DNS_PROXY_CONF" \
            "$EXITS_DIR"/awg-exit-*.conf "$RUDIRECT_USER"/direct.list "$RUDIRECT_USER"/tunnel.list "$TUNFAIL_CONF"; do
     [[ -e "$p" ]] && _BACKUP_TUNNEL_PATHS+=("${p#/}")
   done
@@ -350,7 +350,7 @@ _restore_tunnels() {  # каталог бэкапа
       _restore_xray_subs "$x$XRAY_DIR"
     else warn "Конфиг Xray из бэкапа не разобран — пропущен"; fi
   fi
-  for f in "$XRAY_PEERS" "$XRAY_PEERS.wgobf" "$EXITS_STATE" "$EXITS_PEERS" "$EXITS_PEERS.wgobf"; do
+  for f in "$XRAY_PEERS" "$XRAY_PEERS.wgobf" "$T2S_PEERS" "$T2S_PEERS.wgobf" "$EXITS_STATE" "$EXITS_PEERS" "$EXITS_PEERS.wgobf"; do
     [[ -f "$x$f" ]] && install -D -m 600 "$x$f" "$f"
   done
   for f in "$x$EXITS_DIR"/awg-exit-*.conf; do
@@ -362,8 +362,8 @@ _restore_tunnels() {  # каталог бэкапа
   done
   [[ -f "$x$CASCADE_RULES" ]] && _restore_cascade_rules "$x$CASCADE_RULES"
   if [[ -f "$x$T2S_CONF" ]]; then
-    n=$(head -1 "$x$T2S_CONF" | tr -d '[:space:]')
-    [[ "$n" =~ ^[A-Za-z0-9._-]+:[0-9]{1,5}$ ]] && echo "$n" | write_file "$T2S_CONF" 600
+    n=$(t2s_proxy_norm "$(head -1 "$x$T2S_CONF")")
+    t2s_proxy_valid "$n" && echo "$n" | write_file "$T2S_CONF" 600
   fi
   if [[ -f "$x$DNS_PROXY_CONF" ]]; then
     names=$(sed -n 's/^server_names[[:space:]]*=[[:space:]]*//p' "$x$DNS_PROXY_CONF" | tr -d "[]'\"" | head -1)

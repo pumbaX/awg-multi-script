@@ -215,7 +215,7 @@ bot_proxy_menu() {
   case "$c" in
     1) info "Ищу прокси и туннели на сервере..."
        mapfile -t cands < <(_bot_proxy_candidates)
-       for i in "${!cands[@]}"; do echo -e "  ${C}$((i + 1)))${N} ${W}${cands[$i]%%|*}${N} ${D}${cands[$i]#*|}${N}"; done
+       for i in "${!cands[@]}"; do echo -e "  ${C}$((i + 1)))${N} ${W}$(bot_proxy_mask "${cands[$i]%%|*}")${N} ${D}${cands[$i]#*|}${N}"; done
        url=""
        if (( ${#cands[@]} )); then
          read_choice c "${C}  Выбор (0 — ввести адрес): ${N}" 0 "${#cands[@]}" 0
@@ -244,7 +244,13 @@ bot_proxy_menu() {
 # только если Telegram через прокси отвечает (нет — код 5: бот и панель тогда
 # предлагают сохранить всё равно; на других ошибках — нет). Бот перезапускается.
 bot_proxy_set() {
-  local url="${1//[[:space:]]/}"
+  local url="${1//[[:space:]]/}" t2s
+  if [[ "$url" == socks5://\*\*\*@* ]]; then
+    t2s=$(t2s_proxy)
+    if [[ "$t2s" == *@* && "$url" == "socks5://$(t2s_proxy_mask "$t2s")" ]]; then
+      url="socks5://$t2s"
+    fi
+  fi
   if [[ -n "$url" ]]; then
     bot_proxy_valid "$url" || { err "Нужна схема: ${BOT_PROXY_SCHEMES// /, }"; return 1; }
     if bot_proxy_probe "$url"; then ok "Через прокси Telegram отвечает"

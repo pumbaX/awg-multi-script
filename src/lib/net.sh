@@ -292,7 +292,7 @@ domain_points_here() {
 # проверки бывает закрыт у выхода. Вместе — до 33 с: «api xray probe» ждут 40 с.
 # Адреса — здесь, а не в константе: функция вшивается в службу маршрутов.
 socks_probe() {
-  local addr="$1" code try t opt url at=0
+  local addr="$1" code try t opt url at=0 scheme v
   command -v curl &>/dev/null || return 0
   for try in "8 --socks5-hostname http://cp.cloudflare.com/generate_204" \
              "6 --socks5-hostname https://www.gstatic.com/generate_204" \
@@ -301,7 +301,14 @@ socks_probe() {
              "5 --socks5-hostname http://cp.cloudflare.com/generate_204"; do
     if (( at )); then sleep $(( $(date +%s) - at < 2 ? 3 : 1 )); fi
     read -r t opt url <<< "$try"; at=$(date +%s)
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$t" "$opt" "$addr" "$url" 2>/dev/null || true)
+    if [[ "$addr" == *@* ]]; then
+      scheme=$([[ "$opt" == --socks5 ]] && echo socks5 || echo socks5h)
+      v="${addr//\\/\\\\}"
+      code=$(printf 'proxy = "%s://%s"\n' "$scheme" "${v//\"/\\\"}" \
+        | curl -s -o /dev/null -w '%{http_code}' --max-time "$t" --config - "$url" 2>/dev/null || true)
+    else
+      code=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$t" "$opt" "$addr" "$url" 2>/dev/null || true)
+    fi
     [[ "$code" == 204 || "$code" == 200 ]] && return 0
   done
   echo "${code:-нет ответа}"

@@ -153,7 +153,7 @@ tunnel_peers_forget() {  # ip
 }
 _tunnel_peer_drop() {  # ip
   local ip="$1" f
-  for f in "$WARP_PEERS" "$XRAY_PEERS" "$EXITS_PEERS"; do peers_del "$f" "$ip"; done
+  for f in "$WARP_PEERS" "$XRAY_PEERS" "$T2S_PEERS" "$EXITS_PEERS"; do peers_del "$f" "$ip"; done
   while ip rule del from "$ip" 2>/dev/null; do :; done
 }
 
@@ -492,7 +492,8 @@ tunnel_client() {
   case "$1" in
     warp) file="$WARP_PEERS"; dev="$WARP_IF"; table="$WARP_TABLE" ;;
     xray) file="$XRAY_PEERS"; dev="$XRAY_IF"; table="$XRAY_TABLE" ;;
-    *) err "Туннель: warp | xray"; return 1 ;;
+    t2s|tun2socks) file="$T2S_PEERS"; dev="$T2S_IF"; table="$T2S_TABLE" ;;
+    *) err "Туннель: warp | xray | tun2socks"; return 1 ;;
   esac
   mkdir -p "$(dirname "$file")"
   peers_sync "$file"

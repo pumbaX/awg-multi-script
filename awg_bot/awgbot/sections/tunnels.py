@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 
 from aiogram import Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
@@ -77,11 +79,12 @@ async def _panic_ok(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 @tc()
 async def clients_screen(cb: CallbackQuery, state: FSMContext, kind: str, page: int = 0) -> None:
     rows = await api.data("tunnels", "clients", kind, default=[]) or []
-    back_to = "warp" if kind == "warp" else "xr"
+    back_to = {"warp": "warp", "xray": "xr", "tun2socks": "t2s"}.get(kind, "tun")
+    title_name = {"warp": "WARP", "xray": "Xray", "tun2socks": "tun2socks"}.get(kind, kind)
     if not rows:
         await ui.render(cb, "Клиентов нет.", ui.kb(ui.back(back_to)))
         return
-    await ui.render(cb, f"<b>👥 Клиенты в {'WARP' if kind == 'warp' else 'Xray'}</b>\n"
+    await ui.render(cb, f"<b>👥 Клиенты в {title_name}</b>\n"
                         "✅ — через туннель, ➖ — напрямую. Нажатие переключает.",
                     ui.kb(ui.paged([(f"{'✅' if r['on'] else '➖'} {r['name']}",
                                      tc.data("t", f"{kind}|{r['name']}|{page}")) for r in rows],
@@ -579,11 +582,12 @@ async def _xr_rm_ok(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
 async def t2s_screen(cb: CallbackQuery, state: FSMContext, arg: str = "") -> None:
     d = await api.data("t2s", "status", default={}) or {}
     proxy = d.get("proxy") or ""
-    await ui.render(cb, "<b>🧦 tun2socks</b>\nВсе клиенты выходят через внешний SOCKS5-прокси.\n\n"
+    await ui.render(cb, "<b>🧦 tun2socks</b>\nВыбранные клиенты выходят через внешний SOCKS5-прокси.\n\n"
                         f"Статус: {'🟢 включён' if d.get('up') else '⚪️ выключен'}"
                         + (f"\nПрокси: <code>{esc(proxy)}</code>" if proxy else ""),
                     ui.kb(("▶️ Включить", t2s.data("up")) if not d.get("up") else None,
                           ("⏹ Выключить", t2s.data("down")) if d.get("up") else None,
+                          ("👥 Клиенты", tc.data("", "tun2socks")) if proxy or d.get("up") else None,
                           ("📜 Журнал", "diag:log:tun2socks|t2s"),
                           ("🗑 Удалить", t2s.data("rm")) if proxy else None,
                           ui.back("tun")))
@@ -592,15 +596,38 @@ async def t2s_screen(cb: CallbackQuery, state: FSMContext, arg: str = "") -> Non
 @t2s("up")
 async def _t2s_up(cb: CallbackQuery, state: FSMContext, arg: str) -> None:
     proxy = (await api.data("t2s", "status", default={}) or {}).get("proxy") or ""
-    await ask.ask(cb, state, "t2s_proxy", "Адрес SOCKS5-прокси: <code>IP:ПОРТ</code>, например 5.6.7.8:1080",
+    await ask.ask(cb, state, "t2s_proxy",
+                  "Адрес SOCKS5-прокси: <code>[логин:пароль@]IP:ПОРТ</code>, например "
+                  "5.6.7.8:1080 или user:pass@5.6.7.8:1080",
                   "t2s", [(f"Прежний: {proxy}", t2s.data("go"))] if proxy else None)
 
 
-@ask.on("t2s_proxy")
+def _t2s_proxy_ok(v: str) -> bool:
+    if not v or any(ch.isspace() or ord(ch) < 32 for ch in v):
+        return False
+    if "@" in v:
+        if v.count("@") != 1:
+            return False
+        creds, hp = v.split("@", 1)
+        if ":" not in creds or not creds.split(":", 1)[0]:
+            return False
+        if any(ch in "/?#\\'\";" for ch in creds):
+            return False
+    else:
+        hp = v
+    m = re.fullmatch(r"[A-Za-z0-9._-]+:([1-9]\d{0,4})", hp)
+    return bool(m) and 1 <= int(m.group(1)) <= 65535
+
+
+@ask.on("t2s_proxy", secret=True)
 async def _t2s_proxy(msg: Message, state: FSMContext, ctx: ask.Ctx) -> None:
-    v = ask.text_of(msg)
-    if not re.fullmatch(r"[A-Za-z0-9._-]+:\d{1,5}", v):
-        await ask.retry(msg, state, ctx, "Нужен адрес вида IP:ПОРТ")
+    v = re.sub(r"\s+", "", ask.text_of(msg))
+    if "@" in v:
+        with contextlib.suppress(TelegramBadRequest):
+            await msg.delete()
+    v = re.sub(r"^socks5h?://", "", v, flags=re.IGNORECASE)
+    if not _t2s_proxy_ok(v):
+        await ask.retry(msg, state, ctx, "Нужен адрес вида [логин:пароль@]IP:ПОРТ")
         return
     await jobs.start(msg, "Включение tun2socks", "t2s", "up", v, back_to="t2s")
 

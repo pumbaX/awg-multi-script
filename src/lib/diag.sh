@@ -229,7 +229,7 @@ diag_route() {  # клиент адрес
         dev=$(awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}' <<< "$out")
         case "$dev" in
           "$WARP_IF") kind=warp note="через WARP" ;;
-          "$T2S_IF") kind=t2s note="через tun2socks ($(t2s_proxy))" ;;
+          "$T2S_IF") kind=t2s note="через tun2socks ($(t2s_proxy_mask "$(t2s_proxy)"))" ;;
           "$XRAY_IF")
             kind=xray
             xo=$(grep -E "^${cip//./\\.}\|" "$XRAY_PEERS" 2>/dev/null | head -1 | cut -d'|' -f2)

@@ -1,9 +1,44 @@
-# tun2socks: все клиенты AWG уходят через внешний SOCKS5-прокси.
+# tun2socks: выбранные клиенты AWG уходят через внешний SOCKS5-прокси.
 # tun0 поднимает tun2socks, маршруты ставит скрипт из ExecStartPost —
 # поэтому после перезагрузки туннель восстанавливается целиком.
-# Маршрутизируется вся подсеть клиентов (таблица 100), без выбора клиентов.
+# Список клиентов — в $T2S_PEERS (таблица 100); если файла ещё нет
+# (обновление со старой версии), маршрутизируется вся подсеть клиентов.
 
 t2s_proxy() { head -1 "$T2S_CONF" 2>/dev/null | tr -d '[:space:]'; }
+
+t2s_proxy_norm() {
+  local p="${1//[[:space:]]/}"
+  if [[ "$p" =~ ^[Ss][Oo][Cc][Kk][Ss]5[Hh]?://(.+)$ ]]; then
+    p="${BASH_REMATCH[1]}"
+  fi
+  printf '%s' "$p"
+}
+
+t2s_proxy_valid() {
+  local p="$1" creds hp bad_re="[@/?#\\\\'\";]"
+  [[ -n "$p" ]] || return 1
+  [[ "$p" == *$'\n'* || "$p" == *$'\r'* || "$p" =~ [[:space:][:cntrl:]] ]] && return 1
+  if [[ "$p" == *@* ]]; then
+    creds="${p%@*}"
+    hp="${p##*@}"
+    [[ "$creds" == ?*:* ]] || return 1
+    [[ "$creds" =~ $bad_re ]] && return 1
+  else
+    hp="$p"
+  fi
+  [[ "$hp" =~ ^[A-Za-z0-9._-]+:[0-9]{1,5}$ ]] && valid_port "${hp##*:}"
+}
+
+t2s_proxy_mask() {
+  if [[ "$1" == *@* ]]; then echo "***@${1##*@}"; else echo "$1"; fi
+}
+
+t2s_yaml_write() {
+  local p="$1" esc
+  esc="${p//\'/\'\'}"
+  mkdir -p "$T2S_DIR"
+  printf "loglevel: warn\ndevice: tun://%s\nproxy: 'socks5://%s'\n" "$T2S_IF" "$esc" | write_file "$T2S_YAML" 600
+}
 
 _t2s_arch() {
   case "$(uname -m)" in
@@ -44,29 +79,37 @@ t2s_routing_run() {
   ip addr add "$T2S_ADDR" dev "$T2S_IF" 2>/dev/null || true
   ip link set "$T2S_IF" up
   sysctl -qw net.ipv4.ip_forward=1 2>/dev/null || true
-  rt_up "$T2S_IF" "$T2S_TABLE" -
+  if [[ -f "$T2S_PEERS" ]]; then
+    rt_up "$T2S_IF" "$T2S_TABLE" "$T2S_PEERS"
+  else
+    rt_up "$T2S_IF" "$T2S_TABLE" -
+  fi
 }
 
 t2s_up() {
-  local proxy="${1:-$(t2s_proxy)}" why i
+  local proxy shown why i
+  proxy=$(t2s_proxy_norm "${1:-$(t2s_proxy)}")
+  shown=$(t2s_proxy_mask "$proxy")
   server_exists || { err "Сначала создай сервер"; return 1; }
-  [[ "$proxy" =~ ^[A-Za-z0-9._-]+:[0-9]+$ ]] || { err "Нужен адрес вида IP:ПОРТ (сейчас: ${proxy:-пусто})"; return 1; }
+  t2s_proxy_valid "$proxy" || { err "Нужен адрес вида [логин:пароль@]IP:ПОРТ (сейчас: ${shown:-пусто})"; return 1; }
   t2s_is_up && { info "tun2socks уже включён"; return 0; }
   tunnel_guard tun2socks || return 1
   t2s_install_bin || return 1
   [[ -c /dev/net/tun ]] || modprobe tun 2>/dev/null || true
   # Настоящий запрос через прокси до того, как трогать маршруты: мёртвый
   # прокси иначе оставил бы всех клиентов без интернета.
-  info "Проверяю SOCKS5 $proxy..."
+  info "Проверяю SOCKS5 $shown..."
   if ! why=$(socks_probe "$proxy"); then
-    err "Через $proxy трафик не идёт (ответ: $why) — туннель не включаю"
+    err "Через $shown трафик не идёт (ответ: $why) — туннель не включаю"
     [[ "$proxy" == "$XRAY_SOCKS" || "$proxy" == "localhost:${XRAY_SOCKS##*:}" ]] \
       && info "Это SOCKS-вход Xray — Xray включается в своём разделе (Туннели → Xray)"
     return 1
   fi
   mkdir -p "$T2S_DIR"
+  peers_sync "$T2S_PEERS"; peers_seed "$T2S_PEERS"
   echo "$proxy" | write_file "$T2S_CONF" 600
-  emit_script "$T2S_ROUTING_SCRIPT" 't2s_routing_run "$@"' T2S_IF T2S_TABLE T2S_ADDR \
+  t2s_yaml_write "$proxy" || return 1
+  emit_script "$T2S_ROUTING_SCRIPT" 't2s_routing_run "$@"' T2S_IF T2S_TABLE T2S_ADDR T2S_PEERS \
     "${RT_FUNCS[@]}" t2s_routing_run || return 1
   write_unit "$T2S_UNIT" <<EOF
 [Unit]
@@ -75,7 +118,7 @@ After=network-online.target awg-quick@awg0.service
 Wants=network-online.target
 
 [Service]
-ExecStart=$T2S_BIN --device tun://$T2S_IF --proxy socks5://$proxy --loglevel warn
+ExecStart=$T2S_BIN --config $T2S_YAML
 ExecStartPost=$T2S_ROUTING_SCRIPT start
 ExecStopPost=$T2S_ROUTING_SCRIPT stop
 Restart=on-failure
@@ -94,7 +137,7 @@ EOF
   for i in $(seq 1 10); do grep -q "lookup $T2S_TABLE" <<< "$(ip rule show)" && break; sleep 0.5; done
   tunnel_fallen_off tun2socks
   _tunfail_units || true
-  ok "tun2socks включён: все клиенты идут через $proxy"
+  ok "tun2socks включён ($shown): клиентов через туннель — $(grep -c . "$T2S_PEERS" || true)"
 }
 
 t2s_down() {
@@ -120,26 +163,32 @@ t2s_uninstall() {
 }
 
 do_tun2socks_menu() {
-  local c p saved
+  local c p saved shown n total
   while true; do
     saved=$(t2s_proxy)
+    shown=$(t2s_proxy_mask "$saved")
+    total=$(clients_name_ip | wc -l)
+    if [[ -f "$T2S_PEERS" ]]; then n="$(grep -c . "$T2S_PEERS" 2>/dev/null || true) из $total"; else n="все ($total)"; fi
     echo ""
-    hdr "tun2socks (все клиенты через SOCKS5)"
-    if t2s_is_up; then echo -e "  Статус : ${G}● включён${N}   Прокси: ${W}$saved${N}"
-    else echo -e "  Статус : ${D}○ выключен${N}${saved:+   Прокси: $saved}"; fi
+    hdr "tun2socks (SOCKS5)"
+    if t2s_is_up; then echo -e "  Статус : ${G}● включён${N}   Прокси: ${W}$shown${N}"
+    else echo -e "  Статус : ${D}○ выключен${N}${shown:+   Прокси: $shown}"; fi
+    echo -e "  Клиенты: ${W}$n${N}"
     echo ""
     echo -e "  ${C}1)${N} Включить"
     echo -e "  ${C}2)${N} Выключить"
-    echo -e "  ${C}3)${N} Журнал"
+    echo -e "  ${C}3)${N} Клиенты ${D}(выбрать кто через tun2socks)${N}"
+    echo -e "  ${C}4)${N} Журнал"
     echo -e "  ${R}d)${N} Удалить"
     echo -e "  ${W}0)${N} ← Назад"
-    read_choice c "${C}  Выбор: ${N}" 0 3 0 "d"
+    read_choice c "${C}  Выбор: ${N}" 0 4 0 "d"
     case "$c" in
-      1) echo -e "  ${D}Адрес SOCKS5-прокси, например 127.0.0.1:1080 или 5.6.7.8:1080${N}"
-         read_line p "${C}  IP:ПОРТ${saved:+ (Enter = $saved)}: ${N}"
+      1) echo -e "  ${D}Адрес SOCKS5-прокси, например 127.0.0.1:1080 или user:pass@5.6.7.8:1080${N}"
+         read_line p "${C}  [логин:пароль@]IP:ПОРТ${shown:+ (Enter = $shown)}: ${N}"
          t2s_up "${p:-$saved}" || true ;;
       2) t2s_down ;;
-      3) journalctl -u "$T2S_UNIT" -n 50 --no-pager 2>/dev/null || true ;;
+      3) peers_seed "$T2S_PEERS"; tunnel_peers_menu "Клиенты в tun2socks" "$T2S_PEERS" "$T2S_IF" "$T2S_TABLE"; continue ;;
+      4) journalctl -u "$T2S_UNIT" -n 50 --no-pager 2>/dev/null || true ;;
       d) t2s_remove || true ;;
       0) return 0 ;;
     esac
