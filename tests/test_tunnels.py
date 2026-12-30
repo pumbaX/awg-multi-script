@@ -307,4 +307,33 @@ lim = [int(x) for x in re.findall(r'"(\d+) --socks5', out)]
 chk("проба вшита в службу маршрутов; вместе с паузами укладывается в 40 с «api xray probe»", len(lim) == 5 and sum(lim) + 4 <= 34
     and "generate_204" in out, lim)
 
+fresh()
+out = run('''curl() {
+  echo "ARGS:$*" >> "$RT_DIR/curl_args"
+  cat >> "$RT_DIR/curl_stdin"
+  printf 204
+}
+socks_probe 'user:pass@127.0.0.1:1'
+echo "RC=$?"
+echo "---ARGS---"
+cat "$RT_DIR/curl_args"
+echo "---STDIN---"
+cat "$RT_DIR/curl_stdin"
+''')
+chk("socks_probe: с авторизацией передаёт proxy через --config -, не в аргументах",
+    "RC=0" in out and "--config -" in out and "user:pass@" not in out.split("---STDIN---")[0]
+    and 'proxy = "socks5h://user:pass@127.0.0.1:1"' in out.split("---STDIN---")[1], out)
+
+fresh()
+out = run('''
+rm -f "$T2S_PEERS"
+echo "OLD:$(_tunfail_want t2s)"
+mkdir -p "$T2S_DIR"
+printf '10.23.45.2\\n' > "$T2S_PEERS"
+echo "NEW:$(_tunfail_want t2s)"
+rm -f "$T2S_PEERS"
+''')
+chk("_tunfail_want t2s: без peers.list — вся подсеть, с peers.list — только выбранные",
+    "OLD:10.23.45.0/24 100" in out and "NEW:10.23.45.2 100" in out, out)
+
 summary()

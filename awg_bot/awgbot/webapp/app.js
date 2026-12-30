@@ -2295,7 +2295,7 @@ function exitsModel(rows, r, subOpen) {
   const kind = r.kind || "";
   const pick = (c) => {
     if (kind === "warp") return c.warp !== false ? add("warp", "WARP", "WARP", "var(--cyan)") : "direct";
-    if (kind === "tun2socks") return add("t2s", "tun2socks", "tun2socks", "var(--blue)");
+    if (kind === "tun2socks") return c.tun2socks !== false ? add("t2s", "tun2socks", "tun2socks", "var(--blue)") : "direct";
     if (kind === "xray") {
       if (c.xray === false) return "direct";
       const out = c.xray_out || (r.main && r.main !== "balancer" ? r.main : "");
@@ -3307,10 +3307,9 @@ function statusPill(c) {
   return pill("не подключался");
 }
 function routeTag(c, r) {
-  const t = { warp: "WARP", xray: "Xray" }[r.kind];
+  const t = { warp: "WARP", xray: "Xray", tun2socks: "tun2socks" }[r.kind];
   if (t && r.kind === "xray" && c.xray !== false && c.xray_out) return tag((isSubTag(c.xray_out) ? "📡 " : "Xray: ") + xrayName(r, c.xray_out), "ok", "network");
   if (t) return c[r.kind] !== false ? tag(t, "ok", "network") : tag("мимо " + t, "", "network");
-  if (r.kind === "tun2socks") return tag("tun2socks", "ok", "network");
   if (r.kind !== "exits") return null;
   const v = c.exit_choice || "shared";
   return v === "off" ? tag("мимо нод", "", "door-open") : tag(v === "shared" ? "общий выход" : "нода " + v, "ok", "door-open");
@@ -3594,9 +3593,9 @@ const CLIENTS_RE = route(/^\/clients$/, async (ctx) => {
   function kroute(c) {
     const r = (S.clients && S.clients.route) || {};
     if (r.kind === "xray" && c.xray !== false && c.xray_out) return kchip((isSubTag(c.xray_out) ? "📡 " : "Xray: ") + xrayName(r, c.xray_out), "ok", "network");
-    if (r.kind === "warp" || r.kind === "xray") return c[r.kind] !== false ? kchip(r.kind === "warp" ? "WARP" : "Xray", "ok", "network")
+    if (r.kind === "warp" || r.kind === "xray" || r.kind === "tun2socks") return c[r.kind] !== false
+      ? kchip({ warp: "WARP", xray: "Xray", tun2socks: "tun2socks" }[r.kind], "ok", "network")
       : kchip("напрямую", "", "network");
-    if (r.kind === "tun2socks") return kchip("tun2socks", "ok", "network");
     if (r.kind !== "exits") return null;
     const v = c.exit_choice || "shared";
     return v === "off" ? kchip("мимо нод", "", "door-open") : kchip(v === "shared" ? "общий выход" : "нода " + v, "ok", "door-open");
@@ -3851,7 +3850,6 @@ function routeCard(c, r, done, diag = true) {
   const pick = (opts, cur, apply) => h("div", { class: "chips rchips" }, opts.map(chipOf(cur, apply)));
   let body;
   if (!kind) body = h("div", { class: "muted small" }, "Туннели выключены — клиент идёт напрямую через сервер. ", linkTo("Туннели →", "/tunnels"));
-  else if (kind === "tun2socks") body = h("div", { class: "muted small" }, "Через tun2socks идут все клиенты — выбирать нечего.");
   else if (kind === "exits") {
     body = [pick([["off", "Напрямую"], ["shared", "Общий выход"], ...(r.nodes || []).map((n) => [n, "Нода " + n])], c.exit_choice || "shared",
       (v) => call("exits", "client", name, v)),
@@ -3872,7 +3870,7 @@ function routeCard(c, r, done, diag = true) {
       return ts.length ? subGroup(ts.map((t) => ["x:" + t, xrayNameMs(r, t)]), cur, chipOf(cur, apply), sb.name,
         (c.xray_out || "").startsWith(sb.pfx) && c.xray !== false ? xrayName(r, c.xray_out) : "") : null; })];
   } else {
-    const t = kind === "warp" ? "WARP" : "Xray";
+    const t = { warp: "WARP", xray: "Xray", tun2socks: "tun2socks" }[kind] || kind;
     body = pick([["on", "Через " + t], ["off", "Напрямую"]], c[kind] !== false ? "on" : "off", (v) => call("tunnels", "client", kind, name, v));
   }
   return h("div", { class: "card rcard" }, h("div", { class: "eyebrow" }, "маршрут"), body,
@@ -3895,7 +3893,7 @@ route(/^\/client\/([^/]+)\/qr$/, async (ctx, name) => {
   const rbox = h("div", { "data-name": "route" });
   const drawRoute = () => {
     const cc = byName(name), r = (S.clients && S.clients.route) || {};
-    rbox.replaceChildren(...(cc && r.kind && r.kind !== "tun2socks"
+    rbox.replaceChildren(...(cc && r.kind
       ? [routeCard(cc, r, async () => { await loadClients(); if (rbox.isConnected) drawRoute(); }, false)] : []));
   };
   if (c) drawRoute();
@@ -4932,7 +4930,7 @@ async function tunnelsCards(ctx) {
   const START = {
     warp: () => runJob(ctx, "Включение WARP", ["warp", "up"]),
     xray: () => runJob(ctx, "Включение Xray", ["xray", "up"]),
-    tun2socks: () => runJob(ctx, "Включение tun2socks", ["t2s", "up", T.proxy]),
+    tun2socks: () => runJob(ctx, "Включение tun2socks", ["t2s", "up"]),
     exits: (b) => busy(b, async (here) => {
       const res = await callR(["exits", "up", E.mode === "peers" ? "peers" : "all"]);
       haptic(); toast("✅ " + outcome(res.log, "Exit-ноды включены"), 3500); if (here()) render();
@@ -4972,6 +4970,7 @@ async function tunnelsCards(ctx) {
       kv = [["Прокси", masked(T.proxy || "")]];
       rx = i.rx || 0; tx = i.tx || 0;
       install = () => go("/tunnels/tun2socks");
+      clients = "/tunnels/tun2socks/clients";
       canOn = conf && !!T.proxy; why = conf && !T.proxy ? "Сначала укажи прокси" : null;
     } else {
       iface = "awg-exit-*";
@@ -5127,9 +5126,9 @@ async function tunnelsCards(ctx) {
 }
 route(/^\/tunnels$/, (ctx) => tunnelsCards(ctx));
 
-// Кто из клиентов идёт через туннель (WARP, Xray)
-route(/^\/tunnels\/(warp|xray)\/clients$/, async (ctx, kind) => {
-  const t = kind === "warp" ? "WARP" : "Xray";
+// Кто из клиентов идёт через туннель (WARP, Xray, tun2socks)
+route(/^\/tunnels\/(warp|xray|tun2socks)\/clients$/, async (ctx, kind) => {
+  const t = { warp: "WARP", xray: "Xray", tun2socks: "tun2socks" }[kind] || kind;
   const rows = (await call("tunnels", "clients", kind)) || [];
   const list = h("div", { class: "card list" });
   // Строка на время запроса не нажимается (двойной тап — один запрос), итог —
@@ -5622,21 +5621,42 @@ route(/^\/tunnels\/xray\/sub\/([1-9])$/, async (ctx, id) => {
 });
 
 // tun2socks
+const t2sProxyOk = (v) => {
+  if (!v || /[\s\x00-\x1f]/.test(v)) return false;
+  let hp = v;
+  if (v.includes("@")) {
+    const parts = v.split("@");
+    if (parts.length !== 2) return false;
+    const creds = parts[0]; hp = parts[1];
+    const ci = creds.indexOf(":");
+    if (ci <= 0 || /[/?#\\';"]/.test(creds)) return false;
+  }
+  const m = /^[A-Za-z0-9._-]+:([1-9]\d{0,4})$/.exec(hp);
+  return !!m && +m[1] >= 1 && +m[1] <= 65535;
+};
 route(/^\/tunnels\/tun2socks$/, async (ctx) => {
   const d = (await call("t2s", "status")) || {};
-  const proxy = h("input", { value: d.proxy || "", placeholder: "5.6.7.8:1080", autocapitalize: "off", autocomplete: "off" });
+  const maskedAuth = !!(d.proxy && d.proxy.includes("@"));
+  const proxy = h("input", {
+    value: maskedAuth ? "" : (d.proxy || ""),
+    placeholder: maskedAuth ? `прежний (${d.proxy}) или новый адрес` : "5.6.7.8:1080 или user:pass@5.6.7.8:1080",
+    autocapitalize: "off", autocomplete: "off"
+  });
   ctx.put(title("🧦 tun2socks"),
-    h("div", { class: "card" }, h("div", { class: "muted small" }, "Все клиенты выходят через внешний SOCKS5-прокси."),
+    h("div", { class: "card" }, h("div", { class: "muted small" }, "Выбранные клиенты выходят через внешний SOCKS5-прокси."),
       kv("Статус", d.up ? h("span", { class: "ok" }, "● включён") : h("span", { class: "muted" }, "○ выключен")),
       d.proxy ? kv("Прокси", d.proxy) : null),
-    d.up ? null : [h("label", {}, "Адрес SOCKS5-прокси: IP:ПОРТ"), proxy,
+    d.up ? null : [h("label", {}, "Адрес SOCKS5-прокси: [логин:пароль@]IP:ПОРТ"), proxy,
+      maskedAuth ? hint("Оставь пустым, чтобы включить с прежним прокси.") : null,
       btn("▶️ Включить", () => {
-        const v = proxy.value.trim();
-        if (!/^[A-Za-z0-9._-]+:\d{1,5}$/.test(v)) return fail(new Error("Нужен адрес вида IP:ПОРТ"));
+        const v = proxy.value.trim().replace(/^socks5h?:\/\//i, "");
+        if (!v && d.proxy) return runJob(ctx, "Включение tun2socks", ["t2s", "up"]);
+        if (!t2sProxyOk(v)) return fail(new Error("Нужен адрес вида [логин:пароль@]IP:ПОРТ"));
         return runJob(ctx, "Включение tun2socks", ["t2s", "up", v]);
       }, "btn-primary btn-block")],
     h("div", { class: "actions" },
       d.up ? btn("⏹ Выключить", (b) => quickAsk(b, tunnelDown("tun2socks"), "tun2socks выключен", ["t2s", "down"])) : null,
+      (d.proxy || d.up) ? btn("👥 Клиенты", () => go("/tunnels/tun2socks/clients")) : null,
       btn("📜 Журнал", () => go("/log/tun2socks")),
       d.proxy ? btn("🗑 Удалить", (b) => quickAsk(b, "Удалить tun2socks (служба, бинарь, адрес прокси)?", "tun2socks удалён",
         ["t2s", "remove"]), "btn-danger") : null));

@@ -322,11 +322,9 @@ def route_of(c: dict, route: dict) -> str:
         return "напрямую"
     if kind == "xray" and c.get("xray") is not False and c.get("xray_out"):
         return f"через Xray, выход {(route.get('names') or {}).get(c['xray_out']) or c['xray_out']}"
-    if kind in ("warp", "xray"):
+    if kind in ("warp", "xray", "tun2socks"):
         on = c.get(kind) is not False
         return f"через {TUNNEL_NAMES[kind]}" if on else f"напрямую ({TUNNEL_NAMES[kind]} — для других)"
-    if kind == "tun2socks":
-        return "через tun2socks"
     ex = exit_of(c, route)
     return {"off": "напрямую (exit-ноды — для других)", "shared": "exit-ноды, общий выход"}.get(ex, f"exit-нода {ex}")
 
@@ -1058,10 +1056,9 @@ async def _tun(cb: CallbackQuery, state: FSMContext, name: str) -> None:
     route = await active_route()
     kind = route["kind"]
     back_to = act.data("v", name)
-    if kind not in ("warp", "xray", "exits"):
+    if kind not in ("warp", "xray", "tun2socks", "exits"):
         await ui.render(cb, f"<b>🌐 Маршрут: {esc(name)}</b>\n\n"
-                            + ("Все клиенты идут через tun2socks — выбора по клиентам у него нет."
-                               if kind == "tun2socks" else "Туннели выключены — все клиенты идут напрямую."),
+                            "Туннели выключены — все клиенты идут напрямую.",
                         ui.kb(("🌐 Туннели и DNS", "tun"), ("🧭 Куда идёт", f"diag:rtc:{name}|t"), ui.back(back_to)))
         return
 

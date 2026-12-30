@@ -3424,7 +3424,7 @@ def _first_ip(value):
     return value.split(",")[0].split("/")[0].strip()
 
 
-def cmd_clients_json(conf, dump, client_dir, warp, xray, exits, db=""):
+def cmd_clients_json(conf, dump, client_dir, warp, xray, exits, db="", t2s=""):
     """Клиенты awg0 со статистикой `awg show dump`, туннелями и трафиком за
     месяц и по лимиту — для бота."""
     head, peers = split_peers(read(conf))
@@ -3442,7 +3442,7 @@ def cmd_clients_json(conf, dump, client_dir, warp, xray, exits, db=""):
         traffic.apply({k: (int(f[5]), int(f[6])) for k, f in stats.items() if f[5].isdigit() and f[6].isdigit()})
     today = time.strftime("%Y-%m-%d")
     now = int(time.time())
-    tunnels = {"warp": _peers_list(warp), "xray": _peers_list(xray), "exit": _peers_list(exits)}
+    tunnels = {"warp": _peers_list(warp), "xray": _peers_list(xray), "tun2socks": _peers_list(t2s), "exit": _peers_list(exits)}
     rows = []
     for b in peers:
         pub = peer_field(b, "PublicKey")

@@ -2511,12 +2511,18 @@ async def run():
             await botapi.call("warp", "license", "k-k-k")
             await botapi.call("bot", "proxy", "set", "http://u:p@h:1", "force")
             await botapi.call("xray", "add", "vless://x")
+            await botapi.call("t2s", "up", "u:p@1.2.3.4:1080")
+            await botapi.call("job", "start", "t2s", "up", "u:p@1.2.3.4:1080")
+            await botapi.call("t2s", "up")
             await botapi.call("bot", "proxy", "get")
         finally:
             botapi._run, botapi._secret_stdin = real_run, was_flag
         chk("секреты — через stdin, прежнему awg2 — по-старому", seen_run == [
             (("warp", "license", "k-k-k"), None), (("warp", "license", "-"), "k-k-k\n"),
             (("bot", "proxy", "set", "-", "force"), "http://u:p@h:1\n"), (("xray", "add", "-"), "vless://x\n"),
+            (("t2s", "up", "-"), "u:p@1.2.3.4:1080\n"),
+            (("job", "start", "t2s", "up", "-"), "u:p@1.2.3.4:1080\n"),
+            (("t2s", "up"), None),
             (("bot", "proxy", "get"), None)], seen_run)
         r = await botapi.direct("status", "a\0b")
         chk("\\0 в аргументе — ошибка вызова, а не исключение", not r.ok and "недопустимые" in r.error, r)

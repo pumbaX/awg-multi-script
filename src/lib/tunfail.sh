@@ -59,7 +59,8 @@ _tunfail_want() {  # имя
   case "$name" in
     warp) rt_rules_want "$WARP_PEERS" "$table" ;;
     xray) rt_rules_want "$XRAY_PEERS" "$table" ;;
-    t2s) net=$(server_net) && echo "$net $table" ;;
+    t2s) if [[ -f "$T2S_PEERS" ]]; then rt_rules_want "$T2S_PEERS" "$table"
+         else net=$(server_net) && echo "$net $table"; fi ;;
     exits)
       rules=$(ip rule show 2>/dev/null)
       if [[ "$(sed -n 's/^mode=//p' "$EXITS_STATE" 2>/dev/null | head -1)" == peers ]]; then
@@ -199,7 +200,7 @@ tunfail_held() {  # имя
 
 # ── Установка ─────────────────────────────────────────────
 _tunfail_emit() {
-  emit_script "$TUNFAIL_SCRIPT" 'tunfail_guard_timer' WARP_PEERS XRAY_PEERS EXITS_PEERS TUNFAIL_NAMES \
+  emit_script "$TUNFAIL_SCRIPT" 'tunfail_guard_timer' WARP_PEERS XRAY_PEERS T2S_PEERS EXITS_PEERS TUNFAIL_NAMES \
     STATE_DIR TUNFAIL_RUN XRAY_UNIT XRAY_TUN_UNIT XRAY_ROUTING_UNIT \
     "${RT_FUNCS[@]}" _tunfail_table tunfail_label _tunfail_log _tunfail_rule_tables _tunfail_is_exit_table \
     _tunfail_other_live _tunfail_want _tunfail_tables _tunfail_rules _tunfail_hold _tunfail_release _tunfail_revive \
